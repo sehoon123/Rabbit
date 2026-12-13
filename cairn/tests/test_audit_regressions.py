@@ -3192,8 +3192,8 @@ def test_capability_and_finding_exact_upsert_and_negative_capability_guard(
         assert conc.status_code == 200
         fact_ids.append(conc.json()["to"])
 
-    # 1. Capabilities deduplicate across steps by normalized (type, scope), keeping original source_fact_id
-    #    and updating value_ref; distinct scopes remain separate.
+    # 1. Capabilities deduplicate across steps by normalized (type, scope), refreshing value_ref
+    #    and source_fact_id when supplied (preserving prior source_fact_id when omitted); distinct scopes stay separate.
     c1 = api_client.post(
         f"/projects/{pid}/capabilities",
         json={"type": "host_access", "scope": "SRV01   root", "value_ref": fact_ids[0], "source_fact_id": fact_ids[0]},
@@ -3202,14 +3202,20 @@ def test_capability_and_finding_exact_upsert_and_negative_capability_guard(
         f"/projects/{pid}/capabilities",
         json={"type": "host_access", "scope": "srv01 root", "value_ref": fact_ids[1], "source_fact_id": fact_ids[1]},
     )
+    c2_preserve = api_client.post(
+        f"/projects/{pid}/capabilities",
+        json={"type": "host_access", "scope": "srv01 root", "value_ref": fact_ids[1], "source_fact_id": None},
+    )
     c3 = api_client.post(
         f"/projects/{pid}/capabilities",
         json={"type": "host_access", "scope": "dc01 root", "value_ref": fact_ids[1], "source_fact_id": fact_ids[1]},
     )
-    assert c1.status_code == 201 and c2.status_code == 201 and c3.status_code == 201
+    assert c1.status_code == 201 and c2.status_code == 201 and c2_preserve.status_code == 201 and c3.status_code == 201
     assert c2.json()["id"] == c1.json()["id"]
-    assert c2.json()["source_fact_id"] == fact_ids[0]
+    assert c2.json()["source_fact_id"] == fact_ids[1]
     assert c2.json()["value_ref"] == fact_ids[1]
+    assert c2_preserve.json()["id"] == c1.json()["id"]
+    assert c2_preserve.json()["source_fact_id"] == fact_ids[1]
     assert c3.json()["id"] != c1.json()["id"]
     assert len(api_client.get(f"/projects/{pid}/capabilities").json()) == 2
 
@@ -3510,215 +3516,13 @@ def test_breakthrough_ignores_informational_findings_and_triggers_on_vulnerabili
     assert decide_claims == 1
 
 
-def test_recover_truncated_execute_json_salvages_complete_items_only() -> None:
-    from cairn.dispatcher.output_parser import recover_truncated_execute_json
-
-    # 1. Truncated mid-string inside findings[1]: recovers description, complete findings[0], drops cut findings[1],
-    #    and strictly downgrades test_result to "inconclusive".
+def test_truncated_wrapup_falls_back_to_lossless_raw_narrative() -> None:
     truncated_mid_finding = (
         '{"accepted": true, "data": {"description": "Confirmed SQL injection on /login with verbatim proof.", '
         '"test_result": "supported", '
-        '"acquired": [{"type": "credential", "scope": "db:root"}], '
-        '"findings": ['
-        '{"kind": "security_vulnerability", "title": "SQLi on /login", "severity": "critical", '
-        '"location": "/login", "description": "Dumped users table", "verification": "confirmed"}, '
-        '{"kind": "security_vulnerability", "title": "Unfinished second finding", "severity": "high", '
-        '"description": "Cut mid-string before verification field'
+        '"findings": [{"kind": "security_vulnerability", "title": "SQLi on /login", "severity": "critical", '
+        '"description": "Extracted root:SuperSecretPassword123! and flag{REAL_SECRET_999} before output cut'
     )
-    recovered = recover_truncated_execute_json(truncated_mid_finding)
-    assert recovered is not None
-    kind, data = validate_execute_payload(recovered)
-    assert kind == "fact"
-    assert data["test_result"] == "inconclusive"
-    assert data["description"] == "Confirmed SQL injection on /login with verbatim proof."
-    assert len(data["findings"]) == 1
-    assert data["findings"][0]["title"] == "SQLi on /login"
-    assert data["acquired"] == [{"type": "credential", "scope": "db:root"}]
-
-    # 2. Truncated mid-description with incomplete \u00 escape decodes clean prefix without raw JSON syntax.
-    truncated_mid_desc = (
-        '{"accepted": true, "data": {"description": '
-        '"Line 1: scanned 172.16.20.0/24\\nLine 2: discovered DC01.darkzero.htb at 172.16.20.1\\u00'
-    )
-    recovered_desc = recover_truncated_execute_json(truncated_mid_desc)
-    assert recovered_desc is not None
-    _, data_desc = validate_execute_payload(recovered_desc)
-    assert data_desc["test_result"] == "inconclusive"
-    assert "discovered DC01.darkzero.htb at 172.16.20.1" in data_desc["description"]
-    assert "[Truncated at output token limit]" in data_desc["description"]
-    assert not data_desc["description"].startswith("{")
-
-    # 3. Reject non-truncated malformed JSON, odd unescaped quotes (XSS/SQLi/CMDi/Windows UNC),
-    #    target API JSON in prose, data-first rejections, NaN/Infinity, and unpaired low surrogates.
-    assert recover_truncated_execute_json('{"accepted": false, "data": {"description": "rejected') is None
-    assert recover_truncated_execute_json('{"data": {"description": "Out of scope target"}, "accepted": fal') is None
-    raw_nl = '{"accepted": true, "data": {"description": "Investigated /api/v1/admin endpoint with admin session\nExtracted flag{REAL_FLAG}", "test_result": "supported"}}'
-    assert recover_truncated_execute_json(raw_nl) is None
-    unescaped_q = '{"accepted": true, "data": {"description": "Tested /api/v1/admin with "X-Admin: true" and got flag{REAL}"}}'
-    assert recover_truncated_execute_json(unescaped_q) is None
-    xss_odd_quote = (
-        '{"accepted": true, "data": {"description": "Tested /search on 10.10.10.5.", "test_result": "supported", '
-        '"findings": [{"kind": "security_vulnerability", "title": "Reflected XSS", "severity": "high", '
-        '"location": "/search", "description": "Payload "><script>alert(1)</script> stole flag{XSS_FLAG}"}], '
-        '"acquired": [{"type": "session", "scope": "web:admin"}]}}'
-    )
-    assert recover_truncated_execute_json(xss_odd_quote) is None
-    sqli_odd_quote = (
-        '{"accepted": true, "data": {"description": "Tested /login.", "test_result": "supported", '
-        '"findings": [{"title": "SQLi", "description": "Payload " OR 1=1-- dumped admin:pw and flag{SQLI}"}]}}'
-    )
-    assert recover_truncated_execute_json(sqli_odd_quote) is None
-    cmdi_odd_quote = (
-        '{"accepted": true, "data": {"description": "Tested /ping.", "test_result": "supported", '
-        '"findings": [{"title": "CMDi", "description": "Payload "; cat /root/root.txt returned flag{CMDI}"}]}}'
-    )
-    assert recover_truncated_execute_json(cmdi_odd_quote) is None
-    win_unc = (
-        '{"accepted": true, "data": {"description": "Checked SMB share.", "test_result": "supported", '
-        '"findings": [{"title": "SMB", "location": "\\\\10.10.10.1\\C$\\"", "description": "Read flag{WIN}"}]}}'
-    )
-    assert recover_truncated_execute_json(win_unc) is None
-    comma_quote_desc = (
-        '{"accepted": true, "data": {"description": "Tested SQLi \' OR 1=1 -- ", then dumped admin:SuperSecret and flag{REAL}", '
-        '"test_result": "supported"}}'
-    )
-    assert recover_truncated_execute_json(comma_quote_desc) is None
-    brace_quote_desc = (
-        '{"accepted": true, "data": {"description": "Payload "}, leaked flag{REAL}", "test_result": "supported"}}'
-    )
-    assert recover_truncated_execute_json(brace_quote_desc) is None
-    prose_api = 'Target returned {"description": "Authentication failed for user admin", "code": 401}. Pivoted via /debug and got root flag{REAL}.'
-    assert recover_truncated_execute_json(prose_api) is None
-    assert recover_truncated_execute_json('{"accepted": true, "data": {"description": "Check", "score": NaN}}') is None
-    assert recover_truncated_execute_json(
-        '{"accepted": true, "data": {"description": "Valid detailed description before NaN token here", "score": NaN, "findings": [{"title": "cut'
-    ) is None
-    assert recover_truncated_execute_json('{"accepted": true, "data": {"description": "Bad lone surrogate \\uDC00 in string') is None
-    assert recover_truncated_execute_json('{"accepted": true, "data": {"description": "Bad high-surrogate prefix \\uD83D\\u00') is None
-
-    # Closed ```json``` fence followed by trailing prose/fences must NEVER be misread as EOF truncation.
-    closed_fence_with_trailing = (
-        '```json\n'
-        '{"accepted": true, "data": {"description": "Incomplete draft over forty characters long right here\n'
-        '```\n'
-        'Real findings after fence: root password is SuperSecretPassword! flag{REAL_SECRET_FLAG}'
-    )
-    assert recover_truncated_execute_json(closed_fence_with_trailing) is None
-
-    # Mid-number decimal/exponent EOF truncation (9., 1.5e-) must still salvage prior complete items.
-    for num_suffix in ("9.", "0.", "-0.", "1e", "1E", "1e+", "1.5e-"):
-        mid_num = (
-            '{"accepted": true, "data": {"description": "Confirmed SQLi on /login with full dump.", '
-            '"findings": [{"title": "SQLi", "description": "Dumped users"}], "cvss": ' + num_suffix
-        )
-        rec_num = recover_truncated_execute_json(mid_num)
-        assert rec_num is not None, f"Failed on trailing number {num_suffix!r}"
-        assert len(rec_num["data"]["findings"]) == 1
-        assert "cvss" not in rec_num["data"]
-
-    # Empty-prefix EOF truncation of "description" after complete findings/acquired must salvage complete items.
-    empty_desc_base = (
-        '{"accepted": true, "data": {"findings": [{"title": "Real SQLi", "description": "Dumped users"}], '
-        '"acquired": [{"type": "credential", "scope": "db:root"}], "description": "'
-    )
-    for tail_cut in ("", "\\", "\\u00", "\\uD83D"):
-        rec_empty = recover_truncated_execute_json(empty_desc_base + tail_cut)
-        assert rec_empty is not None, f"Failed on empty-prefix description cut {tail_cut!r}"
-        assert len(rec_empty["data"]["findings"]) == 1
-        assert rec_empty["data"]["acquired"] == [{"type": "credential", "scope": "db:root"}]
-
-    # Raw, inline-fenced, and multi-line unclosed ```json``` envelopes (including with nested
-    # {"accepted": true} target responses or triple backticks inside JSON strings) recover cleanly.
-    outer_with_nested_trunc = (
-        '{"accepted": true, "data": {"description": "Confirmed SSRF and auth bypass; root token is tok_REAL_SECRET.", '
-        '"acquired": [{"type": "token", "scope": "api:admin"}], '
-        '"findings": [{"kind": "security_vulnerability", "title": "Auth Bypass", "severity": "critical", "description": "Bypassed /api/auth"}, '
-        '{"kind": "security_vulnerability", "title": "Webhook SSRF", "severity": "high", '
-        '"response": {"accepted": true, "data": {"description": "Webhook accepted internal callback from 169.254.169.254 and returned'
-    )
-    rec_outer = recover_truncated_execute_json(outer_with_nested_trunc)
-    assert rec_outer is not None
-    assert "tok_REAL_SECRET" in rec_outer["data"]["description"]
-    assert rec_outer["data"]["acquired"] == [{"type": "token", "scope": "api:admin"}]
-    assert [f["title"] for f in rec_outer["data"]["findings"]] == ["Auth Bypass"]
-
-    raw_backticks = (
-        '{"accepted": true, "data": {"description": "Found README.md with ```bash\\nexport TOKEN=abc123\\n``` on /docs", '
-        '"findings": [{"title": "Token leak", "description": "TOKEN=abc123"}, {"title": "Cut'
-    )
-    for sample in (raw_backticks, "```json\n" + raw_backticks, "```json " + raw_backticks, "```json" + raw_backticks, "```\n" + raw_backticks):
-        rec_bt = recover_truncated_execute_json(sample)
-        assert rec_bt is not None
-        assert "TOKEN=abc123" in rec_bt["data"]["description"]
-        assert [f["title"] for f in rec_bt["data"]["findings"]] == ["Token leak"]
-
-    # Mixed prose, non-JSON fences, closed fences with trailing text, inline backticks, unclosed
-    # arrays, and broken envelopes MUST return None so lossless raw narrative fallback keeps 100% verbatim.
-    for prose_or_mixed in (
-        "Here is raw HTTP (flag{REAL_FLAG}):\n```http\nHTTP/1.1 200 OK\n\n```json\n"
-        '{"accepted": true, "data": {"description": "Target API example over forty chars long cut',
-        "Rejected step.\n"
-        '{"accepted": false, "data": {"description": "Out of scope", '
-        '"response": {"accepted": true, "data": {"description": "Target API mock response over forty characters long cut',
-        "Found root password Secret123! and flag{ROOT}.\n"
-        'API returned `{"accepted": true, "data": {"description": "Webhook echo payload exceeding forty characters cut',
-        "Found root password Secret123! and flag{ROOT}.\n"
-        'API returned ``{"accepted": true, "data": {"description": "Webhook echo payload exceeding forty characters cut',
-        '[{"title": "RCE", "description": "Found flag{REAL_SECRET}"}, "Raw output:\n'
-        '{"accepted": true, "data": {"description": "Target webhook over forty characters long cut',
-        '```json prefix {"accepted": false, "data": {"description": "Rejected\n'
-        '{"accepted": true, "data": {"description": "Target API docs example over forty characters long cut',
-        '```json {"accepted": true, "data": {"description": "Found flag{REAL_SECRET}:\n'
-        '```bash\nexport PASS=Secret123\n```\nTarget:\n'
-        '{"accepted": true, "data": {"description": "Target API docs example over forty characters long cut',
-        "~~~http\nHTTP/1.1 200 OK\nX-Flag: flag{REAL}\n\n"
-        '{"accepted": true, "data": {"description": "Target server API response over forty characters long cut',
-    ):
-        assert recover_truncated_execute_json(prose_or_mixed) is None
-
-    # Massive truncated findings[0] after brief summary with 0 complete findings (even when
-    # positive, negative, or empty pointer-only `acquired` preceded it) must return None so
-    # lossless raw narrative fallback preserves verbatim credentials/flags/PoCs.
-    for dropped_finding_case in (
-        '{"accepted": true, "data": {"description": "Tested /api/admin; see findings.", '
-        '"findings": [{"title": "Root RCE", "severity": "critical", '
-        '"description": "Executed id=root; /root/root.txt = flag{ROOT_FLAG_999}; hash $6$abc123',
-        '{"accepted": true, "data": {"description": "Dumped admin database; see findings.", '
-        '"acquired": [{"type": "credential", "scope": "db:root"}], '
-        '"findings": [{"title": "SQLi on /login", "severity": "critical", '
-        '"description": "Extracted root:SuperSecretPassword123! and flag{REAL_SECRET_999} via UNION SELECT',
-        '{"accepted": true, "data": {"description": "Tested /admin; see findings.", '
-        '"acquired": [{"type": "other", "scope": "srv:flag", "status": "not_found"}], '
-        '"findings": [{"title": "Root RCE", "description": "flag{ROOT_FLAG_999} dumped /etc/shadow',
-        '{"accepted": true, "data": {"description": "Tested /admin; see findings.", '
-        '"acquired": [{}], '
-        '"findings": [{"title": "Root RCE", "description": "flag{ROOT_FLAG_999} dumped /etc/shadow',
-    ):
-        assert recover_truncated_execute_json(dropped_finding_case) is None
-
-    # Deeply nested "data" inside raw_data must not trip depth cap and drop complete findings.
-    rec_deep_data = recover_truncated_execute_json(
-        '{"accepted": true, "data": {"description": "Confirmed RCE on /api/eval and dumped /etc/shadow.", '
-        '"findings": [{"title": "RCE", "description": "id=root"}], "data": {"data": {"deep": "cut'
-    )
-    assert rec_deep_data is not None
-    assert [f["title"] for f in rec_deep_data["data"]["findings"]] == ["RCE"]
-
-    # Linear-time regex guard: padded spaces, long non-whitespace runs + backtick, and minified
-    # inline-fenced JSON containing a backtick must never exhibit quadratic/cubic backtracking.
-    import time as _time
-    t0 = _time.perf_counter()
-    assert recover_truncated_execute_json("```" + (" " * 20_000) + "x\n{\"accepted\": true") is None
-    assert recover_truncated_execute_json("```json " + (" " * 5_000) + "`\n{\"accepted\": true") is None
-    assert recover_truncated_execute_json("```" + ("a" * 20_000) + "`\n{\"accepted\": true") is None
-    minified_inline = '```json{"accepted":true,"data":{"description":"' + ("A" * 15_000) + '`id`'
-    rec_minified = recover_truncated_execute_json(minified_inline)
-    assert rec_minified is not None
-    assert "`id`" in rec_minified["data"]["description"]
-    assert (_time.perf_counter() - t0) < 0.5
-
-    # 4. Execute _salvage_timed_out_execute uses partial-JSON recovery on mid-string truncated wrap-up
-    #    instead of dumping raw broken JSON prose.
     pi_session_stdout = json.dumps({"type": "session", "id": "sess-trunc-1"}) + "\n"
     pi_wrapup_stdout = json.dumps({
         "type": "message_end",
@@ -3730,13 +3534,16 @@ def test_recover_truncated_execute_json_salvages_complete_items_only() -> None:
     }) + "\n"
 
     class _WrapupManager:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
         def write_text_file(self, *args, **kwargs):
             pass
 
         def build_exec_process(self, *args, **kwargs):
             return SimpleNamespace(
                 start=lambda: None,
-                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=pi_wrapup_stdout, stderr=""),
+                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=self.stdout, stderr=""),
             )
 
     wcfg = SimpleNamespace(
@@ -3749,9 +3556,10 @@ def test_recover_truncated_execute_json_salvages_complete_items_only() -> None:
             "PI_PROVIDER_API": "openai-completions",
         },
     )
+    # 1. Mid-JSON token-limit truncation preserves 100% raw verbatim evidence as inconclusive Fact.
     salvaged = execute_task._salvage_timed_out_execute(
         PiDriver(local=False),
-        _WrapupManager(),
+        _WrapupManager(pi_wrapup_stdout),
         "ctr-1",
         wcfg,
         {},
@@ -3767,38 +3575,21 @@ def test_recover_truncated_execute_json_salvages_complete_items_only() -> None:
     s_kind, s_data = salvaged
     assert s_kind == "fact"
     assert s_data["test_result"] == "inconclusive"
-    assert len(s_data["findings"]) == 1
-    assert s_data["findings"][0]["title"] == "SQLi on /login"
-    assert s_data["acquired"] == [{"type": "credential", "scope": "db:root"}]
+    assert "SuperSecretPassword123!" in s_data["description"]
+    assert "flag{REAL_SECRET_999}" in s_data["description"]
 
-    # 5. Non-string-boundary EOF truncation (trailing comma where required_closing_delimiters returns '']}}''
-    #    and apply_closing_delimiters fails) must fall through cleanly to recover_truncated_execute_json.
-    trailing_comma_trunc = (
-        '{"accepted": true, "data": {"description": "Confirmed SQLi on /login with verbatim proof.", '
-        '"findings": [{"title": "SQLi", "description": "Dumped users"}, '
-    )
-    pi_comma_wrapup_stdout = json.dumps({
+    # 2. stopReason == "toolUse" pre-tool narration is NOT salvaged as a Fact.
+    tooluse_stdout = json.dumps({
         "type": "message_end",
         "message": {
             "role": "assistant",
-            "stopReason": "length",
-            "content": [{"type": "text", "text": trailing_comma_trunc}],
+            "stopReason": "toolUse",
+            "content": [{"type": "text", "text": "Let me run a long command to inspect the host now..."}],
         },
     }) + "\n"
-
-    class _CommaWrapupManager:
-        def write_text_file(self, *args, **kwargs):
-            pass
-
-        def build_exec_process(self, *args, **kwargs):
-            return SimpleNamespace(
-                start=lambda: None,
-                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=pi_comma_wrapup_stdout, stderr=""),
-            )
-
-    salvaged_comma = execute_task._salvage_timed_out_execute(
+    unsalvaged = execute_task._salvage_timed_out_execute(
         PiDriver(local=False),
-        _CommaWrapupManager(),
+        _WrapupManager(tooluse_stdout),
         "ctr-1",
         wcfg,
         {},
@@ -3810,12 +3601,27 @@ def test_recover_truncated_execute_json_salvages_complete_items_only() -> None:
         "proj_trunc",
         "s100",
     )
-    assert salvaged_comma is not None
-    c_kind, c_data = salvaged_comma
-    assert c_kind == "fact"
-    assert c_data["test_result"] == "inconclusive"
-    assert len(c_data["findings"]) == 1
-    assert c_data["findings"][0]["title"] == "SQLi"
+    assert unsalvaged is None
+
+    # 3. Direct _parse_or_recover_execute_answer raw narrative fallback also sets test_result='inconclusive'.
+    raw_kind, raw_data = execute_task._parse_or_recover_execute_answer(
+        SimpleNamespace(type_name="mock"),
+        _WrapupManager(""),
+        "ctr-1",
+        wcfg,
+        {},
+        None,
+        SimpleNamespace(session="s1"),
+        ProcessResult(returncode=0, stdout="", stderr=""),
+        "Found sensitive backup archive containing admin credentials and raw proof without JSON wrapper.",
+        None,
+        None,
+        "proj_trunc",
+        "s101",
+    )
+    assert raw_kind == "fact"
+    assert raw_data["test_result"] == "inconclusive"
+    assert "admin credentials" in raw_data["description"]
 
 
 def test_default_prompts_encode_epistemic_completion_boundary_and_delta_rules() -> None:
@@ -3869,32 +3675,81 @@ function mount(env, initialNow) {{
   }};
 }}
 
-const m = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: '1800', CAIRN_BASH_TIMEOUT_SECONDS: '300' }}, 1_000_000);
+const m = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: '1800', CAIRN_BASH_TIMEOUT_SECONDS: '300', CAIRN_BASH_TIMEOUT_MAX_SECONDS: '600' }}, 1_000_000);
 try {{
   // Early in step (1800s left): default 300s preserved, no warning appended.
-  const e1 = {{ toolName: 'bash', input: {{}} }};
+  const e1 = {{ toolName: 'bash', toolCallId: 'c1', input: {{}} }};
   assert.equal(await m.handlers.tool_call(e1), undefined);
   assert.equal(e1.input.timeout, 300);
-  const r1 = await m.handlers.tool_result({{ toolName: 'bash', content: [{{ type: 'text', text: 'ok' }}] }});
+  const r1 = await m.handlers.tool_result({{ toolName: 'bash', toolCallId: 'c1', content: [{{ type: 'text', text: 'ok' }}] }});
   assert.equal(r1, undefined);
 
-  // 120s left (<=180s warn, >45s block): bash timeout clamped to 120 - 60 = 60s, tool_result warns.
+  // Explicit requested > hardMax (900 > 600): clamped to 600s and 1-line tmux notice appended.
+  const eClamp = {{ toolName: 'bash', toolCallId: 'c_clamp', input: {{ timeout: 900 }} }};
+  assert.equal(await m.handlers.tool_call(eClamp), undefined);
+  assert.equal(eClamp.input.timeout, 600);
+  const rRead = await m.handlers.tool_result({{ toolName: 'read', toolCallId: 'c_read', content: [{{ type: 'text', text: 'file' }}] }});
+  assert.equal(rRead, undefined);
+  const rClamp = await m.handlers.tool_result({{ toolName: 'bash', toolCallId: 'c_clamp', content: [{{ type: 'text', text: 'done' }}] }});
+  assert.equal(rClamp.content.length, 2);
+  assert.match(rClamp.content[1].text, /Timeout clamped: requested 900s -> 600s/);
+
+  // 120s left (<=180s warn, >15s block): bash timeout clamped to 120 - 30 = 90s, tool_result warns.
   m.setNow(1_000_000 + 1680 * 1000);
-  const e2 = {{ toolName: 'bash', input: {{ timeout: 300 }} }};
+  const e2 = {{ toolName: 'bash', toolCallId: 'c2', input: {{ timeout: 300 }} }};
   assert.equal(await m.handlers.tool_call(e2), undefined);
-  assert.equal(e2.input.timeout, 60);
-  const r2 = await m.handlers.tool_result({{ toolName: 'bash', content: [{{ type: 'text', text: 'out' }}] }});
+  assert.equal(e2.input.timeout, 90);
+  const r2 = await m.handlers.tool_result({{ toolName: 'bash', toolCallId: 'c2', content: [{{ type: 'text', text: 'out' }}] }});
   assert.equal(r2.content.length, 2);
   assert.match(r2.content[1].text, /Time budget: ~120s remaining/);
 
-  // 30s left (<=45s block): bash is blocked, read is NOT blocked.
+  // 30s left (>15s block): quick bash commands STILL allowed (clamped to 10s), NOT prematurely blocked.
   m.setNow(1_000_000 + 1770 * 1000);
-  const e3 = {{ toolName: 'bash', input: {{}} }};
+  const eQuick = {{ toolName: 'bash', toolCallId: 'c3', input: {{ timeout: 30 }} }};
+  assert.equal(await m.handlers.tool_call(eQuick), undefined);
+  assert.equal(eQuick.input.timeout, 10);
+
+  // 10s left (<=15s block): bash is blocked, read is NOT blocked.
+  m.setNow(1_000_000 + 1790 * 1000);
+  const e3 = {{ toolName: 'bash', toolCallId: 'c4', input: {{}} }};
   const blocked = await m.handlers.tool_call(e3);
   assert.equal(blocked.block, true);
-  assert.match(blocked.reason, /~30s left/);
+  assert.match(blocked.reason, /~10s left/);
   const eRead = {{ toolName: 'read', input: {{ path: '/tmp/out' }} }};
   assert.equal(await m.handlers.tool_call(eRead), undefined);
+  // Interleaved no-id clamped call + with-id unclamped call: with-id call must NOT steal lastClamped.
+  const m2 = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: '1800', CAIRN_BASH_TIMEOUT_SECONDS: '300', CAIRN_BASH_TIMEOUT_MAX_SECONDS: '600' }}, 2_000_000);
+  try {{
+    const eNoIdClamp = {{ toolName: 'bash', input: {{ timeout: 900 }} }};
+    assert.equal(await m2.handlers.tool_call(eNoIdClamp), undefined);
+    const eWithIdOk = {{ toolName: 'bash', toolCallId: 'id-ok', input: {{ timeout: 120 }} }};
+    assert.equal(await m2.handlers.tool_call(eWithIdOk), undefined);
+    const rWithIdOk = await m2.handlers.tool_result({{ toolName: 'bash', toolCallId: 'id-ok', content: [{{ type: 'text', text: 'ok' }}] }});
+    assert.equal(rWithIdOk, undefined);
+    const rNoIdClamp = await m2.handlers.tool_result({{ toolName: 'bash', content: [{{ type: 'text', text: 'done' }}] }});
+    assert.match(rNoIdClamp.content[1].text, /Timeout clamped: requested 900s -> 600s/);
+
+    // Stale no-id clamp cleared when a later unclamped no-id bash call starts before prior tool_result.
+    await m2.handlers.tool_call({{ toolName: 'bash', input: {{ timeout: 900 }} }});
+    await m2.handlers.tool_call({{ toolName: 'bash', input: {{ timeout: 100 }} }});
+    const rCleared = await m2.handlers.tool_result({{ toolName: 'bash', content: [{{ type: 'text', text: 'clean' }}] }});
+    assert.equal(rCleared, undefined);
+  }} finally {{
+    m2.restore();
+  }}
+
+  // Small stepTimeout (60s / 30s) preserves at least blockSec margin before step deadline.
+  for (const [stepSec, remSec, expectedCap] of [[60, 8, 2], [30, 5, 2]]) {{
+    const ms = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: String(stepSec), CAIRN_BASH_TIMEOUT_SECONDS: '300' }}, 3_000_000);
+    try {{
+      ms.setNow(3_000_000 + (stepSec - remSec) * 1000);
+      const eSmall = {{ toolName: 'bash', toolCallId: 's1', input: {{ timeout: 60 }} }};
+      assert.equal(await ms.handlers.tool_call(eSmall), undefined);
+      assert.equal(eSmall.input.timeout, expectedCap);
+    }} finally {{
+      ms.restore();
+    }}
+  }}
 }} finally {{
   m.restore();
 }}
@@ -4270,21 +4125,48 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
         load_prompt,
     )
 
-    # 1. Anchor normalization handles trailing notes, HTTP methods, IPv6, URL '+', CJK, and root '/'.
+    from cairn.server.models import is_informational_finding_kind
+
+    # 1. Anchor normalization handles URIs, Cloud ARNs, IPv6, URL '+', HTTP methods, and root '/'.
     assert _primary_finding_anchor("http://geo.test/api/formatters/ (XSLT RCE)") == "http://geo.test/api/formatters"
     assert _primary_finding_anchor("http://geo.test/api/formatters + /srv/spool") == "http://geo.test/api/formatters"
     assert _primary_finding_anchor("http://[::1]:8080/admin (note)") == "http://[::1]:8080/admin"
     assert _primary_finding_anchor("http://[2001:db8::1]:9090/metrics") == "http://[2001:db8::1]:9090/metrics"
     assert _primary_finding_anchor("[::1]:8080") == "[::1]:8080"
+    assert _primary_finding_anchor("smb://10.0.0.1/C$ (admin share)") == "smb://10.0.0.1/c$"
+    assert _primary_finding_anchor("ldaps://dc01.example/CN=Users") == "ldaps://dc01.example/cn=users"
+    assert _primary_finding_anchor("arn:aws:iam::123456789012:role/Admin (overprivileged)") == "arn:aws:iam::123456789012:role/admin"
     assert _primary_finding_anchor("GET /api/v1/a+b") == "/api/v1/a+b"
     assert _primary_finding_anchor("GET /api/v1/a+c") == "/api/v1/a+c"
     assert _primary_finding_anchor("POST /api/login") == "/api/login"
     assert _primary_finding_anchor("POST /api/users") == "/api/users"
     assert _primary_finding_anchor("/") == "/"
     assert _primary_finding_anchor("和平门服务") == "和平门服务"
-    assert _primary_finding_anchor("GN01 与 WKSTN01") == "gn01"
+    assert _primary_finding_anchor("GN01 + WKSTN01") == "gn01"
     assert _primary_finding_anchor("CN=GroupPolicy_Audit,CN=Templates") == "cn=grouppolicy_audit"
     assert _primary_finding_anchor("CN=GP Management,OU=Groups") == "cn=gp management"
+    assert is_informational_finding_kind("observation") is True
+    assert is_informational_finding_kind("configuration_observation") is True
+    assert is_informational_finding_kind("cloud_service_inventory") is True
+    assert is_informational_finding_kind("endpoint_characterization") is True
+    assert is_informational_finding_kind("recon_ports") is True
+    assert is_informational_finding_kind("service_state") is True
+    assert is_informational_finding_kind("network_reachability") is True
+    assert is_informational_finding_kind("network_service_mapping") is True
+    for real_vuln_kind in (
+        "security_vulnerability",
+        "user_enumeration",
+        "oauth_missing_state",
+        "session_state",
+        "auth_state",
+        "exposed_terraform_state",
+        "insecure_object_state",
+        "path_mapping",
+        "weak_certificate_mapping",
+        "insecure_role_mapping",
+        "ssrf_reachability",
+    ):
+        assert is_informational_finding_kind(real_vuln_kind) is False, real_vuln_kind
     import time as _time
     t_anchor = _time.perf_counter()
     assert _primary_finding_anchor("a" + (" " * 20_000) + "b") == "a b"
@@ -4389,8 +4271,7 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     assert len(exec_ctx.encode("utf-8")) < 60_000
     assert EXECUTE_UNREF_CAP_FACT_MAX_BYTES == 20 * 1024
 
-    # 2b. Isolated 'other' capability exclusion: even with only 1 actionable cap and 1 'other' cap,
-    #     'other' capability stays in the ledger but is NOT auto-inlined into # Relevant Facts.
+    # 2b. Isolated 'other' capability exclusion + full <=4000-char preservation for unreferenced cap facts.
     isolated_caps = [
         SimpleNamespace(type="credential", value_ref="f005", source_fact_id="f005", scope="svc:cred"),
         SimpleNamespace(type="other", value_ref="f006", source_fact_id="f006", scope="svc:note"),
@@ -4399,8 +4280,19 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     iso_relevant = exec_iso.split("# Relevant Facts", 1)[1]
     assert "[other] source: f006" in exec_iso.split("# Project:", 1)[0]
     assert "- f005 [" in iso_relevant
+    assert ("X" * 3500) in iso_relevant
     assert f"artifact/art_{5:032x}" in iso_relevant
     assert "- f006 [" not in iso_relevant
+
+    # 2b2. Tight byte budgets (8 KiB / 16 KiB) fit unreferenced capability facts via byte-aware
+    #      pointer-preserving compaction instead of silently dropping them to 0 shown.
+    for tight_cap_limit in (8192, 16384):
+        tight_cap_ctx = build_execute_context(
+            proj_div, proj_div.steps[0], byte_limit=tight_cap_limit, capabilities=[isolated_caps[0]],
+        )
+        tight_rel = tight_cap_ctx.split("# Relevant Facts", 1)[1]
+        assert "- f005 [" in tight_rel
+        assert f"artifact/art_{5:032x}" in tight_rel
 
     # 2c. Tight findings_slice_limit computes truthful (+N similar) against the ACTUAL fitted subset.
     tight_dup_proj = ProjectDetail(
@@ -4471,3 +4363,6 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     assert "secondary reference" in execute_prompt
     agents_md = (Path(__file__).resolve().parents[2] / "container-exegol" / "AGENTS.md").read_text(encoding="utf-8")
     assert "CPU-heavy" in agents_md
+    kali_agents_md = (Path(__file__).resolve().parents[2] / "container" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "CPU-heavy" in kali_agents_md
+    assert "未填写" not in kali_agents_md

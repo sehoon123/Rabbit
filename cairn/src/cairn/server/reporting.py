@@ -23,6 +23,7 @@ from xml.parsers import expat
 import requests
 from fastapi import HTTPException
 
+from cairn.server.models import is_informational_finding_kind
 from cairn.server.services import utcnow
 
 LOG = logging.getLogger(__name__)
@@ -35,25 +36,6 @@ SEVERITY_RANK: dict[str, int] = {
     "info": 4,
 }
 VALID_REVIEW_STATUSES = {"confirmed", "ignored"}
-
-_INFORMATIONAL_KINDS = {
-    "observation",
-    "security_observation",
-    "negative_result",
-    "recon",
-    "recon_service_inventory",
-    "recon_service_map",
-    "attack_surface",
-    "endpoint_characterization",
-    "host_privesc_enumeration",
-    "ad_enumeration",
-    "adcs_enumeration",
-    "security_assessment",
-    "service_state",
-    "network_reachability",
-    "network_service_mapping",
-    "configuration_observation",
-}
 
 _INLINE_ARTIFACT_REF_RE = re.compile(r"\[Full output:\s*artifact(?:/|\s+id\s+)([A-Za-z0-9_.-]+)\]")
 _ENV_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
@@ -768,7 +750,7 @@ def serialize_vulnerability_item(context: dict[str, Any]) -> dict[str, Any]:
 def _is_non_exploitable_observation(finding: dict[str, Any], fact: dict[str, Any] | None) -> bool:
     kind = (finding.get("kind") or "").strip().lower()
     severity = (finding.get("severity") or "info").strip().lower()
-    return severity == "info" or kind in _INFORMATIONAL_KINDS
+    return severity == "info" or is_informational_finding_kind(kind)
 
 
 def _detect_primary_language(text: str) -> str:

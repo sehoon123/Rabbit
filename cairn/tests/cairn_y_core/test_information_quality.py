@@ -491,14 +491,14 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     from cairn.dispatcher.prompting import MAX_EVIDENCE_DESCRIPTION, MAX_NORMAL_DESCRIPTION
 
     supported_description = "s" * (MAX_EVIDENCE_DESCRIPTION + 200)
-    keyword_description = "credential " + "k" * (MAX_EVIDENCE_DESCRIPTION + 200)
+    artifact_description = "artifact-backed " + "k" * (MAX_EVIDENCE_DESCRIPTION + 200)
     normal_description = "n" * (MAX_NORMAL_DESCRIPTION + 200)
     negative_description = "found " + "x" * (MAX_EVIDENCE_DESCRIPTION + 200)
-    another_unstructured_description = "ordinary " + "o" * (MAX_NORMAL_DESCRIPTION + 200)
+    keyword_only_description = "credential " + "o" * (MAX_NORMAL_DESCRIPTION + 200)
     facts = [
         _fact("origin", "synthetic origin"),
         _fact("f001", supported_description, test_result="supported"),
-        _fact("f002", keyword_description),
+        _fact("f002", artifact_description, artifact_ids=["art_00000000000000000000000000000001"]),
         _fact("f003", normal_description),
         _fact(
             "f004",
@@ -506,7 +506,7 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
             kind="negative_result",
             test_result="not_observed",
         ),
-        _fact("f005", another_unstructured_description),
+        _fact("f005", keyword_only_description),
     ]
     step = Step(
         id="s001",
@@ -526,10 +526,10 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
 
     marker = "... [truncated]"
     assert rendered_descriptions["f001"] == supported_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
-    assert rendered_descriptions["f002"] == keyword_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
+    assert rendered_descriptions["f002"] == artifact_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
     assert rendered_descriptions["f003"] == normal_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
     assert rendered_descriptions["f004"] == negative_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
-    assert rendered_descriptions["f005"] == another_unstructured_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
+    assert rendered_descriptions["f005"] == keyword_only_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
 
 
 def test_execute_context_remains_bounded_with_many_evidence_bearing_facts():

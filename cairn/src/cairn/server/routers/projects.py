@@ -641,7 +641,7 @@ def _execution_trace_document(row) -> dict:
         **_execution_trace_list_item(row),
         "version": 1,
         "diagnostic_only": True,
-        "redaction": "credentials_removed",
+        "redaction": "none",
         "complete": False,
         "summary": {
             "parse_errors": None,

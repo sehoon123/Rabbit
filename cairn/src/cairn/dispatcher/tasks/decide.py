@@ -13,7 +13,6 @@ from cairn.dispatcher.workers.registry import get_driver
 
 LOG = logging.getLogger(__name__)
 DECIDE_NO_PROGRESS_SECONDS = 900.0
-DECIDE_MAX_SECONDS = 1800.0
 
 # Only the shapes this module itself emits reach the log. Model-authored ids are
 # NOT all graph-validated (sub_goals have no validator and complete_goal returns

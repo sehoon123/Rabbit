@@ -12,10 +12,10 @@ from cairn.dispatcher.config import DispatchConfig, LocalConfig
 from cairn.dispatcher.models import RunningTask
 from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity, ExecuteIdentity
 from cairn.dispatcher.prompting import (
-    INFORMATIONAL_FINDING_KINDS,
     build_decision_context,
     build_execute_context,
 )
+from cairn.server.models import is_informational_finding_kind
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
@@ -522,7 +522,7 @@ class DispatcherLoop:
         finding_ids = tuple(
             finding.id for finding in (getattr(project, "findings", None) or ())
             if getattr(finding, "severity", None) in {"critical", "high", "medium"}
-            and str(getattr(finding, "kind", "") or "").strip().lower() not in INFORMATIONAL_FINDING_KINDS
+            and not is_informational_finding_kind(getattr(finding, "kind", None))
         )
         capability_ids = tuple(
             capability.id for capability in (capabilities or ())

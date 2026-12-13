@@ -325,3 +325,39 @@ class PublishFactRequest(BaseModel):
 class FinishStepRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     outcome_fact_id: str
+
+
+_INFORMATIONAL_EXACT_KINDS: frozenset[str] = frozenset({
+    "observation",
+    "negative_result",
+    "recon",
+    "reconnaissance",
+    "inventory",
+    "enumeration",
+    "attack_surface",
+    "service_state",
+    "service_mapping",
+    "network_reachability",
+    "network_service_mapping",
+})
+_INFORMATIONAL_KIND_PREFIXES: tuple[str, ...] = ("recon_", "reconnaissance_")
+_INFORMATIONAL_KIND_SUFFIXES: tuple[str, ...] = (
+    "_observation",
+    "_inventory",
+    "_characterization",
+    "_assessment",
+    "_service_mapping",
+    "_service_state",
+)
+
+
+def is_informational_finding_kind(kind: str | None) -> bool:
+    """Return True when a Finding kind denotes routine recon/observation rather than a vulnerability."""
+    norm = str(kind or "").strip().lower()
+    if not norm:
+        return False
+    return (
+        norm in _INFORMATIONAL_EXACT_KINDS
+        or norm.startswith(_INFORMATIONAL_KIND_PREFIXES)
+        or norm.endswith(_INFORMATIONAL_KIND_SUFFIXES)
+    )

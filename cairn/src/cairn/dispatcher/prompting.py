@@ -8,6 +8,8 @@ from typing import Any
 
 import yaml
 
+from cairn.server.models import is_informational_finding_kind
+
 
 PROMPT_GROUP_ALIASES: dict[str, str] = {
     "v2": "default",
@@ -46,12 +48,12 @@ _HTTP_METHOD_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _TECH_TOKEN_START_RE = re.compile(
-    r"^(?:https?://|/|\[[0-9a-fA-F:]+\](?::\d+)?|[\w.-]+:\d+)",
+    r"^(?:[a-z][a-z0-9+.-]*://|arn:|/|\[[0-9a-fA-F:]+\](?::\d+)?|[\w.-]+:\d+)",
     re.IGNORECASE,
 )
 _TECH_TOKEN_SEP_RE = re.compile(r"[;,|]")
 _PROSE_ANCHOR_SPLIT_RE = re.compile(
-    r"[;,|(—–]|\s(?:\[|\+\s|(?:and|with|via)\b|[与和]\s)",
+    r"[;,|(—–]|\s(?:\[|\+\s|(?:and|with|via)\b)",
     re.IGNORECASE,
 )
 _SEVERITY_ORDER: dict[str, int] = {
@@ -61,24 +63,6 @@ _SEVERITY_ORDER: dict[str, int] = {
     "low": 3,
     "info": 4,
 }
-INFORMATIONAL_FINDING_KINDS: frozenset[str] = frozenset({
-    "observation",
-    "security_observation",
-    "negative_result",
-    "recon",
-    "recon_service_inventory",
-    "recon_service_map",
-    "attack_surface",
-    "endpoint_characterization",
-    "host_privesc_enumeration",
-    "ad_enumeration",
-    "adcs_enumeration",
-    "security_assessment",
-    "service_state",
-    "network_reachability",
-    "network_service_mapping",
-    "configuration_observation",
-})
 _CTF_RE = re.compile(
     r"(?:\bctf\b|capture\s+the\s+flag|\b(?:user|root|all|final)\s+flags?\b|플래그|깃발)",
     re.IGNORECASE,
@@ -114,10 +98,6 @@ def detect_goal_mode(goal_description: str, explicit_mode: str | None = None) ->
     if _CTF_RE.search(goal_description):
         return "ctf"
     return "general"
-
-
-def _context_fact_description(description: str, goal_mode: str = "general") -> str:
-    return description
 
 
 def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
@@ -176,8 +156,7 @@ def _normalize_scope_key(scope: str | None) -> str | None:
 
 
 def _is_informational_finding(finding) -> bool:
-    kind = str(getattr(finding, "kind", "") or "").strip().lower()
-    return kind in INFORMATIONAL_FINDING_KINDS
+    return is_informational_finding_kind(getattr(finding, "kind", None))
 
 
 def _finding_sort_key(item: tuple[int, Any]) -> tuple[int, int, int]:
@@ -411,26 +390,12 @@ def _truncate_preserving_pointer_bytes(description: str, max_bytes: int) -> str:
 
 
 def is_evidence_bearing(fact) -> bool:
-    """Return whether a fact carries directly usable evidence for the next step."""
+    """Return whether a fact carries structured evidence warranting the extended description cap."""
     if fact.test_result == "supported":
         return True
     if getattr(fact, "artifact_ids", None):
         return True
-    if fact.kind == "negative_result":
-        return False
-
-    description = (fact.description or "").lower()
-    return any(
-        keyword in description
-        for keyword in (
-            "credential", "password", "token", "session", "key", "admin", "access",
-            "authenticated", "injection", "exploit", "rce", "xxe", "ssrf", "sqli",
-            "lfi", "ssti", "idor", "bypass", "shell", "flag", "hash", "cookie", "jwt",
-            "ssh", "root", "found", "extracted",
-            "비밀번호", "패스워드", "자격", "토큰", "세션", "관리자", "취약", "주입",
-            "권한", "플래그", "성공", "획득", "유출", "인증", "우회", "쉘",
-        )
-    )
+    return False
 
 
 def build_execute_context(
@@ -452,10 +417,6 @@ def build_execute_context(
         for goal in project.goals
         if getattr(goal, "status", "active") == "active"
     )
-    mode = detect_goal_mode(
-        active_goal_description,
-        explicit_mode=getattr(project.project, "mode", None),
-    )
 
     if len(hints.encode("utf-8")) > byte_limit // 2:
         hints = _truncate_utf8(hints, max(1, byte_limit // 2), "... [truncated]\n\n")
@@ -473,8 +434,7 @@ def build_execute_context(
     lines.append(f"\n# Current Step: {getattr(step, 'id', 'unknown')}")
     lines.append(f"Description: {getattr(step, 'description', '')}")
 
-    origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
-    origin_text = _context_fact_description(origin, mode)
+    origin_text = next((fact.description for fact in project.facts if fact.id == "origin"), "")
     max_origin_bytes = max(256, byte_limit // 4)
     if len(origin_text.encode("utf-8")) > max_origin_bytes:
         origin_text = _truncate_utf8(origin_text, max_origin_bytes)
@@ -532,7 +492,7 @@ def build_execute_context(
         for idx, (finding, group_key, group_total) in enumerate(diverse_findings):
             loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
             f_desc = _truncate_preserving_pointer_bytes(
-                _context_fact_description(getattr(finding, "description", "") or "", mode),
+                getattr(finding, "description", "") or "",
                 400,
             )
             # Reserve worst-case (+N similar) width on each group's first representative so final
@@ -646,7 +606,7 @@ def build_execute_context(
             else MAX_NORMAL_DESCRIPTION
         )
         description = _truncate_preserving_pointer(
-            _context_fact_description(fact.description, mode),
+            fact.description,
             description_limit,
         )
         tr = getattr(fact, "test_result", None)
@@ -662,14 +622,19 @@ def build_execute_context(
             rendered_size + min(EXECUTE_UNREF_CAP_FACT_MAX_BYTES, max(512, byte_limit // 4)),
         )
         for fact in unref_cap_facts:
-            description = _truncate_preserving_pointer(
-                _context_fact_description(fact.description, mode),
-                MAX_NORMAL_DESCRIPTION,
-            )
             tr = getattr(fact, "test_result", None)
             tag = f"{fact.kind}, {tr}" if tr and tr != fact.kind else fact.kind
-            fact_line = f"- {fact.id} [{tag}] {description}"
-            if not append_within_budget(fact_line, unref_cap_limit):
+            prefix = f"- {fact.id} [{tag}] "
+            avail_bytes = unref_cap_limit - rendered_size - len(prefix.encode("utf-8")) - 1
+            if avail_bytes < 128:
+                break
+            description = _truncate_preserving_pointer(
+                fact.description,
+                MAX_EVIDENCE_DESCRIPTION,
+            )
+            if len(description.encode("utf-8")) > avail_bytes:
+                description = _truncate_preserving_pointer_bytes(description, avail_bytes)
+            if not append_within_budget(prefix + description, unref_cap_limit):
                 continue
             shown += 1
 
@@ -795,7 +760,7 @@ def build_decision_context(
         {
             "id": project.project.id,
             "title": project.project.title,
-            "origin": _context_fact_description(origin, mode),
+            "origin": origin,
         },
     )
     goals_section = _decision_section(
@@ -853,7 +818,7 @@ def build_decision_context(
                 if avail_desc < 32:
                     continue
                 desc_preview = _truncate_preserving_pointer_bytes(
-                    _context_fact_description(getattr(finding, "description", "") or "", mode),
+                    getattr(finding, "description", "") or "",
                     min(300, avail_desc),
                 )
                 line = line_prefix + desc_preview
@@ -899,7 +864,7 @@ def build_decision_context(
     for fact in project.facts:
         fact_data = fact.model_dump(mode="json", exclude_none=True)
         fact_data.pop("producer_execution_id", None)
-        fact_data["description"] = _context_fact_description(fact.description, mode)
+        fact_data["description"] = fact.description
         rendered_facts[fact.id] = yaml.safe_dump(
             [fact_data],
             allow_unicode=True,
@@ -928,7 +893,7 @@ def build_decision_context(
                     continue
                 fact_data = fact.model_dump(mode="json", exclude_none=True)
                 fact_data.pop("producer_execution_id", None)
-                desc = _context_fact_description(fact.description, mode)
+                desc = fact.description
                 fact_data["description"] = ""
                 overhead_bytes = len(
                     yaml.safe_dump([fact_data], allow_unicode=True, sort_keys=False).encode("utf-8")

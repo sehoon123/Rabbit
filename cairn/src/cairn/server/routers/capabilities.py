@@ -68,7 +68,7 @@ def create_capability(project_id: str, body: CreateCapabilityRequest):
             capability_id = existing["id"]
             conn.execute(
                 "UPDATE capabilities "
-                "SET value_ref=?, acquired_at=?, source_fact_id=COALESCE(source_fact_id, ?) "
+                "SET value_ref=?, acquired_at=?, source_fact_id=COALESCE(?, source_fact_id) "
                 "WHERE project_id=? AND id=?",
                 (body.value_ref, now, body.source_fact_id, project_id, capability_id),
             )

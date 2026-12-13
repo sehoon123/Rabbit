@@ -9,7 +9,6 @@ import uuid
 from cairn.dispatcher.contracts import parse_json_output, validate_execute_payload
 from cairn.dispatcher.output_parser import (
     apply_closing_delimiters,
-    recover_truncated_execute_json,
     required_closing_delimiters,
     serialization_diagnostic,
 )
@@ -138,41 +137,57 @@ def _normalize_capability_scope(scope: str | None) -> str | None:
     return collapsed or None
 
 
-def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> None:
-    if _is_negative_or_unverified_capability(acquired):
-        LOG.info(
-            "skipping unverified/negative capability entry project=%s step=%s scope=%s",
-            project.project.id, step.id, str(acquired.get("scope", ""))[:80],
-        )
-        return
-    cap_type = acquired.get("type", "other")
-    if not isinstance(cap_type, str) or cap_type not in VALID_CAPABILITY_TYPES:
-        cap_type = "other"
-    value_ref = _optional_str(acquired.get("value_ref")) or fact_id
-    scope = _normalize_capability_scope(_optional_str(acquired.get("scope")))
-
-    try:
-        result = _retry_transient(
-            lambda: client.create_capability(
-                project.project.id, cap_type, value_ref, scope, fact_id,
+def _commit_capabilities(
+    client, project, step, fact_id: str, acquired_items: list[dict],
+) -> None:
+    """Validate, deduplicate intra-step, and commit explicitly acquired capabilities."""
+    seen_step_caps: set[tuple[object, ...]] = set()
+    for acquired in acquired_items:
+        if _is_negative_or_unverified_capability(acquired):
+            LOG.info(
+                "skipping unverified/negative capability entry project=%s step=%s scope=%s",
+                project.project.id, step.id, str(acquired.get("scope", ""))[:80],
             )
+            continue
+        raw_cap_type = acquired.get("type", "other")
+        cap_type = (
+            raw_cap_type
+            if isinstance(raw_cap_type, str) and raw_cap_type in VALID_CAPABILITY_TYPES
+            else "other"
         )
-        if getattr(result, "status_code", None) == 422:
+        scope = _normalize_capability_scope(_optional_str(acquired.get("scope")))
+        value_ref = _optional_str(acquired.get("value_ref")) or fact_id
+        dedup_key: tuple[object, ...] = (
+            (cap_type, scope.lower())
+            if scope is not None
+            else (cap_type, None, value_ref)
+        )
+        if dedup_key in seen_step_caps:
+            continue
+        seen_step_caps.add(dedup_key)
+
+        try:
             result = _retry_transient(
-                lambda: client.create_capability(
-                    project.project.id, cap_type, fact_id, scope, fact_id,
+                lambda ct=cap_type, vr=value_ref, sc=scope: client.create_capability(
+                    project.project.id, ct, vr, sc, fact_id,
                 )
             )
-        if not result.ok:
+            if getattr(result, "status_code", None) == 422:
+                result = _retry_transient(
+                    lambda ct=cap_type, sc=scope: client.create_capability(
+                        project.project.id, ct, fact_id, sc, fact_id,
+                    )
+                )
+            if not result.ok:
+                LOG.warning(
+                    "capability commit failed project=%s step=%s error=%s",
+                    project.project.id, step.id, str(getattr(result, "text", ""))[:100],
+                )
+        except Exception as exc:
             LOG.warning(
-                "capability commit failed project=%s step=%s error=%s",
-                project.project.id, step.id, str(getattr(result, "text", ""))[:100],
+                "capability commit error project=%s step=%s error=%s",
+                project.project.id, step.id, exc,
             )
-    except Exception as exc:
-        LOG.warning(
-            "capability commit error project=%s step=%s error=%s",
-            project.project.id, step.id, exc,
-        )
 
 
 def _materialize_artifact(
@@ -246,10 +261,8 @@ def _is_salvageable_narrative(text: str) -> bool:
     return True
 
 
-def _try_parse_or_salvage_execute_json(
-    text: str, *, allow_partial_json: bool,
-) -> tuple[str, dict | None] | None:
-    """Parse Execute JSON with guarded closing-delimiter completion and optional EOF-partial salvage."""
+def _try_parse_execute_json(text: str) -> tuple[str, dict | None] | None:
+    """Parse Execute JSON with guarded 1-4 closing-delimiter completion."""
     try:
         return validate_execute_payload(parse_json_output(text))
     except (ValueError, KeyError, TypeError):
@@ -263,14 +276,89 @@ def _try_parse_or_salvage_execute_json(
             )
         except (ValueError, KeyError, TypeError):
             pass
+    return None
 
-    if allow_partial_json:
-        partial = recover_truncated_execute_json(text)
-        if partial is not None:
-            try:
-                return validate_execute_payload(partial)
-            except (ValueError, KeyError, TypeError):
-                pass
+
+def _run_pi_finalize_step(
+    driver,
+    manager,
+    container: str,
+    worker,
+    env: dict[str, str],
+    watch_dir: str | None,
+    command,
+    result,
+    prompt: str,
+    heartbeat,
+    cancellation,
+    project_id: str,
+    step_id: str,
+    *,
+    timeout_seconds: int,
+    log_label: str,
+    narrative_prefix: str | None = None,
+) -> tuple[str, dict | None] | None:
+    """Run a bounded read-only Pi finalize turn on the active session to repair or salvage output."""
+    extract_session = getattr(driver, "extract_session", None)
+    if (
+        getattr(driver, "type_name", None) != "pi"
+        or not callable(extract_session)
+        or (cancellation is not None and cancellation.is_cancelled)
+    ):
+        return None
+    session_id = extract_session(getattr(command, "session", None), result.stdout, result.stderr)
+    if not session_id:
+        return None
+    try:
+        build_fn = getattr(driver, "build_finalize", driver.build_decide)
+        fin_cmd = build_fn(worker, prompt, session_id)
+        for file_path, file_content in (getattr(fin_cmd, "files", None) or {}).items():
+            manager.write_text_file(container, file_path, file_content)
+        fin_env = {**env, **(getattr(fin_cmd, "env", None) or {})}
+        fin_kwargs: dict[str, object] = {
+            "timeout_seconds": timeout_seconds,
+            "heartbeat_callback": heartbeat,
+            "no_progress_seconds": float(timeout_seconds),
+            "watch_dir": getattr(fin_cmd, "watch_dir", watch_dir),
+        }
+        fin_stdin = getattr(fin_cmd, "stdin_text", None)
+        if fin_stdin is not None:
+            fin_kwargs["stdin_text"] = fin_stdin
+        fin_proc = manager.build_exec_process(container, fin_env, fin_cmd.argv, **fin_kwargs)
+        if cancellation is not None:
+            cancellation.attach_process(fin_proc)
+        fin_proc.start()
+        fin_res = fin_proc.communicate(timeout=timeout_seconds + 15)
+        if fin_res.cancelled or (cancellation is not None and cancellation.is_cancelled):
+            return "cancelled", None
+        if fin_res.returncode == 0 and not fin_res.timed_out:
+            fin_stop_reason = _pi_last_assistant_stop_reason(
+                driver, getattr(fin_res, "stdout", "") or "",
+            )
+            fin_answer = driver.extract_response_text(fin_res.stdout, fin_res.stderr)
+            recovered = _try_parse_execute_json(fin_answer)
+            if recovered is None:
+                if (
+                    narrative_prefix is not None
+                    and fin_stop_reason != "toolUse"
+                    and _is_salvageable_narrative(fin_answer)
+                ):
+                    recovered = ("fact", {
+                        "description": narrative_prefix + fin_answer.strip(),
+                        "test_result": "inconclusive",
+                    })
+                else:
+                    raise ValueError(f"{log_label} output could not be parsed")
+            LOG.info(
+                "execute %s succeeded project=%s step=%s",
+                log_label, project_id, step_id,
+            )
+            return recovered
+    except Exception as exc:
+        LOG.warning(
+            "execute %s failed project=%s step=%s reason=%s",
+            log_label, project_id, step_id, type(exc).__name__,
+        )
     return None
 
 
@@ -320,103 +408,38 @@ def _parse_or_recover_execute_answer(
             )
 
     # 2) One-shot Pi --session format repair when a real Pi session exists.
-    extract_session = getattr(driver, "extract_session", None)
-    if (
-        getattr(driver, "type_name", None) == "pi"
-        and callable(extract_session)
-        and (cancellation is None or not cancellation.is_cancelled)
-    ):
-        session_id = extract_session(getattr(command, "session", None), result.stdout, result.stderr)
-        if session_id:
-            try:
-                repair_prompt = (
-                    f"Your previous answer could not be parsed as valid JSON (diagnostic: {diagnostic}). "
-                    "Return ONE valid single-line JSON object (escape newlines as \\n and quotes as \\\", "
-                    "matching the Goal language for narratives while preserving all commands, credentials, "
-                    "tokens, outputs, findings, and acquired capabilities verbatim, never masked): "
-                    '{"accepted": true, "data": {"description": "...", '
-                    '"test_result": "supported|not_observed|inconclusive|execution_error", '
-                    '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
-                    '"description": "...", "verification": "...", "verification_detail": "..."}], '
-                    '"acquired": [{"type": "...", "scope": "..."}]}}'
-                )
-                build_fn = getattr(driver, "build_finalize", driver.build_decide)
-                repair_cmd = build_fn(worker, repair_prompt, session_id)
-                for file_path, file_content in (getattr(repair_cmd, "files", None) or {}).items():
-                    manager.write_text_file(container, file_path, file_content)
-                repair_env = {**env, **(getattr(repair_cmd, "env", None) or {})}
-                repair_kwargs: dict[str, object] = {
-                    "timeout_seconds": 60,
-                    "heartbeat_callback": heartbeat,
-                    "no_progress_seconds": 60.0,
-                    "watch_dir": getattr(repair_cmd, "watch_dir", watch_dir),
-                }
-                repair_stdin = getattr(repair_cmd, "stdin_text", None)
-                if repair_stdin is not None:
-                    repair_kwargs["stdin_text"] = repair_stdin
-                repair_proc = manager.build_exec_process(
-                    container,
-                    repair_env,
-                    repair_cmd.argv,
-                    **repair_kwargs,
-                )
-                if cancellation is not None:
-                    cancellation.attach_process(repair_proc)
-                repair_proc.start()
-                repair_res = repair_proc.communicate(timeout=75)
-                if repair_res.cancelled or (cancellation is not None and cancellation.is_cancelled):
-                    return "cancelled", None
-                if repair_res.returncode == 0 and not repair_res.timed_out:
-                    repair_stop_reason = _pi_last_assistant_stop_reason(
-                        driver, getattr(repair_res, "stdout", "") or "",
-                    )
-                    repaired_answer = driver.extract_response_text(repair_res.stdout, repair_res.stderr)
-                    recovered = _try_parse_or_salvage_execute_json(
-                        repaired_answer,
-                        allow_partial_json=(repair_stop_reason != "toolUse"),
-                    )
-                    if recovered is None:
-                        raise ValueError("repaired execute output remained invalid")
-                    LOG.info(
-                        "execute session format repair succeeded project=%s step=%s",
-                        project_id, step_id,
-                    )
-                    return recovered
-            except Exception as repair_exc:
-                LOG.warning(
-                    "execute session format repair failed project=%s step=%s reason=%s",
-                    project_id, step_id, type(repair_exc).__name__,
-                )
+    repair_prompt = (
+        f"Your previous answer could not be parsed as valid JSON (diagnostic: {diagnostic}). "
+        "Return ONE valid single-line JSON object (escape newlines as \\n and quotes as \\\", "
+        "matching the Goal language for narratives while preserving all commands, credentials, "
+        "tokens, outputs, findings, and acquired capabilities verbatim, never masked): "
+        '{"accepted": true, "data": {"description": "...", '
+        '"test_result": "supported|not_observed|inconclusive|execution_error", '
+        '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
+        '"description": "...", "verification": "...", "verification_detail": "..."}], '
+        '"acquired": [{"type": "...", "scope": "..."}]}}'
+    )
+    repaired = _run_pi_finalize_step(
+        driver, manager, container, worker, env, watch_dir,
+        command, result, repair_prompt, heartbeat, cancellation,
+        project_id, step_id, timeout_seconds=60, log_label="session format repair",
+    )
+    if repaired is not None:
+        return repaired
 
     if cancellation is not None and cancellation.is_cancelled:
         return "cancelled", None
 
-    # 3) Deterministic partial-JSON salvage for outputs cut mid-string at token limit
-    # (recovers only 100% closed findings/acquired entries, downgrading test_result to inconclusive).
+    # 3) Lossless raw narrative fallback: never discard substantial work just because the
+    # final JSON envelope was malformed (except when Pi stopped mid-tool-call with
+    # stopReason == "toolUse", where text is only unexecuted pre-tool narration).
     last_stop_reason = _pi_last_assistant_stop_reason(driver, getattr(result, "stdout", "") or "")
-    if last_stop_reason != "toolUse":
-        partial_payload = recover_truncated_execute_json(answer)
-        if partial_payload is not None:
-            try:
-                recovered = validate_execute_payload(partial_payload)
-                LOG.info(
-                    "execute truncated-JSON partial salvage succeeded project=%s step=%s",
-                    project_id, step_id,
-                )
-                return recovered
-            except (ValueError, KeyError, TypeError):
-                pass
-
-    # 4) Lossless raw narrative fallback: never discard substantial exploitation
-    # work just because the final JSON envelope was malformed (except when Pi
-    # stopped mid-tool-call with stopReason == "toolUse", where text is only
-    # unexecuted pre-tool narration).
     if last_stop_reason != "toolUse" and _is_salvageable_narrative(answer):
         LOG.warning(
             "execute raw text fallback preserved project=%s step=%s chars=%d",
             project_id, step_id, len(answer.strip()),
         )
-        return "fact", {"description": answer.strip()}
+        return "fact", {"description": answer.strip(), "test_result": "inconclusive"}
 
     assert initial_exc is not None
     raise initial_exc
@@ -530,80 +553,32 @@ def _salvage_timed_out_execute(
         opening = "The execution time limit was reached before you returned your final answer. "
         narrative_prefix = "[Partial result: execution time limit reached]\n"
 
-    extract_session = getattr(driver, "extract_session", None)
-    if getattr(driver, "type_name", None) == "pi" and callable(extract_session):
-        session_id = extract_session(getattr(command, "session", None), result.stdout, result.stderr)
-        if session_id:
-            try:
-                wrapup_prompt = (
-                    opening
-                    + "Concisely synthesize ALL newly confirmed evidence, credentials, tokens, "
-                    + "commands, outputs, workspace file paths, active tmux session names, and partial "
-                    + "progress from this session into ONE valid single-line JSON object (escape newlines "
-                    + "as \\n, match the Goal language for narratives, preserve all raw evidence verbatim "
-                    + "without masking). Emit in findings/acquired ONLY newly confirmed items from this step "
-                    + "(do not re-emit already-known assets; never put missing, pending, or unverified items in "
-                    + "acquired). Use test_result=\"supported\" ONLY if a key objective, finding, or capability "
-                    + "was directly confirmed, else \"inconclusive\": "
-                    + '{"accepted": true, "data": {"description": "...", '
-                    + '"test_result": "supported|inconclusive", '
-                    + '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
-                    + '"description": "...", "verification": "...", "verification_detail": "..."}], '
-                    + '"acquired": [{"type": "...", "scope": "<target>:<service/role>"}]}}'
-                )
-                build_fn = getattr(driver, "build_finalize", driver.build_decide)
-                wrapup_cmd = build_fn(worker, wrapup_prompt, session_id)
-                for file_path, file_content in (getattr(wrapup_cmd, "files", None) or {}).items():
-                    manager.write_text_file(container, file_path, file_content)
-                wrapup_env = {**env, **(getattr(wrapup_cmd, "env", None) or {})}
-                wrapup_kwargs: dict[str, object] = {
-                    "timeout_seconds": 90,
-                    "heartbeat_callback": heartbeat,
-                    "no_progress_seconds": 90.0,
-                    "watch_dir": getattr(wrapup_cmd, "watch_dir", watch_dir),
-                }
-                wrapup_stdin = getattr(wrapup_cmd, "stdin_text", None)
-                if wrapup_stdin is not None:
-                    wrapup_kwargs["stdin_text"] = wrapup_stdin
-                wrapup_proc = manager.build_exec_process(
-                    container,
-                    wrapup_env,
-                    wrapup_cmd.argv,
-                    **wrapup_kwargs,
-                )
-                if cancellation is not None:
-                    cancellation.attach_process(wrapup_proc)
-                wrapup_proc.start()
-                wrapup_res = wrapup_proc.communicate(timeout=105)
-                if wrapup_res.cancelled or (cancellation is not None and cancellation.is_cancelled):
-                    return "cancelled", None
-                if wrapup_res.returncode == 0 and not wrapup_res.timed_out:
-                    wrapup_stop_reason = _pi_last_assistant_stop_reason(
-                        driver, getattr(wrapup_res, "stdout", "") or "",
-                    )
-                    wrapup_answer = driver.extract_response_text(wrapup_res.stdout, wrapup_res.stderr)
-                    recovered = _try_parse_or_salvage_execute_json(
-                        wrapup_answer,
-                        allow_partial_json=(wrapup_stop_reason != "toolUse"),
-                    )
-                    if recovered is None:
-                        if wrapup_stop_reason != "toolUse" and _is_salvageable_narrative(wrapup_answer):
-                            recovered = ("fact", {
-                                "description": narrative_prefix + wrapup_answer.strip(),
-                                "test_result": "inconclusive",
-                            })
-                        else:
-                            raise ValueError("wrap-up execute output could not be salvaged")
-                    LOG.info(
-                        "execute %s session wrap-up salvaged project=%s step=%s",
-                        reason, project_id, step_id,
-                    )
-                    return recovered
-            except Exception as wrapup_exc:
-                LOG.warning(
-                    "execute %s session wrap-up failed project=%s step=%s reason=%s",
-                    reason, project_id, step_id, type(wrapup_exc).__name__,
-                )
+    wrapup_prompt = (
+        opening
+        + "Concisely synthesize ALL newly confirmed evidence, credentials, tokens, "
+        + "commands, outputs, workspace file paths, active tmux session names, and partial "
+        + "progress from this session into ONE valid single-line JSON object (escape newlines "
+        + "as \\n, match the Goal language for narratives, preserve all raw evidence verbatim "
+        + "without masking). Emit in findings/acquired ONLY newly confirmed items from this step "
+        + "(do not re-emit already-known assets; never put missing, pending, or unverified items in "
+        + "acquired). Use test_result=\"supported\" ONLY if a key objective, finding, or capability "
+        + "was directly confirmed, else \"inconclusive\": "
+        + '{"accepted": true, "data": {"description": "...", '
+        + '"test_result": "supported|inconclusive", '
+        + '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
+        + '"description": "...", "verification": "...", "verification_detail": "..."}], '
+        + '"acquired": [{"type": "...", "scope": "<target>:<service/role>"}]}}'
+    )
+    salvaged_wrapup = _run_pi_finalize_step(
+        driver, manager, container, worker, env, watch_dir,
+        command, result, wrapup_prompt, heartbeat, cancellation,
+        project_id, step_id,
+        timeout_seconds=90,
+        log_label=f"{reason} session wrap-up",
+        narrative_prefix=narrative_prefix,
+    )
+    if salvaged_wrapup is not None:
+        return salvaged_wrapup
 
     if cancellation is not None and cancellation.is_cancelled:
         return "cancelled", None
@@ -615,10 +590,7 @@ def _salvage_timed_out_execute(
         last_stop_reason = _pi_last_assistant_stop_reason(driver, result.stdout)
         try:
             partial_answer = driver.extract_response_text(result.stdout, result.stderr)
-            recovered = _try_parse_or_salvage_execute_json(
-                partial_answer,
-                allow_partial_json=(last_stop_reason != "toolUse"),
-            )
+            recovered = _try_parse_execute_json(partial_answer)
             if recovered is None:
                 if last_stop_reason != "toolUse" and _is_salvageable_narrative(partial_answer):
                     recovered = ("fact", {
@@ -919,33 +891,9 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     elif isinstance(raw_acquired, list):
                         acquired_items.extend(entry for entry in raw_acquired if isinstance(entry, dict))
 
-                seen_step_caps: set[tuple[object, ...]] = set()
-                for acquired_entry in acquired_items:
-                    if _is_negative_or_unverified_capability(acquired_entry):
-                        LOG.info(
-                            "skipping unverified/negative capability entry project=%s step=%s scope=%s",
-                            project.project.id, step.id, str(acquired_entry.get("scope", ""))[:80],
-                        )
-                        continue
-                    raw_cap_type = acquired_entry.get("type", "other")
-                    norm_type = (
-                        raw_cap_type
-                        if isinstance(raw_cap_type, str) and raw_cap_type in VALID_CAPABILITY_TYPES
-                        else "other"
-                    )
-                    norm_scope = _normalize_capability_scope(_optional_str(acquired_entry.get("scope")))
-                    norm_vref = _optional_str(acquired_entry.get("value_ref")) or published.data.id
-                    dedup_key: tuple[object, ...] = (
-                        (norm_type, norm_scope.lower())
-                        if norm_scope is not None
-                        else (norm_type, None, norm_vref)
-                    )
-                    if dedup_key in seen_step_caps:
-                        continue
-                    seen_step_caps.add(dedup_key)
-                    _commit_capability(
-                        client, project, step, published.data.id, acquired_entry,
-                    )
+                _commit_capabilities(
+                    client, project, step, published.data.id, acquired_items,
+                )
 
                 finish_key = "finish-" + uuid.uuid4().hex
                 finished = _retry_transient(
