@@ -255,8 +255,35 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
                 raise HTTPException(409, "Artifact is not owned by this execution")
         if body.test:
             require_fact_ids(conn, project_id, body.test.condition_fact_ids)
-        fact_id = next_id(conn, project_id, "fact", "f")
         kind = fact_kind_for_test_result(body.test_result) if body.test_result else body.kind
+        test_key = body.test.key if body.test else None
+        test_question = body.test.question if body.test else None
+        test_method = body.test.method if body.test else None
+        test_cond_json = (
+            json.dumps(body.test.condition_fact_ids, ensure_ascii=False) if body.test else None
+        )
+        expected_sources = sorted(body.source_fact_ids)
+        expected_artifacts = sorted(body.artifact_ids)
+        existing_rows = conn.execute(
+            "SELECT * FROM facts "
+            "WHERE project_id=? AND producer_step_id=? AND producer_execution_id=? "
+            "AND description=? AND kind=? "
+            "AND test_result IS ? AND test_key IS ? AND test_question IS ? "
+            "AND test_method IS ? AND test_condition_fact_ids IS ? "
+            "ORDER BY rowid DESC",
+            (
+                project_id, step_id, execution_id, body.description, kind,
+                body.test_result, test_key, test_question, test_method, test_cond_json,
+            ),
+        ).fetchall()
+        for existing in existing_rows:
+            candidate = fact_model(conn, existing)
+            if (
+                candidate.source_fact_ids == expected_sources
+                and candidate.artifact_ids == expected_artifacts
+            ):
+                return candidate
+        fact_id = next_id(conn, project_id, "fact", "f")
         conn.execute(
             "INSERT INTO facts("
             "id,project_id,description,producer_step_id,producer_execution_id,kind,created_at,"
@@ -264,9 +291,7 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
             ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 fact_id, project_id, body.description, step_id, execution_id, kind, now,
-                body.test_result, body.test.key if body.test else None,
-                body.test.question if body.test else None, body.test.method if body.test else None,
-                json.dumps(body.test.condition_fact_ids, ensure_ascii=False) if body.test else None,
+                body.test_result, test_key, test_question, test_method, test_cond_json,
             ),
         )
         conn.executemany(

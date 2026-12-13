@@ -4,3 +4,4 @@
 * Wordlists and shared lists live under `/usr/share/wordlists` (e.g., `rockyou`, `seclists`) and `/opt/lists`.
 * For long-running commands or interactive sessions shared across steps, run them inside a named `tmux` session and record the exact session name and reattach command in your final Fact.
 * When starting local listeners or HTTP servers (especially under host networking), bind ephemeral/unique ports to avoid conflicting with sibling workers, and verify your reachable container/host IP before setting up callbacks.
+* Before starting CPU-heavy offline jobs or slow recursive scans in this shared container, check active jobs (`ps`) and bound threads, rate, and duration so sibling workers and shared target queues are not starved.

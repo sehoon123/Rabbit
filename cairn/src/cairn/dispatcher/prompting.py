@@ -37,7 +37,23 @@ DECISION_CONTEXT_FACT_CAP = 200
 CAPABILITY_LEDGER_BYTE_LIMIT = 16 * 1024
 DECIDE_FINDINGS_MAX_BYTES = 32 * 1024
 EXECUTE_FINDINGS_MAX_BYTES = 12 * 1024
+EXECUTE_UNREF_CAP_FACT_MAX_BYTES = 20 * 1024
+EXECUTE_UNREF_CAP_FACT_MAX_COUNT = 8
 _RECENT_DECISION_FACT_WINDOW = 8
+_PROGRESS_PLATEAU_FACT_THRESHOLD = 6
+_HTTP_METHOD_PREFIX_RE = re.compile(
+    r"^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+",
+    re.IGNORECASE,
+)
+_TECH_TOKEN_START_RE = re.compile(
+    r"^(?:https?://|/|\[[0-9a-fA-F:]+\](?::\d+)?|[\w.-]+:\d+)",
+    re.IGNORECASE,
+)
+_TECH_TOKEN_SEP_RE = re.compile(r"[;,|]")
+_PROSE_ANCHOR_SPLIT_RE = re.compile(
+    r"[;,|(—–]|\s(?:\[|\+\s|(?:and|with|via)\b|[与和]\s)",
+    re.IGNORECASE,
+)
 _SEVERITY_ORDER: dict[str, int] = {
     "critical": 0,
     "high": 1,
@@ -178,6 +194,106 @@ def _finding_sort_key(item: tuple[int, Any]) -> tuple[int, int, int]:
     return (sev_rank, ver_rank, -idx)
 
 
+def _primary_finding_anchor(location: str | None) -> str | None:
+    """Extract a normalized primary target/endpoint anchor for view-layer finding diversity."""
+    if not isinstance(location, str):
+        return None
+    text = location.strip()
+    if not text:
+        return None
+    text = _HTTP_METHOD_PREFIX_RE.sub("", text).strip()
+    if not text:
+        return None
+    if _TECH_TOKEN_START_RE.match(text):
+        token = text.split()[0]
+        head = _TECH_TOKEN_SEP_RE.split(token, maxsplit=1)[0].rstrip(")").strip()
+    else:
+        head = _PROSE_ANCHOR_SPLIT_RE.split(text, maxsplit=1)[0].strip()
+    if not head:
+        return None
+    normalized = " ".join(head.split()).lower()
+    if len(normalized) > 1:
+        normalized = normalized.rstrip("/") or "/"
+    return normalized or None
+
+
+def _rank_diverse_findings(
+    findings,
+    *,
+    limit: int | None = None,
+    newest_reserve: int = 0,
+) -> list[tuple[Any, tuple[str, str], int]]:
+    """Order actionable findings for prompts using lossless two-pass surface diversity.
+
+    Pass 1 picks one highest-priority representative per (severity, primary_anchor);
+    Pass 2 appends remaining siblings if capacity permits. When `limit` and
+    `newest_reserve` are set, reserves trailing slots for newest distinct surfaces
+    so late lower-severity breakthroughs are not crowded out by repeated initial findings.
+    Returns (finding, group_key, group_total) triples so callers can compute truthful
+    omitted-sibling counts after byte-budget fitting; DB records stay untouched.
+    """
+    if not findings or (limit is not None and limit <= 0):
+        return []
+    sorted_items = sorted(enumerate(findings), key=_finding_sort_key)
+    pass1: list[tuple[int, Any, tuple[str, str]]] = []
+    overflow: list[tuple[int, Any, tuple[str, str]]] = []
+    group_counts: Counter[tuple[str, str]] = Counter()
+    seen_groups: set[tuple[str, str]] = set()
+    for orig_idx, finding in sorted_items:
+        sev = str(getattr(finding, "severity", "info") or "info").strip().lower()
+        anchor = _primary_finding_anchor(getattr(finding, "location", None))
+        group_key = (sev, anchor if anchor is not None else f"__locless_{orig_idx}")
+        group_counts[group_key] += 1
+        if group_key not in seen_groups:
+            seen_groups.add(group_key)
+            pass1.append((orig_idx, finding, group_key))
+        else:
+            overflow.append((orig_idx, finding, group_key))
+
+    if limit is None:
+        selected = pass1 + overflow
+    elif len(pass1) >= limit and newest_reserve > 0:
+        main_slots = max(0, limit - newest_reserve)
+        main = pass1[:main_slots]
+        tail_candidates = sorted(pass1[main_slots:], key=lambda item: -item[0])
+        selected = main + tail_candidates[: limit - len(main)]
+    else:
+        selected = (pass1 + overflow)[:limit]
+
+    return [(finding, group_key, group_counts[group_key]) for _, finding, group_key in selected]
+
+
+def _dedup_capabilities(capabilities) -> list[Any]:
+    """Deduplicate capabilities newest-first by (type, normalized_scope), actionable first."""
+    if not capabilities:
+        return []
+    deduped_reversed: list[Any] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for capability in reversed(list(capabilities)):
+        scope_key = _normalize_scope_key(getattr(capability, "scope", None))
+        if scope_key is not None:
+            dedup_key: tuple[Any, ...] = (capability.type, scope_key)
+        else:
+            dedup_key = (capability.type, None, capability.value_ref)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        deduped_reversed.append(capability)
+    actionable = [cap for cap in deduped_reversed if getattr(cap, "type", "other") != "other"]
+    other = [cap for cap in deduped_reversed if getattr(cap, "type", "other") == "other"]
+    return actionable + other
+
+
+def _capability_fact_ref(capability, known_fact_ids: set[str]) -> str | None:
+    vref = getattr(capability, "value_ref", None)
+    if isinstance(vref, str) and vref in known_fact_ids:
+        return vref
+    src = getattr(capability, "source_fact_id", None)
+    if isinstance(src, str) and src in known_fact_ids:
+        return src
+    return None
+
+
 def _capability_line(capability) -> str:
     line = f"- [{capability.type}] source: {capability.value_ref}"
     source_fact_id = getattr(capability, "source_fact_id", None)
@@ -197,26 +313,9 @@ def capability_ledger_block(
     prioritizes actionable types over 'other', and enforces an independent byte
     cap so large runs never starve Decide or Execute graph budgets.
     """
-    if not capabilities:
+    ordered = _dedup_capabilities(capabilities)
+    if not ordered:
         return ""
-
-    # Deduplicate newest-first so the latest verified pointer for each (type, scope) wins.
-    deduped_reversed: list[Any] = []
-    seen_keys: set[tuple[Any, ...]] = set()
-    for capability in reversed(list(capabilities)):
-        scope_key = _normalize_scope_key(getattr(capability, "scope", None))
-        if scope_key is not None:
-            dedup_key: tuple[Any, ...] = (capability.type, scope_key)
-        else:
-            dedup_key = (capability.type, None, capability.value_ref)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
-        deduped_reversed.append(capability)
-
-    actionable = [cap for cap in deduped_reversed if getattr(cap, "type", "other") != "other"]
-    other = [cap for cap in deduped_reversed if getattr(cap, "type", "other") == "other"]
-    ordered = actionable + other
 
     header = "# Acquired Capabilities (always available):"
     header_bytes = len((header + "\n").encode("utf-8"))
@@ -418,41 +517,51 @@ def build_execute_context(
                 append_within_budget(s_line, open_steps_slice_limit)
 
     project_findings = getattr(project, "findings", None) or []
-    actionable_findings = [
-        finding for _, finding in sorted(
-            enumerate(f for f in project_findings if not _is_informational_finding(f)),
-            key=_finding_sort_key,
-        )
-    ]
-    if actionable_findings:
+    actionable_findings = [f for f in project_findings if not _is_informational_finding(f)]
+    diverse_findings = _rank_diverse_findings(actionable_findings, limit=15, newest_reserve=3)
+    if diverse_findings:
         findings_slice_limit = min(
             byte_limit,
             rendered_size + min(EXECUTE_FINDINGS_MAX_BYTES, byte_limit // 6),
         )
         f_header = f"\n# Confirmed Findings ({len(actionable_findings)}):"
-        f_lines: list[str] = []
+        fitted: list[tuple[Any, tuple[str, str], int, str, str]] = []
         f_bytes = len(f_header.encode("utf-8")) + 1
         omitted_reserve = 64
-        for idx, finding in enumerate(actionable_findings[:15]):
+        seen_rep_groups: set[tuple[str, str]] = set()
+        for idx, (finding, group_key, group_total) in enumerate(diverse_findings):
             loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
             f_desc = _truncate_preserving_pointer_bytes(
                 _context_fact_description(getattr(finding, "description", "") or "", mode),
                 400,
             )
-            f_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}: {f_desc}"
-            f_size = len(f_line.encode("utf-8")) + 1
+            # Reserve worst-case (+N similar) width on each group's first representative so final
+            # formatting after truncation never exceeds findings_slice_limit.
+            is_first_rep = group_key not in seen_rep_groups
+            worst_sim = f" (+{group_total - 1} similar)" if (is_first_rep and group_total > 1) else ""
+            probe_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}{worst_sim}: {f_desc}"
+            f_size = len(probe_line.encode("utf-8")) + 1
             remaining = len(actionable_findings) - idx - 1
             reserve = omitted_reserve if remaining > 0 else 0
             if rendered_size + f_bytes + f_size + reserve > findings_slice_limit:
                 break
-            f_lines.append(f_line)
+            seen_rep_groups.add(group_key)
+            fitted.append((finding, group_key, group_total, loc, f_desc))
             f_bytes += f_size
-        if f_lines and append_within_budget(f_header, findings_slice_limit):
-            for f_line in f_lines:
+        if fitted and append_within_budget(f_header, findings_slice_limit):
+            fitted_counts: Counter[tuple[str, str]] = Counter(g for _, g, _, _, _ in fitted)
+            annotated_groups: set[tuple[str, str]] = set()
+            for finding, group_key, group_total, loc, f_desc in fitted:
+                omitted_similar = 0
+                if group_key not in annotated_groups:
+                    annotated_groups.add(group_key)
+                    omitted_similar = max(0, group_total - fitted_counts[group_key])
+                sim = f" (+{omitted_similar} similar)" if omitted_similar > 0 else ""
+                f_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}{sim}: {f_desc}"
                 append_within_budget(f_line, findings_slice_limit)
-            if len(f_lines) < len(actionable_findings):
+            if len(fitted) < len(actionable_findings):
                 append_within_budget(
-                    f"- ... (+{len(actionable_findings) - len(f_lines)} additional findings omitted)",
+                    f"- ... (+{len(actionable_findings) - len(fitted)} additional findings omitted)",
                     findings_slice_limit,
                 )
 
@@ -502,30 +611,32 @@ def build_execute_context(
             related_facts.append(fact)
             related_fact_ids.add(fact.id)
 
-    # Pull in Facts pointed to by acquired capabilities newest-first (actionable types ahead of 'other')
-    # AFTER direct/hop/recent facts so stale capability histories never crowd out fresh progress.
-    actionable_cap_fact_ids = {
-        ref
-        for cap in (capabilities or ())
-        if getattr(cap, "type", "other") != "other"
-        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
-        if ref
-    }
-    other_cap_fact_ids = {
-        ref
-        for cap in (capabilities or ())
-        if getattr(cap, "type", "other") == "other"
-        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
-        if ref
-    } - actionable_cap_fact_ids
+    # Pull in deduplicated actionable capability Facts newest-first under a bounded sub-budget
+    # AFTER direct/hop/recent facts so stale or prose-scoped capability histories never bloat Execute.
+    # 'other' capabilities remain visible in the # Acquired Capabilities ledger without auto-inlining.
+    fact_by_id = {fact.id: fact for fact in project.facts}
+    known_fact_ids = set(fact_by_id)
+    deduped_caps = _dedup_capabilities(capabilities)
+    actionable_cap_fact_ids: set[str] = set()
+    unref_cap_facts: list[Any] = []
+    unref_cap_seen: set[str] = set()
+    for cap in deduped_caps:
+        if getattr(cap, "type", "other") == "other":
+            continue
+        ref = _capability_fact_ref(cap, known_fact_ids)
+        if ref is None:
+            continue
+        actionable_cap_fact_ids.add(ref)
+        if (
+            ref not in related_fact_ids
+            and ref not in unref_cap_seen
+            and len(unref_cap_facts) < EXECUTE_UNREF_CAP_FACT_MAX_COUNT
+        ):
+            unref_cap_seen.add(ref)
+            unref_cap_facts.append(fact_by_id[ref])
 
-    for cap_id_set in (actionable_cap_fact_ids, other_cap_fact_ids):
-        for fact in reversed(project.facts):
-            if fact.id in cap_id_set and fact.id not in related_fact_ids:
-                related_facts.append(fact)
-                related_fact_ids.add(fact.id)
-
-    append_within_budget(f"\n# Relevant Facts ({len(related_facts)}):")
+    total_relevant = len(related_facts) + len(unref_cap_facts)
+    append_within_budget(f"\n# Relevant Facts ({total_relevant}):")
 
     shown = 0
     for fact in related_facts:
@@ -545,7 +656,24 @@ def build_execute_context(
             continue
         shown += 1
 
-    if shown < len(related_facts):
+    if unref_cap_facts:
+        unref_cap_limit = min(
+            byte_limit,
+            rendered_size + min(EXECUTE_UNREF_CAP_FACT_MAX_BYTES, max(512, byte_limit // 4)),
+        )
+        for fact in unref_cap_facts:
+            description = _truncate_preserving_pointer(
+                _context_fact_description(fact.description, mode),
+                MAX_NORMAL_DESCRIPTION,
+            )
+            tr = getattr(fact, "test_result", None)
+            tag = f"{fact.kind}, {tr}" if tr and tr != fact.kind else fact.kind
+            fact_line = f"- {fact.id} [{tag}] {description}"
+            if not append_within_budget(fact_line, unref_cap_limit):
+                continue
+            shown += 1
+
+    if shown < total_relevant:
         append_within_budget(f"({len(project.facts)} facts total, showing {shown})")
 
     context = hints + "\n".join(lines)
@@ -590,15 +718,65 @@ def build_decision_context(
         explicit_mode=getattr(project.project, "mode", None),
     )
     header = ""
-    if worker_capacity is not None:
-        idle_workers, total_workers = worker_capacity
-        header += f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle\n"
     unclaimed = [step for step in open_steps if not step.worker]
     claimed = [step for step in open_steps if step.worker]
+    dispatchable_unclaimed = [
+        step for step in unclaimed if (getattr(step, "failure_count", None) or 0) < recovery_attempts
+    ]
+    stalled_unclaimed = [
+        step for step in unclaimed if (getattr(step, "failure_count", None) or 0) >= recovery_attempts
+    ]
+    if worker_capacity is not None:
+        idle_workers, total_workers = worker_capacity
+        stalled_suffix = f", {len(stalled_unclaimed)} stalled" if stalled_unclaimed else ""
+        header += (
+            f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle "
+            f"({len(claimed)} in flight, {len(dispatchable_unclaimed)} queued{stalled_suffix})\n"
+        )
     if graph_age_seconds is not None and graph_age_seconds >= 900:
         header += (
             f"# Liveness: no graph changes (new Facts, Step outcomes) in the last "
             f"{int(graph_age_seconds)}s\n"
+        )
+    known_fact_ids = {fact.id for fact in project.facts}
+    deduped_caps = _dedup_capabilities(capabilities)
+    capability_fact_ids = {
+        ref
+        for cap in deduped_caps
+        if getattr(cap, "type", "other") != "other"
+        for ref in (_capability_fact_ref(cap, known_fact_ids),)
+        if ref is not None
+    }
+    actionable_findings_all = [
+        f for f in (getattr(project, "findings", None) or ()) if not _is_informational_finding(f)
+    ]
+    breakthrough_fact_ids = set(capability_fact_ids)
+    for cap in (capabilities or ()):
+        if getattr(cap, "type", "other") != "other":
+            for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None)):
+                if isinstance(ref, str) and ref in known_fact_ids:
+                    breakthrough_fact_ids.add(ref)
+    for finding in actionable_findings_all:
+        sev = str(getattr(finding, "severity", "info") or "info").strip().lower()
+        ver = str(getattr(finding, "verification", "") or "").strip().lower()
+        if sev == "info" or ver.startswith("unverified"):
+            continue
+        fid = getattr(finding, "fact_id", None)
+        if isinstance(fid, str) and fid in known_fact_ids:
+            breakthrough_fact_ids.add(fid)
+    non_origin_facts = sorted(
+        ((idx, fact) for idx, fact in enumerate(project.facts) if fact.id != "origin"),
+        key=lambda item: (item[1].created_at or "", item[0]),
+    )
+    stagnant_streak = 0
+    for _, fact in reversed(non_origin_facts):
+        if fact.id in breakthrough_fact_ids:
+            break
+        stagnant_streak += 1
+    if stagnant_streak >= _PROGRESS_PLATEAU_FACT_THRESHOLD:
+        header += (
+            f"# Progress: 0 new actionable findings or capabilities in the last "
+            f"{stagnant_streak} facts\n"
         )
     if mode == "ctf":
         header += (
@@ -624,12 +802,6 @@ def build_decision_context(
         "Active Goals",
         [goal.model_dump(by_alias=True, mode="json", exclude_none=True) for goal in active_goals],
     )
-    dispatchable_unclaimed = [
-        step for step in unclaimed if (getattr(step, "failure_count", None) or 0) < recovery_attempts
-    ]
-    stalled_unclaimed = [
-        step for step in unclaimed if (getattr(step, "failure_count", None) or 0) >= recovery_attempts
-    ]
     step_sections = []
     if dispatchable_unclaimed:
         step_sections.append(_decision_section(
@@ -660,27 +832,22 @@ def build_decision_context(
     steps_section = "\n".join(step_sections)
     findings_section = ""
     if project.findings:
-        actionable_findings = [
-            finding for _, finding in sorted(
-                enumerate(f for f in project.findings if not _is_informational_finding(f)),
-                key=_finding_sort_key,
-            )
-        ]
-        omitted_informational = len(project.findings) - len(actionable_findings)
+        diverse_decide_findings = _rank_diverse_findings(actionable_findings_all)
+        omitted_informational = len(project.findings) - len(actionable_findings_all)
         findings_budget = min(DECIDE_FINDINGS_MAX_BYTES, max(256, byte_limit // 5))
-        if actionable_findings and findings_budget >= 64:
+        if diverse_decide_findings and findings_budget >= 64:
             finding_lines = ["# Findings"]
             used_finding_bytes = len("# Findings\n".encode("utf-8"))
             omitted_reserve = 64
             shown_findings = 0
-            for idx, finding in enumerate(actionable_findings):
+            for idx, (finding, _, _) in enumerate(diverse_decide_findings):
                 sev = getattr(finding, "severity", "info") or "info"
                 loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
                 fact_ref = f" (fact={finding.fact_id})" if getattr(finding, "fact_id", None) else ""
                 ver = f" — {finding.verification}" if finding.verification else ""
                 line_prefix = f"- [{sev}] {finding.title}{loc}{ver}{fact_ref}: "
                 already_skipped = idx - shown_findings
-                remaining = already_skipped + (len(actionable_findings) - idx - 1) + omitted_informational
+                remaining = already_skipped + (len(diverse_decide_findings) - idx - 1) + omitted_informational
                 reserve = omitted_reserve if remaining > 0 else 0
                 avail_desc = findings_budget - used_finding_bytes - reserve - len(line_prefix.encode("utf-8")) - 1
                 if avail_desc < 32:
@@ -696,7 +863,7 @@ def build_decision_context(
                 finding_lines.append(line)
                 used_finding_bytes += line_bytes
                 shown_findings += 1
-            omitted_total = (len(actionable_findings) - shown_findings) + omitted_informational
+            omitted_total = (len(diverse_decide_findings) - shown_findings) + omitted_informational
             if shown_findings > 0:
                 if omitted_total > 0:
                     finding_lines.append(f"- ... (+{omitted_total} additional findings omitted)")
@@ -706,13 +873,6 @@ def build_decision_context(
         + "# Key Facts (by relevance, budget-limited)\n"
     )
 
-    capability_fact_ids = {
-        ref
-        for cap in (capabilities or ())
-        if getattr(cap, "type", "other") != "other"
-        for ref in (getattr(cap, "value_ref", None), getattr(cap, "source_fact_id", None))
-        if ref
-    }
     recent_fact_ids = {
         fact.id
         for _, fact in sorted(

@@ -1,12 +1,31 @@
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Generator
 
+LOG = logging.getLogger(__name__)
 DEFAULT_DB = Path.home() / ".local" / "share" / "cairn" / "cairn.db"
+_ALLOWED_JOURNAL_MODES = frozenset({"WAL", "DELETE", "TRUNCATE", "PERSIST"})
 _db_path: Path | None = None
+_last_invalid_journal_mode: str | None = None
+
+
+def _resolve_journal_mode() -> str:
+    global _last_invalid_journal_mode
+    raw = os.environ.get("CAIRN_DB_JOURNAL_MODE")
+    if raw is None or not raw.strip():
+        return "WAL"
+    mode = raw.strip().upper()
+    if mode in _ALLOWED_JOURNAL_MODES:
+        return mode
+    if raw != _last_invalid_journal_mode:
+        _last_invalid_journal_mode = raw
+        LOG.warning("ignoring unsupported CAIRN_DB_JOURNAL_MODE=%r; defaulting to WAL", raw)
+    return "WAL"
 
 FINDINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS findings (
@@ -207,12 +226,14 @@ def migrate(path: Path) -> None:
     must already have the current core tables.
     """
     global _db_path
-    _db_path = Path(path)
-    _db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(_db_path)) as conn:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    journal_mode = _resolve_journal_mode()
+    with closing(sqlite3.connect(target, timeout=30)) as conn:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("PRAGMA synchronous=NORMAL")
         with conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
             existing = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'"
             ).fetchone()
@@ -253,22 +274,30 @@ def migrate(path: Path) -> None:
                     ")"
                 )
             conn.executescript(INDEXES_SCHEMA)
+    _db_path = target
 
 
 @contextmanager
 def get_conn() -> Generator[sqlite3.Connection, None, None]:
     if _db_path is None:
         raise RuntimeError("database is not configured")
+    journal_mode = _resolve_journal_mode()
     conn = sqlite3.connect(_db_path, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA synchronous=NORMAL")
     try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=30000")
+        if journal_mode != "WAL":
+            # Non-WAL modes (TRUNCATE/PERSIST/DELETE) are connection-local in SQLite.
+            conn.execute(f"PRAGMA journal_mode={journal_mode}")
+        conn.execute("PRAGMA synchronous=NORMAL")
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         conn.close()

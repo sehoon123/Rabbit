@@ -179,6 +179,12 @@ class ManagedProcess:
             return
         if self._kill_tagged_tree():
             return
+        try:
+            after = self._api.exec_inspect(self._exec_id)
+        except DockerException:
+            after = None
+        if after is not None and not after.get("Running"):
+            return
         LOG.warning(
             "tagged kill found no running container processes for exec_id=%s tag=%s",
             self._exec_id, self._exec_tag,
@@ -328,7 +334,7 @@ class ManagedProcess:
             try:
                 result = self._container.exec_run(
                     cmd,
-                    stdout=False,
+                    stdout=True,
                     stderr=False,
                     **exec_kwargs,
                 )
@@ -345,25 +351,9 @@ class ManagedProcess:
             exit_code = result.exit_code if hasattr(result, "exit_code") else None
             if exit_code == 0:
                 return True
+            if exit_code == 1:
+                return False
         return False
-
-    def _kill_pid(self, pid: int) -> None:
-        last_error: str | None = None
-        for command in (
-            ["kill", "-KILL", str(pid)],
-            ["/bin/sh", "-lc", f"kill -KILL {pid}"],
-            ["sh", "-lc", f"kill -KILL {pid}"],
-        ):
-            try:
-                result = self._container.exec_run(command, stdout=False, stderr=False)
-            except APIError as exc:
-                last_error = str(exc)
-                continue
-            exit_code = result.exit_code if hasattr(result, "exit_code") else None
-            if exit_code in (None, 0, 1):
-                return
-        if last_error is not None:
-            LOG.warning("failed to kill container exec pid=%s container=%s error=%s", pid, self._container.name, last_error)
 
     @staticmethod
     def _split_chunk(

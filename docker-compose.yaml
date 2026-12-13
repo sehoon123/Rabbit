@@ -24,6 +24,7 @@ services:
       CAIRN_PROJECT_CONTEXT_ROOT: "/cairn/.rabbit/context"
       CAIRN_ALLOW_REGISTRATION: "1"
       CAIRN_ENABLE_API_DOCS: "0"
+      CAIRN_DB_JOURNAL_MODE: "${CAIRN_DB_JOURNAL_MODE:-TRUNCATE}"
     healthcheck:
       test:
         - "CMD"

@@ -273,3 +273,48 @@ def test_managed_process_cancel_kills_tagged_tree_and_wakes_immediately() -> Non
     assert tag
     assert any(tag in cmd for cmd in exec_commands)
     assert all("999999" not in " ".join(cmd) for cmd in exec_commands)
+
+
+def test_kill_tagged_tree_uses_stdout_true_skips_redundant_scan_and_omits_host_pid_kill(caplog) -> None:
+    import logging
+
+    assert not hasattr(ManagedProcess, "_kill_pid")
+
+    calls: list[dict] = []
+    inspect_states = [{"Running": True, "Pid": 55555}, {"Running": False, "ExitCode": 0}]
+
+    class _RaceApi:
+        def exec_inspect(self, exec_id):
+            return inspect_states.pop(0) if inspect_states else {"Running": False, "ExitCode": 0}
+
+    def _exec_run(cmd, **kwargs):
+        calls.append(dict(kwargs))
+        return SimpleNamespace(exit_code=1)
+
+    container = SimpleNamespace(
+        id="ctr-race", name="ctr-race", exec_run=_exec_run, client=SimpleNamespace(api=_RaceApi()),
+    )
+    proc = ManagedProcess(container, ["cmd"], {})
+    proc._exec_id = "exec-race"
+
+    with caplog.at_level(logging.WARNING, logger=process_module.__name__):
+        proc.kill()
+
+    # stdout=True so docker-py returns integer exit_code; exit_code==1 stops without redundant fallback scan.
+    assert len(calls) == 1
+    assert calls[0]["stdout"] is True
+    assert calls[0]["stderr"] is False
+    assert calls[0]["user"] == "0"
+    # Post-kill exec_inspect saw Running=False -> no spurious warning.
+    assert "tagged kill found no running container processes" not in caplog.text
+
+    # When exec is genuinely still Running after exit_code==1, warning IS emitted.
+    still_running_api = SimpleNamespace(exec_inspect=lambda eid: {"Running": True, "Pid": 55555})
+    container2 = SimpleNamespace(
+        id="ctr-stuck", name="ctr-stuck", exec_run=_exec_run, client=SimpleNamespace(api=still_running_api),
+    )
+    proc2 = ManagedProcess(container2, ["cmd"], {})
+    proc2._exec_id = "exec-stuck"
+    with caplog.at_level(logging.WARNING, logger=process_module.__name__):
+        proc2.kill()
+    assert "tagged kill found no running container processes" in caplog.text

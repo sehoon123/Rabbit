@@ -702,9 +702,9 @@ def test_supported_execute_result_commits_acquired_capability(client, monkeypatc
     assert capabilities[0]["source_fact_id"] == fact["id"]
 
 
-def test_supported_execute_result_without_finding_infers_capability_from_description(client, monkeypatch):
-    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
-        "description": "A reusable database credential was acquired.",
+def test_supported_execute_result_without_acquired_commits_no_phantom_capability(client, monkeypatch):
+    project_id, _, _ = _run_execute_response(client, monkeypatch, {
+        "description": "A reusable database credential and password were mentioned in notes.",
         "test_result": "supported",
         "test": {
             "key": "database-access",
@@ -714,16 +714,14 @@ def test_supported_execute_result_without_finding_infers_capability_from_descrip
     })
 
     capabilities = client.get(f"/projects/{project_id}/capabilities").json()
-    assert len(capabilities) == 1
-    assert capabilities[0]["type"] == "credential"
-    assert capabilities[0]["value_ref"] == fact["id"]
-    assert capabilities[0]["source_fact_id"] == fact["id"]
+    assert capabilities == []
 
 
-def test_supported_execute_result_with_unknown_type_commits_other_capability(client, monkeypatch):
+def test_supported_execute_result_commits_explicit_other_capability_only(client, monkeypatch):
     project_id, fact, _ = _run_execute_response(client, monkeypatch, {
         "description": "The expected behavior was confirmed.",
         "test_result": "supported",
+        "acquired": [{"type": "other", "scope": "app:behavior"}],
         "test": {
             "key": "behavior-check",
             "question": "Was the expected behavior confirmed?",
@@ -734,6 +732,7 @@ def test_supported_execute_result_with_unknown_type_commits_other_capability(cli
     capabilities = client.get(f"/projects/{project_id}/capabilities").json()
     assert len(capabilities) == 1
     assert capabilities[0]["type"] == "other"
+    assert capabilities[0]["scope"] == "app:behavior"
     assert capabilities[0]["value_ref"] == fact["id"]
     assert capabilities[0]["source_fact_id"] == fact["id"]
 

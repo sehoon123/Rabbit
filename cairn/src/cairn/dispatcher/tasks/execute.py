@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 import uuid
@@ -22,33 +23,55 @@ LOG = logging.getLogger(__name__)
 MAX_FACT_DESCRIPTION = 4000
 MAX_FALLBACK_FACT_DESCRIPTION = 8000
 VALID_CAPABILITY_TYPES = {"credential", "token", "session", "host_access", "key", "exploit", "other"}
-EXECUTE_NO_PROGRESS_SECONDS = 600.0
+EXECUTE_DEFAULT_BASH_TIMEOUT_MAX_SECONDS = 600
+EXECUTE_NO_PROGRESS_SECONDS = 720.0
+EXECUTE_NO_PROGRESS_HEADROOM_SECONDS = 60.0
+TRANSIENT_RETRY_DELAYS = (0.5, 1.5)
 _ARTIFACT_ID = re.compile(r"^art_[0-9a-f]{32}$")
 
 
-def _infer_capability_type(finding_data: dict, description: str = "") -> str | None:
-    """Infer a capability type from a supported result's finding or description."""
-    data = finding_data.get("data", {})
-    kind = str(finding_data.get("kind", "")).lower()
-    vulnerability_class = str(data.get("vulnerability_class", "")).lower()
+def _is_transient_api_error(result) -> bool:
+    if getattr(result, "ok", False):
+        return False
+    status = getattr(result, "status_code", None)
+    return bool(getattr(result, "uncertain", False)) or (
+        isinstance(status, int) and status >= 500
+    )
 
-    if vulnerability_class in {
-        "sql_injection", "rce", "xxe", "ssrf", "deserialization", "command_injection",
-    }:
-        return "exploit"
-    if vulnerability_class in {"auth_bypass", "privilege_escalation"}:
-        return "host_access"
 
-    searchable = f"{data} {description}".lower()
-    if any(k in kind or k in searchable for k in ("credential", "password", "비밀번호", "자격", "계정")):
-        return "credential"
-    if any(k in kind or k in searchable for k in ("token", "jwt", "토큰")):
-        return "token"
-    if any(k in kind or k in searchable for k in ("session", "cookie", "세션", "쿠키")):
-        return "session"
-    if finding_data.get("severity") in {"critical", "high"}:
-        return "exploit"
-    return None
+def _retry_transient(fn, *, attempts: int = 3, delays: tuple[float, ...] = TRANSIENT_RETRY_DELAYS):
+    result = fn()
+    for attempt in range(1, attempts):
+        if not _is_transient_api_error(result):
+            return result
+        delay = delays[min(attempt - 1, len(delays) - 1)] if delays else 0.0
+        if delay > 0:
+            time.sleep(delay)
+        result = fn()
+    return result
+
+
+def _resolve_execute_timeout_bounds(
+    env: dict[str, str],
+) -> tuple[dict[str, str], float]:
+    """Ensure sync bash hard cap stays strictly below the no-progress watchdog."""
+    raw_max = env.get("CAIRN_BASH_TIMEOUT_MAX_SECONDS")
+    bash_max: float | None = None
+    if raw_max is not None and "_" not in str(raw_max):
+        try:
+            parsed = float(raw_max)
+            if math.isfinite(parsed) and parsed > 0:
+                bash_max = parsed
+        except (TypeError, ValueError):
+            bash_max = None
+    if bash_max is None:
+        bash_max = float(EXECUTE_DEFAULT_BASH_TIMEOUT_MAX_SECONDS)
+        env["CAIRN_BASH_TIMEOUT_MAX_SECONDS"] = str(EXECUTE_DEFAULT_BASH_TIMEOUT_MAX_SECONDS)
+    no_progress_seconds = max(
+        EXECUTE_NO_PROGRESS_SECONDS,
+        bash_max + EXECUTE_NO_PROGRESS_HEADROOM_SECONDS,
+    )
+    return env, no_progress_seconds
 
 
 _NEGATIVE_CAPABILITY_BOOL_KEYS: frozenset[str] = frozenset({
@@ -129,12 +152,16 @@ def _commit_capability(client, project, step, fact_id: str, acquired: dict) -> N
     scope = _normalize_capability_scope(_optional_str(acquired.get("scope")))
 
     try:
-        result = client.create_capability(
-            project.project.id, cap_type, value_ref, scope, fact_id,
+        result = _retry_transient(
+            lambda: client.create_capability(
+                project.project.id, cap_type, value_ref, scope, fact_id,
+            )
         )
         if getattr(result, "status_code", None) == 422:
-            result = client.create_capability(
-                project.project.id, cap_type, fact_id, scope, fact_id,
+            result = _retry_transient(
+                lambda: client.create_capability(
+                    project.project.id, cap_type, fact_id, scope, fact_id,
+                )
             )
         if not result.ok:
             LOG.warning(
@@ -496,6 +523,9 @@ def _salvage_timed_out_execute(
     if reason == "provider_error":
         opening = "An upstream model/provider error interrupted execution before you returned your final answer. "
         narrative_prefix = "[Partial result: interrupted by upstream model error]\n"
+    elif reason == "no_progress":
+        opening = "Execution was interrupted after a prolonged idle period with no output. "
+        narrative_prefix = "[Partial result: interrupted after prolonged inactivity]\n"
     else:
         opening = "The execution time limit was reached before you returned your final answer. "
         narrative_prefix = "[Partial result: execution time limit reached]\n"
@@ -641,10 +671,11 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         step_timeout = config.tasks.execute.timeout
         if step_timeout is not None and step_timeout > 0:
             env.setdefault("CAIRN_STEP_TIMEOUT_SECONDS", str(int(step_timeout)))
+        env, no_progress_seconds = _resolve_execute_timeout_bounds(env)
         exec_kwargs: dict[str, object] = {
             "timeout_seconds": step_timeout,
             "heartbeat_callback": heartbeat,
-            "no_progress_seconds": EXECUTE_NO_PROGRESS_SECONDS,
+            "no_progress_seconds": no_progress_seconds,
             "watch_dir": watch_dir,
         }
         if stdin_text is not None:
@@ -691,18 +722,30 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     or timeout_killed
                     or (result.timed_out and not getattr(result, "no_progress", False))
                 )
+                is_no_progress_with_work = (
+                    result.timed_out
+                    and getattr(result, "no_progress", False)
+                    and _pi_has_completed_tool_work(driver, result.stdout)
+                )
                 is_mid_session_error = (
                     not is_outer_timeout
                     and not result.timed_out
                     and not getattr(result, "no_progress", False)
                     and _pi_has_completed_tool_work(driver, result.stdout)
                 )
-                if is_outer_timeout or is_mid_session_error:
+                if is_outer_timeout or is_mid_session_error or is_no_progress_with_work:
+                    salvage_reason = (
+                        "timeout"
+                        if is_outer_timeout
+                        else "no_progress"
+                        if is_no_progress_with_work
+                        else "provider_error"
+                    )
                     salvaged_timeout = _salvage_timed_out_execute(
                         driver, manager, container, worker, env, watch_dir,
                         command, result, heartbeat, cancellation,
                         project.project.id, step.id,
-                        reason="timeout" if is_outer_timeout else "provider_error",
+                        reason=salvage_reason,
                     )
                     if salvaged_timeout is not None and salvaged_timeout[0] == "cancelled":
                         failure_reason = None
@@ -810,10 +853,13 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     if finding_artifact_id:
                         artifact_ids.append(finding_artifact_id)
 
-                published = client.publish_fact(
-                    project.project.id, step.id, description, fact_kind,
-                    source_fact_ids, artifact_ids, identity, "fact-" + uuid.uuid4().hex,
-                    test_result=test_result, test=test,
+                fact_key = "fact-" + uuid.uuid4().hex
+                published = _retry_transient(
+                    lambda: client.publish_fact(
+                        project.project.id, step.id, description, fact_kind,
+                        source_fact_ids, artifact_ids, identity, fact_key,
+                        test_result=test_result, test=test,
+                    )
                 )
                 if not published.ok:
                     LOG.warning(
@@ -824,13 +870,10 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     return "failed"
 
                 acquired_items: list[dict] = []
-                had_explicit_acquired = False
                 raw_top_acquired = data.get("acquired")
                 if isinstance(raw_top_acquired, dict):
-                    had_explicit_acquired = True
                     acquired_items.append(raw_top_acquired)
                 elif isinstance(raw_top_acquired, list):
-                    had_explicit_acquired = True
                     acquired_items.extend(e for e in raw_top_acquired if isinstance(e, dict))
 
                 for idx, finding_data in enumerate(findings_list):
@@ -849,16 +892,18 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         create_kwargs = {}
                         if evidence_artifact_id is not None:
                             create_kwargs["evidence_artifact_id"] = evidence_artifact_id
-                        created_finding = client.create_finding(
-                            project.project.id, step.id, published.data.id,
-                            finding_data.get("kind", "security_vulnerability"),
-                            finding_data.get("severity", "info"),
-                            finding_data["title"],
-                            finding_data.get("description", ""),
-                            location,
-                            finding_data.get("verification"),
-                            finding_data.get("verification_detail"),
-                            **create_kwargs,
+                        created_finding = _retry_transient(
+                            lambda fd=finding_data, loc=location, kw=create_kwargs: client.create_finding(
+                                project.project.id, step.id, published.data.id,
+                                fd.get("kind", "security_vulnerability"),
+                                fd.get("severity", "info"),
+                                fd["title"],
+                                fd.get("description", ""),
+                                loc,
+                                fd.get("verification"),
+                                fd.get("verification_detail"),
+                                **kw,
+                            )
                         )
                         if not created_finding.ok:
                             LOG.warning("finding create failed step=%s status=%s", step.id, created_finding.status_code)
@@ -868,16 +913,11 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     if raw_acquired is not None and (
                         finding_kind == "negative_result" or finding_ver.startswith("unverified")
                     ):
-                        had_explicit_acquired = True
                         continue
                     if isinstance(raw_acquired, dict):
-                        had_explicit_acquired = True
                         acquired_items.append(raw_acquired)
                     elif isinstance(raw_acquired, list):
-                        valid_nested = [entry for entry in raw_acquired if isinstance(entry, dict)]
-                        if valid_nested:
-                            had_explicit_acquired = True
-                            acquired_items.extend(valid_nested)
+                        acquired_items.extend(entry for entry in raw_acquired if isinstance(entry, dict))
 
                 seen_step_caps: set[tuple[object, ...]] = set()
                 for acquired_entry in acquired_items:
@@ -907,27 +947,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         client, project, step, published.data.id, acquired_entry,
                     )
 
-                if test_result == "supported" and not had_explicit_acquired:
-                    first_finding = findings_list[0] if findings_list else {}
-                    cap_type = _infer_capability_type(first_finding, data["description"])
-                    finding_details = first_finding.get("data", {}) if isinstance(first_finding, dict) else {}
-                    scope = _optional_str(finding_details.get("endpoint")) or _optional_str(
-                        finding_details.get("location")
-                    )
-                    _commit_capability(client, project, step, published.data.id, {
-                        "type": cap_type or "other",
-                        "value_ref": published.data.id,
-                        "scope": scope,
-                    })
                 finish_key = "finish-" + uuid.uuid4().hex
-                finished = client.finish_step(
-                    project.project.id, step.id, published.data.id, identity, finish_key,
-                )
-                if not finished.ok and (getattr(finished, "status_code", 0) >= 500 or getattr(finished, "uncertain", False)):
-                    # Retry finish_step once with the same idempotency key to avoid leaving an orphan Fact.
-                    finished = client.finish_step(
+                finished = _retry_transient(
+                    lambda: client.finish_step(
                         project.project.id, step.id, published.data.id, identity, finish_key,
                     )
+                )
                 if not finished.ok:
                     LOG.warning(
                         "execute finish_step failed project=%s step=%s status=%s",

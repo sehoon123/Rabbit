@@ -3903,3 +3903,571 @@ console.log('NODE_OK');
     proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "NODE_OK" in proc.stdout
+
+
+def test_publish_fact_natural_idempotency_and_transient_retry(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Server natural idempotency: retrying identical publish_fact returns the same Fact ID
+    #    without creating duplicates, while a distinct description still inserts a second Fact.
+    pid = _make_project(api_client)["project"]["id"]
+    step = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "Check endpoint", "creator": "planner"},
+    ).json()
+    claim = api_client.post(f"/projects/{pid}/steps/{step['id']}/claim", json={"worker": "w1"})
+    headers = {
+        "X-Rabbit-Execution-Id": claim.headers["X-Rabbit-Execution-Id"],
+        "X-Rabbit-Generation": claim.headers["X-Rabbit-Generation"],
+    }
+    payload = {
+        "description": "Confirmed admin endpoint returns 200",
+        "kind": "observation",
+        "test_result": "supported",
+        "source_fact_ids": ["origin"],
+        "artifact_ids": [],
+    }
+    first = api_client.post(f"/projects/{pid}/steps/{step['id']}/facts", json=payload, headers=headers)
+    second = api_client.post(f"/projects/{pid}/steps/{step['id']}/facts", json=payload, headers=headers)
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["id"] == second.json()["id"]
+
+    distinct = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/facts",
+        json={**payload, "description": "Second distinct observation from same execution"},
+        headers=headers,
+    )
+    assert distinct.status_code == 201
+    assert distinct.json()["id"] != first.json()["id"]
+
+    # Same description/kind/test_result but differing test metadata, source_fact_ids, or artifact_ids
+    # must NOT be falsely deduplicated.
+    diff_test = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/facts",
+        json={
+            **payload,
+            "test": {
+                "key": "admin-check-v2",
+                "question": "Does /admin require auth?",
+                "method": "GET /admin",
+                "condition_fact_ids": ["origin"],
+            },
+        },
+        headers=headers,
+    )
+    assert diff_test.status_code == 201
+    assert diff_test.json()["id"] != first.json()["id"]
+    # Exact retry of the test-bearing fact returns the same ID.
+    diff_test_retry = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/facts",
+        json={
+            **payload,
+            "test": {
+                "key": "admin-check-v2",
+                "question": "Does /admin require auth?",
+                "method": "GET /admin",
+                "condition_fact_ids": ["origin"],
+            },
+        },
+        headers=headers,
+    )
+    assert diff_test_retry.status_code == 201
+    assert diff_test_retry.json()["id"] == diff_test.json()["id"]
+
+    diff_sources = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/facts",
+        json={**payload, "source_fact_ids": []},
+        headers=headers,
+    )
+    assert diff_sources.status_code == 201
+    assert diff_sources.json()["id"] != first.json()["id"]
+
+    reg_art = api_client.post(
+        f"/projects/{pid}/artifacts",
+        json={
+            "kind": "tool_output",
+            "media_type": "text/plain",
+            "content_base64": base64.b64encode(b"raw evidence").decode("ascii"),
+            "redaction": "none",
+            "provenance": {},
+        },
+        headers=headers,
+    )
+    assert reg_art.status_code == 201
+    art_id = reg_art.json()["artifact_id"]
+    diff_artifact = api_client.post(
+        f"/projects/{pid}/steps/{step['id']}/facts",
+        json={**payload, "artifact_ids": [art_id]},
+        headers=headers,
+    )
+    assert diff_artifact.status_code == 201
+    assert diff_artifact.json()["id"] != first.json()["id"]
+    assert diff_artifact.json()["artifact_ids"] == [art_id]
+
+    # 2. Dispatcher _retry_transient retries 5xx/uncertain on publish_fact, create_finding,
+    #    create_capability, and finish_step, and fails fast on 4xx.
+    monkeypatch.setattr(execute_task, "TRANSIENT_RETRY_DELAYS", (0.0, 0.0))
+    call_counts = {"publish": 0, "finding": 0, "cap": 0, "finish": 0}
+
+    class _FlakyClient:
+        def publish_fact(self, *args, **kwargs):
+            call_counts["publish"] += 1
+            if call_counts["publish"] == 1:
+                return ApiResult(599, uncertain=True, text="connection reset")
+            return SimpleNamespace(ok=True, data=SimpleNamespace(id="f001"))
+
+        def create_finding(self, *args, **kwargs):
+            call_counts["finding"] += 1
+            if call_counts["finding"] == 1:
+                return ApiResult(503, text="busy")
+            return SimpleNamespace(ok=True, status_code=201)
+
+        def create_capability(self, *args, **kwargs):
+            call_counts["cap"] += 1
+            if call_counts["cap"] == 1:
+                return ApiResult(500, text="temporary")
+            return SimpleNamespace(ok=True, status_code=201)
+
+        def finish_step(self, *args, **kwargs):
+            call_counts["finish"] += 1
+            if call_counts["finish"] == 1:
+                return ApiResult(502, text="bad gateway")
+            return SimpleNamespace(ok=True, status_code=200)
+
+        def release_step(self, *args, **kwargs):
+            return SimpleNamespace(ok=True)
+
+    answer_json = json.dumps({
+        "accepted": True,
+        "data": {
+            "description": "Verified RCE and credential.",
+            "test_result": "supported",
+            "findings": [{
+                "kind": "security_vulnerability",
+                "title": "RCE",
+                "severity": "critical",
+                "location": "/api/eval",
+                "description": "id=root",
+                "verification": "confirmed",
+            }],
+            "acquired": [{"type": "credential", "scope": "srv01:admin"}],
+        },
+    })
+
+    class _SimpleMgr:
+        def ensure_running(self, pid):
+            return pid
+
+        def build_exec_process(self, container, env, argv, **kwargs):
+            return SimpleNamespace(
+                start=lambda: None,
+                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=answer_json, stderr=""),
+            )
+
+    monkeypatch.setattr(
+        execute_task,
+        "get_driver",
+        lambda *a: SimpleNamespace(
+            prepare_session=lambda: "s1",
+            build_execute=lambda w, p, s: SimpleNamespace(argv=["mock"], session=s),
+            extract_response_text=lambda out, err: out,
+        ),
+    )
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1800, recovery_attempts=3)),
+    )
+    outcome = execute_task.run_execute_task(
+        cfg,
+        _FlakyClient(),
+        _SimpleMgr(),
+        SimpleNamespace(project=SimpleNamespace(id="p1"), facts=[]),
+        "facts: []\n",
+        SimpleNamespace(id="s1", description="Check"),
+        SimpleNamespace(type="mock", env={}, name="w1"),
+        identity=ExecuteIdentity("e1", 1, 1, "2099-01-01T00:00:00Z"),
+    )
+    assert outcome == "success"
+    assert call_counts == {"publish": 2, "finding": 2, "cap": 2, "finish": 2}
+
+    # 4xx must fail immediately without retry.
+    bad_attempts = 0
+
+    def _fail_409():
+        nonlocal bad_attempts
+        bad_attempts += 1
+        return ApiResult(409, text="stale")
+
+    assert execute_task._retry_transient(_fail_409, delays=(0.0, 0.0)).status_code == 409
+    assert bad_attempts == 1
+
+
+def test_execute_timeout_bounds_invariant_and_no_progress_salvage(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Invariant: default bash_max=600 < no_progress=720; operator override scales no_progress;
+    #    non-finite/invalid env values fall back safely.
+    env_def, np_def = execute_task._resolve_execute_timeout_bounds({})
+    assert env_def["CAIRN_BASH_TIMEOUT_MAX_SECONDS"] == "600"
+    assert np_def == 720.0
+
+    env_hi, np_hi = execute_task._resolve_execute_timeout_bounds({"CAIRN_BASH_TIMEOUT_MAX_SECONDS": "840"})
+    assert env_hi["CAIRN_BASH_TIMEOUT_MAX_SECONDS"] == "840"
+    assert np_hi == 900.0
+
+    for bad_val in ("inf", "nan", "-10", "abc", "1_000"):
+        env_bad, np_bad = execute_task._resolve_execute_timeout_bounds({"CAIRN_BASH_TIMEOUT_MAX_SECONDS": bad_val})
+        assert env_bad["CAIRN_BASH_TIMEOUT_MAX_SECONDS"] == "600"
+        assert np_bad == 720.0
+
+    # 2. no_progress with completed Pi tool work salvages cleanly; turn-1 no_progress fails fast.
+    pi_work_stdout = (
+        json.dumps({"type": "session", "id": "sess-np-1"}) + "\n"
+        + json.dumps({"type": "tool_execution_end", "toolName": "bash"}) + "\n"
+    )
+    wrapup_stdout = json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "stop",
+            "content": [{"type": "text", "text": json.dumps({
+                "accepted": True,
+                "data": {"description": "Salvaged partial findings after idle timeout.", "test_result": "inconclusive"},
+            })}],
+        },
+    }) + "\n"
+    captured_kwargs: list[dict] = []
+    published_descs: list[str] = []
+    releases: list[str | None] = []
+
+    class _NpClient:
+        def heartbeat_step(self, *args, **kwargs):
+            return SimpleNamespace(ok=True, status_code=200)
+
+        def publish_fact(self, pid, sid, desc, *args, **kwargs):
+            published_descs.append(desc)
+            return SimpleNamespace(ok=True, data=SimpleNamespace(id="f001"))
+
+        def finish_step(self, *args, **kwargs):
+            return SimpleNamespace(ok=True, status_code=200)
+
+        def release_step(self, *args):
+            releases.append(args[-1])
+            return SimpleNamespace(ok=True)
+
+    class _NpManager:
+        def __init__(self, results):
+            self.results = list(results)
+
+        def ensure_running(self, pid):
+            return pid
+
+        def write_text_file(self, *args, **kwargs):
+            pass
+
+        def build_exec_process(self, container, env, argv, **kwargs):
+            captured_kwargs.append({"env": dict(env), **kwargs})
+            res = self.results.pop(0)
+            return SimpleNamespace(start=lambda: None, communicate=lambda timeout=None: res)
+
+    wcfg = SimpleNamespace(
+        name="pi-np",
+        type="pi",
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    cfg = SimpleNamespace(
+        runtime=SimpleNamespace(prompt_group="mock", execution="local"),
+        tasks=SimpleNamespace(execute=SimpleNamespace(timeout=1800, recovery_attempts=3)),
+    )
+    proj_ns = SimpleNamespace(project=SimpleNamespace(id="p1"), facts=[])
+    step_ns = SimpleNamespace(id="s1", description="Long check")
+    identity = ExecuteIdentity("e1", 1, 1, "2099-01-01T00:00:00Z")
+
+    monkeypatch.setattr(execute_task, "get_driver", lambda *a: PiDriver(local=False))
+    outcome_salvaged = execute_task.run_execute_task(
+        cfg,
+        _NpClient(),
+        _NpManager([
+            ProcessResult(returncode=137, stdout=pi_work_stdout, stderr="", timed_out=True, no_progress=True),
+            ProcessResult(returncode=0, stdout=wrapup_stdout, stderr=""),
+        ]),
+        proj_ns, "facts: []\n", step_ns, wcfg, identity=identity,
+    )
+    assert outcome_salvaged == "success"
+    assert published_descs == ["Salvaged partial findings after idle timeout."]
+    assert captured_kwargs[0]["no_progress_seconds"] == 720.0
+    assert captured_kwargs[0]["env"]["CAIRN_BASH_TIMEOUT_MAX_SECONDS"] == "600"
+
+    # Turn-1 hang (no completed tool work) must fail fast with no_progress_kill (no wrap-up spawned).
+    turn1_mgr = _NpManager([
+        ProcessResult(returncode=137, stdout=json.dumps({"type": "session", "id": "sess-np-2"}) + "\n", stderr="", timed_out=True, no_progress=True),
+    ])
+    outcome_fast_fail = execute_task.run_execute_task(
+        cfg, _NpClient(), turn1_mgr, proj_ns, "facts: []\n", step_ns, wcfg, identity=identity,
+    )
+    assert outcome_fast_fail == "failed"
+    assert releases[-1] == "no_progress_kill"
+
+
+def test_db_journal_mode_env_and_compose_truncate_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "journal-test.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    monkeypatch.setattr(db, "_last_invalid_journal_mode", None)
+    monkeypatch.setenv("CAIRN_DB_JOURNAL_MODE", "TRUNCATE")
+    db.migrate(db_file)
+    with db.get_conn() as conn:
+        assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "truncate"
+
+    # Unsupported value falls back safely to WAL without SQL injection.
+    monkeypatch.setenv("CAIRN_DB_JOURNAL_MODE", "INVALID; DROP TABLE projects;")
+    db.migrate(db_file)
+    with db.get_conn() as conn:
+        assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+
+    # get_conn() closes its connection even when a PRAGMA fails with OperationalError.
+    closed = False
+
+    class _FailingPragmaConn:
+        row_factory = None
+
+        def execute(self, sql: str):
+            if "journal_mode" in sql:
+                raise sqlite3.OperationalError("simulated lock error")
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setenv("CAIRN_DB_JOURNAL_MODE", "TRUNCATE")
+    monkeypatch.setattr(db.sqlite3, "connect", lambda *a, **kw: _FailingPragmaConn())
+    with pytest.raises(sqlite3.OperationalError, match="simulated lock error"):
+        with db.get_conn():
+            pass
+    assert closed is True
+
+    compose_text = (Path(__file__).resolve().parents[2] / "docker-compose.yaml").read_text(encoding="utf-8")
+    assert 'CAIRN_DB_JOURNAL_MODE: "${CAIRN_DB_JOURNAL_MODE:-TRUNCATE}"' in compose_text
+
+
+def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> None:
+    from cairn.dispatcher.prompting import (
+        EXECUTE_UNREF_CAP_FACT_MAX_BYTES,
+        _primary_finding_anchor,
+        _rank_diverse_findings,
+        build_decision_context,
+        build_execute_context,
+        load_prompt,
+    )
+
+    # 1. Anchor normalization handles trailing notes, HTTP methods, IPv6, URL '+', CJK, and root '/'.
+    assert _primary_finding_anchor("http://geo.test/api/formatters/ (XSLT RCE)") == "http://geo.test/api/formatters"
+    assert _primary_finding_anchor("http://geo.test/api/formatters + /srv/spool") == "http://geo.test/api/formatters"
+    assert _primary_finding_anchor("http://[::1]:8080/admin (note)") == "http://[::1]:8080/admin"
+    assert _primary_finding_anchor("http://[2001:db8::1]:9090/metrics") == "http://[2001:db8::1]:9090/metrics"
+    assert _primary_finding_anchor("[::1]:8080") == "[::1]:8080"
+    assert _primary_finding_anchor("GET /api/v1/a+b") == "/api/v1/a+b"
+    assert _primary_finding_anchor("GET /api/v1/a+c") == "/api/v1/a+c"
+    assert _primary_finding_anchor("POST /api/login") == "/api/login"
+    assert _primary_finding_anchor("POST /api/users") == "/api/users"
+    assert _primary_finding_anchor("/") == "/"
+    assert _primary_finding_anchor("和平门服务") == "和平门服务"
+    assert _primary_finding_anchor("GN01 与 WKSTN01") == "gn01"
+    assert _primary_finding_anchor("CN=GroupPolicy_Audit,CN=Templates") == "cn=grouppolicy_audit"
+    assert _primary_finding_anchor("CN=GP Management,OU=Groups") == "cn=gp management"
+    import time as _time
+    t_anchor = _time.perf_counter()
+    assert _primary_finding_anchor("a" + (" " * 20_000) + "b") == "a b"
+    assert (_time.perf_counter() - t_anchor) < 0.2
+    assert _rank_diverse_findings([], limit=5) == []
+    assert _rank_diverse_findings([SimpleNamespace(severity="high", location="/a")], limit=0) == []
+    assert _rank_diverse_findings([SimpleNamespace(severity="high", location="/a")], limit=-1) == []
+
+    # 2. Execute # Confirmed Findings collapses 10 duplicate criticals to 1 representative (+9 similar),
+    #    retains 3 newest distinct lower-severity breakthroughs, and sub-budgets prose-scoped cap facts.
+    dup_criticals = [
+        Finding(
+            id=f"v{i:03d}",
+            project_id="p_div",
+            fact_id=f"f{i:03d}",
+            kind="security_vulnerability",
+            severity="critical",
+            title=f"Formatter RCE #{i}",
+            location=(
+                f"http://geo.test/api/formatters"
+                + ("/" if i % 2 == 0 else "")
+                + (f" (note {i})" if i > 3 else "")
+            ),
+            verification="confirmed",
+            description="Pre-auth RCE",
+            created_at=f"2026-01-01T00:{i:02d}:00Z",
+        )
+        for i in range(1, 11)
+    ]
+    distinct_highs = [
+        Finding(
+            id=f"v{10 + i:03d}",
+            project_id="p_div",
+            fact_id=f"f{10 + i:03d}",
+            kind="security_vulnerability",
+            severity="high",
+            title=f"Distinct High #{i}",
+            location=f"POST /api/service/{i}",
+            verification="confirmed",
+            description="Distinct issue",
+            created_at=f"2026-01-01T01:{i:02d}:00Z",
+        )
+        for i in range(1, 14)
+    ]
+    newest_mediums = [
+        Finding(
+            id=f"v{30 + i:03d}",
+            project_id="p_div",
+            fact_id=f"f{30 + i:03d}",
+            kind="security_vulnerability",
+            severity="medium",
+            title=f"Late Pivot Medium #{i}",
+            location=f"/internal/bus/{i}",
+            verification="confirmed",
+            description="Late breakthrough",
+            created_at=f"2026-01-01T02:{i:02d}:00Z",
+        )
+        for i in range(1, 4)
+    ]
+    facts = [Fact(id="origin", description="10.0.0.1")] + [
+        Fact(
+            id=f"f{i:03d}",
+            description=(f"Fact {i} payload " + ("X" * 3500) + f"\n[Full output: artifact/art_{i:032x}]"),
+            kind="observation",
+            test_result="supported",
+            created_at=f"2026-01-01T00:{i:02d}:00Z",
+        )
+        for i in range(1, 35)
+    ]
+    prose_caps = [
+        SimpleNamespace(
+            type="credential",
+            value_ref=f"f{i:03d}",
+            source_fact_id=f"f{i:03d}",
+            scope=f"long prose scope number {i} for service instance",
+        )
+        for i in range(1, 21)
+    ]
+    proj_div = ProjectDetail(
+        project=ProjectMeta(id="p_div", title="Diversity", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=facts,
+        steps=[
+            Step(id="s001", from_=["origin"], description="Active step", creator="planner", worker="w1", created_at="2026-01-01T03:00:00Z"),
+            Step(id="s002", from_=["origin"], description="Queued step", creator="planner", worker=None, created_at="2026-01-01T03:01:00Z"),
+            Step(id="s003", from_=["origin"], description="Stalled step", creator="planner", worker=None, failure_count=3, created_at="2026-01-01T03:02:00Z"),
+        ],
+        goals=[Goal(id="g001", description="Assess target", created_at="2026-01-01T00:00:00Z")],
+        findings=[*dup_criticals, *distinct_highs, *newest_mediums],
+        hints=[],
+    )
+    exec_ctx = build_execute_context(proj_div, proj_div.steps[0], capabilities=prose_caps)
+    findings_block = exec_ctx.split("# Confirmed Findings", 1)[1].split("# Relevant Facts", 1)[0]
+    relevant_block = exec_ctx.split("# Relevant Facts", 1)[1]
+    assert findings_block.count("Formatter RCE #") == 1
+    assert "(+9 similar)" in findings_block
+    assert "Late Pivot Medium #1" in findings_block
+    assert "Late Pivot Medium #2" in findings_block
+    assert "Late Pivot Medium #3" in findings_block
+    # Unreferenced capability facts stay strictly bounded (<=8 facts & <=20KB) with artifact pointers intact.
+    assert "f001 [" not in relevant_block
+    assert f"artifact/art_{20:032x}" in relevant_block
+    assert len(exec_ctx.encode("utf-8")) < 60_000
+    assert EXECUTE_UNREF_CAP_FACT_MAX_BYTES == 20 * 1024
+
+    # 2b. Isolated 'other' capability exclusion: even with only 1 actionable cap and 1 'other' cap,
+    #     'other' capability stays in the ledger but is NOT auto-inlined into # Relevant Facts.
+    isolated_caps = [
+        SimpleNamespace(type="credential", value_ref="f005", source_fact_id="f005", scope="svc:cred"),
+        SimpleNamespace(type="other", value_ref="f006", source_fact_id="f006", scope="svc:note"),
+    ]
+    exec_iso = build_execute_context(proj_div, proj_div.steps[0], capabilities=isolated_caps)
+    iso_relevant = exec_iso.split("# Relevant Facts", 1)[1]
+    assert "[other] source: f006" in exec_iso.split("# Project:", 1)[0]
+    assert "- f005 [" in iso_relevant
+    assert f"artifact/art_{5:032x}" in iso_relevant
+    assert "- f006 [" not in iso_relevant
+
+    # 2c. Tight findings_slice_limit computes truthful (+N similar) against the ACTUAL fitted subset.
+    tight_dup_proj = ProjectDetail(
+        project=ProjectMeta(id="p_tdup", title="TightDup", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=[Fact(id="origin", description="10.0.0.1")],
+        steps=[Step(id="s001", from_=["origin"], description="Step", creator="planner", worker="w1", created_at="2026-01-01T00:00:00Z")],
+        goals=[Goal(id="g001", description="Check", created_at="2026-01-01T00:00:00Z")],
+        findings=[
+            Finding(
+                id=f"vd{i:02d}",
+                project_id="p_tdup",
+                kind="security_vulnerability",
+                severity="critical",
+                title=f"SameEndpoint #{i}",
+                location="http://a.test/x",
+                verification="confirmed",
+                description="D" * 350,
+                created_at=f"2026-01-01T00:{i:02d}:00Z",
+            )
+            for i in range(1, 13)
+        ],
+        hints=[],
+    )
+    tight_dup_ctx = build_execute_context(tight_dup_proj, tight_dup_proj.steps[0], byte_limit=8192)
+    tight_fblock = tight_dup_ctx.split("# Confirmed Findings", 1)[1].split("# Relevant Facts", 1)[0]
+    shown_same = tight_fblock.count("SameEndpoint #")
+    assert 1 <= shown_same < 12
+    assert f"(+{12 - shown_same} similar)" in tight_fblock
+
+    # 3. Decide excludes stalled steps from queued count (reporting stalled separately) and emits
+    #    # Progress only after >=6 stagnant facts.
+    dec_ctx_active = build_decision_context(proj_div, capabilities=prose_caps, worker_capacity=(2, 4))
+    assert "# Worker capacity: 2 of 4 execute workers idle (1 in flight, 1 queued, 1 stalled)" in dec_ctx_active
+    assert "# Progress:" not in dec_ctx_active
+
+    stagnant_facts = [Fact(id="origin", description="10.0.0.1")] + [
+        Fact(id="f001", description="Initial finding", created_at="2026-01-01T00:01:00Z"),
+        *[
+            Fact(id=f"f{i:03d}", description=f"Stagnant probe {i}", kind="negative_result", test_result="not_observed", created_at=f"2026-01-01T00:{i:02d}:00Z")
+            for i in range(2, 9)
+        ],
+    ]
+    stagnant_proj = ProjectDetail(
+        project=ProjectMeta(id="p_stag", title="Plateau", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=stagnant_facts,
+        steps=[],
+        goals=[Goal(id="g001", description="Assess target", created_at="2026-01-01T00:00:00Z")],
+        findings=[
+            Finding(id="v001", project_id="p_stag", fact_id="f001", kind="security_vulnerability", severity="high", title="Real Vuln", verification="confirmed", description="Confirmed", created_at="2026-01-01T00:01:00Z"),
+            Finding(id="v002", project_id="p_stag", fact_id="f008", kind="security_vulnerability", severity="info", title="Info Banner", verification="confirmed", description="Info only", created_at="2026-01-01T00:08:00Z"),
+            Finding(id="v003", project_id="p_stag", fact_id="f007", kind="security_vulnerability", severity="high", title="Unverified Guess", verification="unverified", description="Unverified", created_at="2026-01-01T00:07:00Z"),
+        ],
+        hints=[],
+    )
+    dec_ctx_stag = build_decision_context(
+        stagnant_proj,
+        capabilities=[SimpleNamespace(type="other", value_ref="f006", source_fact_id="f006", scope="note")],
+    )
+    assert "# Progress: 0 new actionable findings or capabilities in the last 7 facts" in dec_ctx_stag
+
+    # 4. Zero-net-word prompt discipline & AGENTS.md shared-container hygiene.
+    decide_prompt = load_prompt("default", "decide.md")
+    execute_prompt = load_prompt("default", "execute.md")
+    assert len(decide_prompt.split()) <= 526
+    assert len(execute_prompt.split()) <= 548
+    assert "internal/local interfaces" in decide_prompt
+    assert "third-party notes or tags" in decide_prompt
+    assert "secondary reference" in execute_prompt
+    agents_md = (Path(__file__).resolve().parents[2] / "container-exegol" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "CPU-heavy" in agents_md
