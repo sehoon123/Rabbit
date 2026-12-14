@@ -4440,3 +4440,77 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     kali_agents_md = (Path(__file__).resolve().parents[2] / "container" / "AGENTS.md").read_text(encoding="utf-8")
     assert "CPU-heavy" in kali_agents_md
     assert "未填写" not in kali_agents_md
+
+
+def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    base_env = {
+        "PI_MODEL": "rits/deepseek",
+        "PI_BASE_URL": "https://example.invalid/v1",
+        "PI_API_KEY": "sk-test",
+        "PI_PROVIDER_API": "openai-completions",
+        "PI_CODING_AGENT_DIR": str(tmp_path / "agent"),
+    }
+
+    worker_high = WorkerConfig(
+        name="w-high",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=1,
+        priority=0,
+        env={**base_env, "PI_THINKING_LEVEL": "HIGH"},
+    )
+    for driver, methods in (
+        (PiDriver(local=False), ("build_execute", "build_decide", "build_finalize")),
+        (PiDriver(local=True), ("build_execute", "build_decide", "build_finalize")),
+    ):
+        for method in methods:
+            res = getattr(driver, method)(worker_high, "prompt", "sess-1" if method == "build_finalize" else None)
+            idx = res.argv.index("--thinking")
+            assert res.argv[idx + 1] == "high"
+
+    # Native local mode (without custom provider) also honors PI_THINKING_LEVEL.
+    native_worker = WorkerConfig(
+        name="w-native",
+        type="pi",
+        task_types=["execute"],
+        max_running=1,
+        priority=0,
+        env={"PI_MODEL": "deepseek/deepseek-flash", "PI_THINKING_LEVEL": "high", "PI_CODING_AGENT_DIR": str(tmp_path / "native")},
+    )
+    native_res = PiDriver(local=True).build_execute(native_worker, "prompt", None)
+    assert native_res.argv[native_res.argv.index("--thinking") + 1] == "high"
+
+    # Unset or unresolved placeholder omits --thinking.
+    for extra_env in ({}, {"PI_THINKING_LEVEL": ""}, {"PI_THINKING_LEVEL": "${PI_THINKING_LEVEL}"}):
+        w = WorkerConfig(
+            name="w-none",
+            type="pi",
+            task_types=["execute"],
+            max_running=1,
+            priority=0,
+            env={**base_env, **extra_env},
+        )
+        assert "--thinking" not in PiDriver(local=False).build_execute(w, "prompt", None).argv
+
+    # Invalid value rejected by config validation and PiDriver directly.
+    with pytest.raises(ValidationError, match="PI_THINKING_LEVEL"):
+        WorkerConfig(
+            name="w-bad",
+            type="pi",
+            task_types=["execute"],
+            max_running=1,
+            priority=0,
+            env={**base_env, "PI_THINKING_LEVEL": "ultra"},
+        )
+    bad_worker = WorkerConfig.model_construct(name="w-bad2", type="pi", env={**base_env, "PI_THINKING_LEVEL": "ultra"})
+    with pytest.raises(ValueError, match="PI_THINKING_LEVEL"):
+        PiDriver(local=False).build_execute(bad_worker, "prompt", None)
+
+    # Repo default dispatch.yaml configures high thinking level cleanly.
+    repo_cfg = DispatchConfig.load(Path(__file__).resolve().parents[2] / "dispatch.yaml")
+    assert all(w.env.get("PI_THINKING_LEVEL") == "high" for w in repo_cfg.workers)

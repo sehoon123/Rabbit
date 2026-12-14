@@ -31,6 +31,9 @@ WORKER_ENV_KEYS: dict[WorkerType, tuple[str, ...]] = {
     ),
     "mock": (),
 }
+PI_THINKING_LEVELS: frozenset[str] = frozenset({
+    "off", "minimal", "low", "medium", "high", "xhigh", "max",
+})
 
 DEFAULT_PROMPT_REQUIRED_TOKENS: dict[str, tuple[str, ...]] = {
     "decide.md": ("{decision_context_ref}", "{max_steps}"),
@@ -246,6 +249,7 @@ class WorkerConfig(BaseModel):
                 self.env = {**self.env, "PI_PROVIDER_API": "openai-completions"}
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_CONTEXT_WINDOW")
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_MAX_TOKENS")
+            _validate_optional_thinking_level_env(self.name, self.env)
         if self.type == "mock":
             resolve_mock_behavior(self.name, self.env)
         return self
@@ -361,6 +365,20 @@ def _validate_optional_positive_int_env(worker_name: str, env: dict[str, str], k
         raise ValueError(f"worker {worker_name} env {key} must be an integer") from exc
     if parsed <= 0:
         raise ValueError(f"worker {worker_name} env {key} must be greater than 0")
+
+
+def _validate_optional_thinking_level_env(
+    worker_name: str, env: dict[str, str], key: str = "PI_THINKING_LEVEL"
+) -> None:
+    value = env.get(key)
+    if value is None or not value.strip():
+        return
+    stripped = value.strip()
+    if _ENV_PLACEHOLDER_RE.fullmatch(stripped) is not None:
+        return
+    if stripped.lower() not in PI_THINKING_LEVELS:
+        allowed = ", ".join(sorted(PI_THINKING_LEVELS))
+        raise ValueError(f"worker {worker_name} env {key} must be one of: {allowed}")
 
 
 def validate_prompt_resources(prompt_group: str) -> None:

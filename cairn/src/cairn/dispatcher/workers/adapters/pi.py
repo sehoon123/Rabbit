@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from cairn.dispatcher.config import WorkerConfig, _ENV_PLACEHOLDER_RE
+from cairn.dispatcher.config import PI_THINKING_LEVELS, WorkerConfig, _ENV_PLACEHOLDER_RE
 from cairn.dispatcher.workers.base import DriverResult, WorkerDriver
 
 
@@ -142,6 +142,9 @@ class PiDriver(WorkerDriver):
             *([] if is_execute else ["--no-skills", "--no-context-files"]),
             *tool_flags,
         ]
+        thinking = self._thinking_level(worker)
+        if thinking:
+            argv.extend(["--thinking", thinking])
         if session:
             argv.extend(["--session", session])
         if is_execute:
@@ -168,6 +171,9 @@ class PiDriver(WorkerDriver):
         model = (worker.env.get("PI_MODEL") or "").strip()
         if model:
             pi_argv.extend(["--model", model])
+        thinking = self._thinking_level(worker)
+        if thinking:
+            pi_argv.extend(["--thinking", thinking])
         if session:
             pi_argv.extend(["--session", session])
         if is_execute:
@@ -200,6 +206,9 @@ class PiDriver(WorkerDriver):
             "--mode", "json",
             "--session-dir", self._session_dir(worker, local=False),
         ]
+        thinking = self._thinking_level(worker)
+        if thinking:
+            argv.extend(["--thinking", thinking])
         if session:
             argv.extend(["--session", session])
         argv.append("-p")
@@ -298,6 +307,17 @@ class PiDriver(WorkerDriver):
             prompt_path,
             *argv, *pi_argv,
         ]
+
+    @staticmethod
+    def _thinking_level(worker: WorkerConfig) -> str | None:
+        raw = (worker.env.get("PI_THINKING_LEVEL") or "").strip()
+        if not raw or _ENV_PLACEHOLDER_RE.fullmatch(raw) is not None:
+            return None
+        level = raw.lower()
+        if level not in PI_THINKING_LEVELS:
+            allowed = ", ".join(sorted(PI_THINKING_LEVELS))
+            raise ValueError(f"PI_THINKING_LEVEL must be one of: {allowed}")
+        return level
 
     @staticmethod
     def _agent_dir(worker: WorkerConfig, *, local: bool = False) -> str:
