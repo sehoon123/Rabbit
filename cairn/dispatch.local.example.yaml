@@ -39,6 +39,7 @@ local:
 common_env:
   PI_MODEL: deepseek/deepseek-flash
   PI_THINKING_LEVEL: xhigh
+  # Optional per-role overrides: PI_DECIDE_THINKING_LEVEL, PI_EXECUTE_THINKING_LEVEL
   # PI_CLI_COMMAND_JSON: '["/absolute/path/to/node", "/path/to/pi/dist/cli.js"]'
 
 workers:

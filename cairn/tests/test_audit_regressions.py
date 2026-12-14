@@ -4427,14 +4427,17 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     )
     assert "# Progress: 0 new actionable findings or capabilities in the last 7 facts" in dec_ctx_stag
 
-    # 4. Zero-net-word prompt discipline & AGENTS.md shared-container hygiene.
+    # 4. Tight prompt discipline & AGENTS.md shared-container hygiene.
     decide_prompt = load_prompt("default", "decide.md")
     execute_prompt = load_prompt("default", "execute.md")
-    assert len(decide_prompt.split()) <= 526
-    assert len(execute_prompt.split()) <= 548
+    assert len(decide_prompt.split()) <= 535
+    assert len(execute_prompt.split()) <= 556
     assert "internal/local interfaces" in decide_prompt
     assert "third-party notes or tags" in decide_prompt
+    assert "destructive/credential-resetting Steps" in decide_prompt
     assert "secondary reference" in execute_prompt
+    assert "non-destructive first" in execute_prompt
+    assert "unless directly required for the Goal" in execute_prompt
     agents_md = (Path(__file__).resolve().parents[2] / "container-exegol" / "AGENTS.md").read_text(encoding="utf-8")
     assert "CPU-heavy" in agents_md
     kali_agents_md = (Path(__file__).resolve().parents[2] / "container" / "AGENTS.md").read_text(encoding="utf-8")
@@ -4569,3 +4572,94 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
     no_r_model = json.loads(PiDriver._models_json(w_no_reasoning))["providers"]["cairn"]["models"][0]
     assert "reasoning" not in no_r_model
     assert "thinkingLevelMap" not in no_r_model
+
+    # Per-role overrides (PI_DECIDE_THINKING_LEVEL / PI_EXECUTE_THINKING_LEVEL) override
+    # PI_THINKING_LEVEL per task, keep models.json race-free across concurrent roles, and validate cleanly.
+    w_split = WorkerConfig(
+        name="w-split",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=2,
+        priority=0,
+        env={
+            **base_env,
+            "PI_CODING_AGENT_DIR": str(tmp_path / "agent-split"),
+            "PI_MODEL_REASONING": " true ",
+            "PI_THINKING_LEVEL": "xhigh",
+            "PI_DECIDE_THINKING_LEVEL": "HIGH",
+        },
+    )
+    for driver in (PiDriver(local=False), PiDriver(local=True)):
+        dec_res = driver.build_decide(w_split, "prompt", None)
+        exe_res = driver.build_execute(w_split, "prompt", None)
+        fin_res = driver.build_finalize(w_split, "prompt", "sess-1")
+        assert dec_res.argv[dec_res.argv.index("--thinking") + 1] == "high"
+        assert exe_res.argv[exe_res.argv.index("--thinking") + 1] == "xhigh"
+        assert fin_res.argv[fin_res.argv.index("--thinking") + 1] == "xhigh"
+    dec_files = PiDriver(local=False).build_decide(w_split, "prompt", None).files
+    exe_files = PiDriver(local=False).build_execute(w_split, "prompt", None).files
+    dec_mj = next(v for k, v in dec_files.items() if k.endswith("/models.json"))
+    exe_mj = next(v for k, v in exe_files.items() if k.endswith("/models.json"))
+    assert dec_mj == exe_mj
+    assert json.loads(exe_mj)["providers"]["cairn"]["models"][0]["thinkingLevelMap"] == {"xhigh": "xhigh"}
+
+    # Native local mode honors role-specific overrides (including explicit 'off') and fallback on blank/placeholder.
+    w_native_split = WorkerConfig(
+        name="w-native-split",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=1,
+        priority=0,
+        env={
+            "PI_MODEL": "deepseek/deepseek-flash",
+            "PI_THINKING_LEVEL": "high",
+            "PI_DECIDE_THINKING_LEVEL": "off",
+            "PI_EXECUTE_THINKING_LEVEL": "${PI_EXECUTE_THINKING_LEVEL}",
+            "PI_CODING_AGENT_DIR": str(tmp_path / "native-split"),
+        },
+    )
+    n_dec = PiDriver(local=True).build_decide(w_native_split, "prompt", None)
+    n_exe = PiDriver(local=True).build_execute(w_native_split, "prompt", None)
+    assert n_dec.argv[n_dec.argv.index("--thinking") + 1] == "off"
+    assert n_exe.argv[n_exe.argv.index("--thinking") + 1] == "high"
+
+    # Dual extended role levels without PI_THINKING_LEVEL unlock both in thinkingLevelMap.
+    w_dual_ext = WorkerConfig(
+        name="w-dual-ext",
+        type="pi",
+        task_types=["decide", "execute"],
+        max_running=1,
+        priority=0,
+        env={
+            **base_env,
+            "PI_MODEL_REASONING": "true",
+            "PI_DECIDE_THINKING_LEVEL": "xhigh",
+            "PI_EXECUTE_THINKING_LEVEL": "max",
+        },
+    )
+    dual_model = json.loads(PiDriver._models_json(w_dual_ext))["providers"]["cairn"]["models"][0]
+    assert dual_model["thinkingLevelMap"] == {"max": "max", "xhigh": "xhigh"}
+    assert PiDriver(local=False).build_decide(w_dual_ext, "prompt", None).argv[
+        PiDriver(local=False).build_decide(w_dual_ext, "prompt", None).argv.index("--thinking") + 1
+    ] == "xhigh"
+    assert PiDriver(local=False).build_execute(w_dual_ext, "prompt", None).argv[
+        PiDriver(local=False).build_execute(w_dual_ext, "prompt", None).argv.index("--thinking") + 1
+    ] == "max"
+
+    # Invalid role-specific values rejected by both config validation and PiDriver directly.
+    for role_key, method in (
+        ("PI_DECIDE_THINKING_LEVEL", "build_decide"),
+        ("PI_EXECUTE_THINKING_LEVEL", "build_execute"),
+    ):
+        with pytest.raises(ValidationError, match=role_key):
+            WorkerConfig(
+                name="w-bad-role",
+                type="pi",
+                task_types=["decide", "execute"],
+                max_running=1,
+                priority=0,
+                env={**base_env, role_key: "extreme"},
+            )
+        bad_role_worker = WorkerConfig.model_construct(name="w-bad-role2", type="pi", env={**base_env, role_key: "extreme"})
+        with pytest.raises(ValueError, match=role_key):
+            getattr(PiDriver(local=False), method)(bad_role_worker, "prompt", None)

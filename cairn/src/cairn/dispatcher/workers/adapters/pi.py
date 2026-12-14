@@ -63,7 +63,9 @@ class PiDriver(WorkerDriver):
         watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, session, tools="read,write,edit,bash,grep,find,ls"),
+                argv=self._custom_local_argv(
+                    worker, session, tools="read,write,edit,bash,grep,find,ls", task_type="execute"
+                ),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
@@ -71,20 +73,22 @@ class PiDriver(WorkerDriver):
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, session, tools="read,write,edit,bash,grep,find,ls"),
+                argv=self._local_argv(
+                    worker, session, tools="read,write,edit,bash,grep,find,ls", task_type="execute"
+                ),
                 session=session,
                 watch_dir=watch_dir,
                 stdin_text=prompt,
             )
         return self._container_invocation(
-            worker, prompt, session, tools="read,write,edit,bash,grep,find,ls"
+            worker, prompt, session, tools="read,write,edit,bash,grep,find,ls", task_type="execute"
         )
 
     def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, session, tools="read"),
+                argv=self._custom_local_argv(worker, session, tools="read", task_type="decide"),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
@@ -92,19 +96,19 @@ class PiDriver(WorkerDriver):
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, session, tools="read"),
+                argv=self._local_argv(worker, session, tools="read", task_type="decide"),
                 session=session,
                 watch_dir=watch_dir,
                 stdin_text=prompt,
             )
-        return self._container_invocation(worker, prompt, session, tools="read")
+        return self._container_invocation(worker, prompt, session, tools="read", task_type="decide")
 
     def build_finalize(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
         """Tool-free synthesis/repair run (`--no-tools`) on an existing session."""
         watch_dir = self._session_dir(worker, local=True) if self.local else None
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, session, tools=None),
+                argv=self._custom_local_argv(worker, session, tools=None, task_type="execute"),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
@@ -112,14 +116,16 @@ class PiDriver(WorkerDriver):
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, session, tools=None),
+                argv=self._local_argv(worker, session, tools=None, task_type="execute"),
                 session=session,
                 watch_dir=watch_dir,
                 stdin_text=prompt,
             )
-        return self._container_invocation(worker, prompt, session, tools=None)
+        return self._container_invocation(worker, prompt, session, tools=None, task_type="execute")
 
-    def _custom_local_argv(self, worker: WorkerConfig, session: str | None, *, tools: str | None) -> list[str]:
+    def _custom_local_argv(
+        self, worker: WorkerConfig, session: str | None, *, tools: str | None, task_type: str | None = None
+    ) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env
         agent_dir = self._agent_dir(worker, local=True)
@@ -142,7 +148,7 @@ class PiDriver(WorkerDriver):
             *([] if is_execute else ["--no-skills", "--no-context-files"]),
             *tool_flags,
         ]
-        thinking = self._thinking_level(worker)
+        thinking = self._thinking_level(worker, task_type=task_type)
         if thinking:
             argv.extend(["--thinking", thinking])
         if session:
@@ -155,7 +161,9 @@ class PiDriver(WorkerDriver):
         # environment, and the prompt is delivered via stdin to avoid OS argv limits.
         return argv
 
-    def _local_argv(self, worker: WorkerConfig, session: str | None, *, tools: str | None) -> list[str]:
+    def _local_argv(
+        self, worker: WorkerConfig, session: str | None, *, tools: str | None, task_type: str | None = None
+    ) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
         session_dir = self._session_dir(worker, local=True)
         self._ensure_private_directory(session_dir)
@@ -171,7 +179,7 @@ class PiDriver(WorkerDriver):
         model = (worker.env.get("PI_MODEL") or "").strip()
         if model:
             pi_argv.extend(["--model", model])
-        thinking = self._thinking_level(worker)
+        thinking = self._thinking_level(worker, task_type=task_type)
         if thinking:
             pi_argv.extend(["--thinking", thinking])
         if session:
@@ -182,14 +190,20 @@ class PiDriver(WorkerDriver):
         return [*self._local_command_argv(worker), *pi_argv]
 
     def _container_invocation(
-        self, worker: WorkerConfig, prompt: str, session: str | None, *, tools: str | None,
+        self,
+        worker: WorkerConfig,
+        prompt: str,
+        session: str | None,
+        *,
+        tools: str | None,
+        task_type: str | None = None,
     ) -> DriverResult:
         """Container mode: stage models.json and prompt as private files to avoid argv E2BIG."""
         agent_dir = PurePosixPath(self._agent_dir(worker, local=False))
         models_path = str(agent_dir / "models.json")
         prompt_path = str(agent_dir / f"prompt-{uuid.uuid4().hex}.txt")
         return DriverResult(
-            argv=self._container_argv(worker, prompt_path, session, tools=tools),
+            argv=self._container_argv(worker, prompt_path, session, tools=tools, task_type=task_type),
             session=session,
             files={
                 models_path: self._models_json(worker),
@@ -197,7 +211,15 @@ class PiDriver(WorkerDriver):
             },
         )
 
-    def _container_argv(self, worker: WorkerConfig, prompt_path: str, session: str | None, *, tools: str | None) -> list[str]:
+    def _container_argv(
+        self,
+        worker: WorkerConfig,
+        prompt_path: str,
+        session: str | None,
+        *,
+        tools: str | None,
+        task_type: str | None = None,
+    ) -> list[str]:
         """Container mode: launch pi with agent dir and stdin-redirected staged prompt file."""
         env = worker.env
         argv = [
@@ -206,7 +228,7 @@ class PiDriver(WorkerDriver):
             "--mode", "json",
             "--session-dir", self._session_dir(worker, local=False),
         ]
-        thinking = self._thinking_level(worker)
+        thinking = self._thinking_level(worker, task_type=task_type)
         if thinking:
             argv.extend(["--thinking", thinking])
         if session:
@@ -309,15 +331,23 @@ class PiDriver(WorkerDriver):
         ]
 
     @staticmethod
-    def _thinking_level(worker: WorkerConfig) -> str | None:
-        raw = (worker.env.get("PI_THINKING_LEVEL") or "").strip()
-        if not raw or _ENV_PLACEHOLDER_RE.fullmatch(raw) is not None:
-            return None
-        level = raw.lower()
-        if level not in PI_THINKING_LEVELS:
-            allowed = ", ".join(sorted(PI_THINKING_LEVELS))
-            raise ValueError(f"PI_THINKING_LEVEL must be one of: {allowed}")
-        return level
+    def _thinking_level(worker: WorkerConfig, task_type: str | None = None) -> str | None:
+        keys: list[str] = []
+        if task_type == "decide":
+            keys.append("PI_DECIDE_THINKING_LEVEL")
+        elif task_type == "execute":
+            keys.append("PI_EXECUTE_THINKING_LEVEL")
+        keys.append("PI_THINKING_LEVEL")
+        for key in keys:
+            raw = (worker.env.get(key) or "").strip()
+            if not raw or _ENV_PLACEHOLDER_RE.fullmatch(raw) is not None:
+                continue
+            level = raw.lower()
+            if level not in PI_THINKING_LEVELS:
+                allowed = ", ".join(sorted(PI_THINKING_LEVELS))
+                raise ValueError(f"{key} must be one of: {allowed}")
+            return level
+        return None
 
     @staticmethod
     def _agent_dir(worker: WorkerConfig, *, local: bool = False) -> str:
@@ -392,11 +422,20 @@ class PiDriver(WorkerDriver):
         max_tokens = (env.get("PI_MODEL_MAX_TOKENS") or "").strip()
         if max_tokens and _ENV_PLACEHOLDER_RE.fullmatch(max_tokens) is None:
             model["maxTokens"] = int(max_tokens)
-        if env.get("PI_MODEL_REASONING", "").lower() in {"1", "true", "yes"}:
+        if (env.get("PI_MODEL_REASONING") or "").strip().lower() in {"1", "true", "yes"}:
             model["reasoning"] = True
-            thinking = PiDriver._thinking_level(worker)
-            if thinking in {"xhigh", "max"}:
-                model["thinkingLevelMap"] = {thinking: thinking}
+            extended = sorted(
+                {
+                    lvl
+                    for lvl in (
+                        PiDriver._thinking_level(worker, task_type="decide"),
+                        PiDriver._thinking_level(worker, task_type="execute"),
+                    )
+                    if lvl in {"xhigh", "max"}
+                }
+            )
+            if extended:
+                model["thinkingLevelMap"] = {lvl: lvl for lvl in extended}
 
         provider: dict[str, Any] = {
             "baseUrl": env["PI_BASE_URL"],

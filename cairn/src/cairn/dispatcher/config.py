@@ -249,7 +249,12 @@ class WorkerConfig(BaseModel):
                 self.env = {**self.env, "PI_PROVIDER_API": "openai-completions"}
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_CONTEXT_WINDOW")
             _validate_optional_positive_int_env(self.name, self.env, "PI_MODEL_MAX_TOKENS")
-            _validate_optional_thinking_level_env(self.name, self.env)
+            for thinking_key in (
+                "PI_THINKING_LEVEL",
+                "PI_DECIDE_THINKING_LEVEL",
+                "PI_EXECUTE_THINKING_LEVEL",
+            ):
+                _validate_optional_thinking_level_env(self.name, self.env, thinking_key)
         if self.type == "mock":
             resolve_mock_behavior(self.name, self.env)
         return self
