@@ -2,7 +2,7 @@ server: http://rabbit-pentest-server:8000
 
 common_env:
   PI_MODEL: deepseek/deepseek-flash
-  PI_THINKING_LEVEL: high
+  PI_THINKING_LEVEL: xhigh
 
 runtime:
   execution: local

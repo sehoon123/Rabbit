@@ -38,6 +38,7 @@ local:
 # executable is not directly on PATH; it must be a JSON array of argv strings.
 common_env:
   PI_MODEL: deepseek/deepseek-flash
+  PI_THINKING_LEVEL: xhigh
   # PI_CLI_COMMAND_JSON: '["/absolute/path/to/node", "/path/to/pi/dist/cli.js"]'
 
 workers:

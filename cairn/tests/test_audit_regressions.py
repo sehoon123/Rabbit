@@ -4511,9 +4511,11 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="PI_THINKING_LEVEL"):
         PiDriver(local=False).build_execute(bad_worker, "prompt", None)
 
-    # Repo default dispatch.yaml configures high thinking level cleanly.
-    repo_cfg = DispatchConfig.load(Path(__file__).resolve().parents[2] / "dispatch.yaml")
-    assert all(w.env.get("PI_THINKING_LEVEL") == "high" for w in repo_cfg.workers)
+    # Repo default dispatch templates configure xhigh thinking level cleanly.
+    repo_root = Path(__file__).resolve().parents[2]
+    for template_rel in ("dispatch.yaml", "cairn/dispatch.local.example.yaml"):
+        repo_cfg = DispatchConfig.load(repo_root / template_rel)
+        assert all(w.env.get("PI_THINKING_LEVEL") == "xhigh" for w in repo_cfg.workers)
 
     # xhigh/max unlock Pi's thinkingLevelMap in models.json (container & custom local),
     # while high/unset and non-reasoning models omit thinkingLevelMap.
