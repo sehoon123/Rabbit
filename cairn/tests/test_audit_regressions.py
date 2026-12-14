@@ -76,6 +76,46 @@ def test_create_project_persists_hints_and_working_count_excludes_abandoned(api_
     pid = detail["project"]["id"]
     assert [h["content"] for h in detail["hints"]] == ["Check /admin", "Check /api"]
 
+    # Frontend buildProjectCreateBody submits hint objects {content, creator}; backend must accept
+    # both string hints and object hints (skipping blank entries, normalizing creator, zero masking).
+    ui_detail = _make_project(
+        api_client,
+        hints=[
+            {"content": "  Check /internal  ", "creator": "  Operator  "},
+            {"content": "   ", "creator": "Human"},
+            {"content": "Check /metrics", "creator": None},
+            {"content": "Check /debug", "creator": "   "},
+            {"content": "API_KEY=sk-live-secret123"},
+            "Raw string hint",
+        ],
+    )
+    assert [(h["content"], h["creator"]) for h in ui_detail["hints"]] == [
+        ("Check /internal", "Operator"),
+        ("Check /metrics", "Human"),
+        ("Check /debug", "Human"),
+        ("API_KEY=sk-live-secret123", "Human"),
+        ("Raw string hint", "Human"),
+    ]
+    for bad_hints in (None, [123], [{}], [{"content": None}]):
+        bad_resp = api_client.post(
+            "/projects",
+            json={"title": "Bad", "origin": "https://t.example", "goal": "Test", "hints": bad_hints},
+        )
+        assert bad_resp.status_code == 422
+
+    ui_pid = ui_detail["project"]["id"]
+    for req_body, expected_content, expected_creator in (
+        ({"content": "  Follow-up hint  "}, "Follow-up hint", "Human"),
+        ({"content": "Null creator hint", "creator": None}, "Null creator hint", "Human"),
+        ({"content": "Blank creator hint", "creator": "   "}, "Blank creator hint", "Human"),
+        ({"content": "Bearer tok_raw_secret_999", "creator": "  Operator  "}, "Bearer tok_raw_secret_999", "Operator"),
+    ):
+        added_hint = api_client.post(f"/projects/{ui_pid}/hints", json=req_body)
+        assert added_hint.status_code == 201
+        assert added_hint.json()["content"] == expected_content
+        assert added_hint.json()["creator"] == expected_creator
+    assert api_client.post(f"/projects/{ui_pid}/hints", json={"content": "   "}).status_code == 422
+
     step = api_client.post(
         f"/projects/{pid}/steps",
         json={"from": ["origin"], "description": "Scan", "creator": "planner"},

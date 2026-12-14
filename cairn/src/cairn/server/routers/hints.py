@@ -16,8 +16,9 @@ def create_hint(project_id: str, body: CreateHintRequest):
         get_project(conn, project_id)
         hint_id = next_id(conn, project_id, "hint", "h")
         now = utcnow()
+        creator = body.creator or "Human"
         conn.execute(
             "INSERT INTO hints(id,project_id,content,creator,created_at) VALUES(?,?,?,?,?)",
-            (hint_id, project_id, body.content.strip(), body.creator, now),
+            (hint_id, project_id, body.content.strip(), creator, now),
         )
-        return Hint(id=hint_id, content=body.content.strip(), creator=body.creator, created_at=now)
+        return Hint(id=hint_id, content=body.content.strip(), creator=creator, created_at=now)

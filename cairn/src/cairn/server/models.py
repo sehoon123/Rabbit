@@ -164,13 +164,18 @@ class ProjectDetail(BaseModel):
     hints: list[Hint]
 
 
+class ProjectHintInput(BaseModel):
+    content: str
+    creator: str | None = "Human"
+
+
 class CreateProjectRequest(BaseModel):
     title: str
     origin: str
     goal: str
     mode: Literal["general", "pentest", "ctf"] | None = None
     bootstrap_enabled: bool = True
-    hints: list[str] = Field(default_factory=list)
+    hints: list[str | ProjectHintInput] = Field(default_factory=list)
 
 
 class CreateStepRequest(BaseModel):
@@ -234,7 +239,7 @@ class CompleteGoalRequest(BaseModel):
 
 class CreateHintRequest(BaseModel):
     content: str
-    creator: str
+    creator: str | None = "Human"
 
     @field_validator("content")
     @classmethod
@@ -242,6 +247,11 @@ class CreateHintRequest(BaseModel):
         if not value.strip():
             raise ValueError("must not be empty")
         return value.strip()
+
+    @field_validator("creator")
+    @classmethod
+    def normalize_creator(cls, value: str | None) -> str:
+        return (value or "").strip() or "Human"
 
 
 class CreateFindingRequest(BaseModel):

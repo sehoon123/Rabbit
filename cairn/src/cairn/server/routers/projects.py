@@ -101,13 +101,18 @@ def create_project(body: CreateProjectRequest):
         )
         conn.execute("INSERT INTO scoped_counters VALUES(?, 'goal', 1)", (project_id,))
         for raw_hint in body.hints:
-            content = raw_hint.strip() if isinstance(raw_hint, str) else ""
+            if isinstance(raw_hint, str):
+                content = raw_hint.strip()
+                creator = "Human"
+            else:
+                content = raw_hint.content.strip()
+                creator = (raw_hint.creator or "").strip() or "Human"
             if not content:
                 continue
             hint_id = next_id(conn, project_id, "hint", "h")
             conn.execute(
                 "INSERT INTO hints(id,project_id,content,creator,created_at) VALUES(?,?,?,?,?)",
-                (hint_id, project_id, content, "Human", now),
+                (hint_id, project_id, content, creator, now),
             )
         return build_project(conn, project_id)
 
