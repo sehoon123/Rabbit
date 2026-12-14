@@ -4436,7 +4436,8 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     assert "third-party notes or tags" in decide_prompt
     assert "destructive/credential-resetting Steps" in decide_prompt
     assert "secondary reference" in execute_prompt
-    assert "non-destructive first" in execute_prompt
+    assert "Prefer additive over destructive actions" in execute_prompt
+    assert "read-only" not in execute_prompt.lower()
     assert "unless directly required for the Goal" in execute_prompt
     agents_md = (Path(__file__).resolve().parents[2] / "container-exegol" / "AGENTS.md").read_text(encoding="utf-8")
     assert "CPU-heavy" in agents_md
