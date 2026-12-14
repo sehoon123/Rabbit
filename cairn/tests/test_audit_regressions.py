@@ -4514,3 +4514,56 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
     # Repo default dispatch.yaml configures high thinking level cleanly.
     repo_cfg = DispatchConfig.load(Path(__file__).resolve().parents[2] / "dispatch.yaml")
     assert all(w.env.get("PI_THINKING_LEVEL") == "high" for w in repo_cfg.workers)
+
+    # xhigh/max unlock Pi's thinkingLevelMap in models.json (container & custom local),
+    # while high/unset and non-reasoning models omit thinkingLevelMap.
+    for level in ("xhigh", "MAX"):
+        expected = level.lower()
+        w_ext = WorkerConfig(
+            name=f"w-{expected}",
+            type="pi",
+            task_types=["execute"],
+            max_running=1,
+            priority=0,
+            env={
+                **base_env,
+                "PI_CODING_AGENT_DIR": str(tmp_path / f"agent-{expected}"),
+                "PI_MODEL_REASONING": "true",
+                "PI_THINKING_LEVEL": level,
+            },
+        )
+        c_res = PiDriver(local=False).build_execute(w_ext, "prompt", None)
+        assert c_res.argv[c_res.argv.index("--thinking") + 1] == expected
+        c_models_raw = next(v for k, v in c_res.files.items() if k.endswith("/models.json"))
+        c_model = json.loads(c_models_raw)["providers"]["cairn"]["models"][0]
+        assert c_model["reasoning"] is True
+        assert c_model["thinkingLevelMap"] == {expected: expected}
+
+        l_res = PiDriver(local=True).build_execute(w_ext, "prompt", None)
+        assert l_res.argv[l_res.argv.index("--thinking") + 1] == expected
+        l_model = json.loads((tmp_path / f"agent-{expected}" / "models.json").read_text(encoding="utf-8"))["providers"]["cairn"]["models"][0]
+        assert l_model["thinkingLevelMap"] == {expected: expected}
+
+    w_high_reasoning = WorkerConfig(
+        name="w-high-r",
+        type="pi",
+        task_types=["execute"],
+        max_running=1,
+        priority=0,
+        env={**base_env, "PI_MODEL_REASONING": "true", "PI_THINKING_LEVEL": "high"},
+    )
+    high_model = json.loads(PiDriver._models_json(w_high_reasoning))["providers"]["cairn"]["models"][0]
+    assert high_model["reasoning"] is True
+    assert "thinkingLevelMap" not in high_model
+
+    w_no_reasoning = WorkerConfig(
+        name="w-no-r",
+        type="pi",
+        task_types=["execute"],
+        max_running=1,
+        priority=0,
+        env={**base_env, "PI_MODEL_REASONING": "false", "PI_THINKING_LEVEL": "max"},
+    )
+    no_r_model = json.loads(PiDriver._models_json(w_no_reasoning))["providers"]["cairn"]["models"][0]
+    assert "reasoning" not in no_r_model
+    assert "thinkingLevelMap" not in no_r_model

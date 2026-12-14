@@ -394,6 +394,9 @@ class PiDriver(WorkerDriver):
             model["maxTokens"] = int(max_tokens)
         if env.get("PI_MODEL_REASONING", "").lower() in {"1", "true", "yes"}:
             model["reasoning"] = True
+            thinking = PiDriver._thinking_level(worker)
+            if thinking in {"xhigh", "max"}:
+                model["thinkingLevelMap"] = {thinking: thinking}
 
         provider: dict[str, Any] = {
             "baseUrl": env["PI_BASE_URL"],
