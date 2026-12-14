@@ -3674,6 +3674,8 @@ def test_default_prompts_encode_epistemic_completion_boundary_and_delta_rules() 
     assert "expand to adjacent untested boundaries" in decide_prompt
     assert "# Liveness" in decide_prompt
     assert "boundary-scoped" in decide_prompt
+    assert "executable now from existing Facts" in decide_prompt
+    assert "in-flight/open Step's output" in decide_prompt
     assert "primary obligation, not an artificial fence" in execute_prompt
     assert "Handoff at boundaries" in execute_prompt
     assert "newly confirmed" in execute_prompt
