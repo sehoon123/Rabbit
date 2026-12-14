@@ -14,10 +14,13 @@ export default function registerBashTimeout(pi) {
   const stepTimeout = Number.isFinite(configuredStepTimeout) && configuredStepTimeout > 0
     ? configuredStepTimeout
     : null;
-  const deadlineMs = stepTimeout !== null ? Date.now() + stepTimeout * 1000 : null;
+  const startedAtMs = Date.now();
+  const deadlineMs = stepTimeout !== null ? startedAtMs + stepTimeout * 1000 : null;
   const warnSec = stepTimeout !== null ? Math.min(180, Math.floor(stepTimeout * 0.25)) : 0;
   const reserveSec = stepTimeout !== null ? Math.min(30, Math.floor(stepTimeout * 0.15)) : 0;
   const blockSec = stepTimeout !== null ? Math.min(15, Math.floor(stepTimeout * 0.1)) : 0;
+  const midpointSec = stepTimeout !== null && stepTimeout >= 600 ? Math.floor(stepTimeout * 0.5) : null;
+  let midpointNotified = false;
 
   const clampedByCallId = new Map();
   let lastClamped = null;
@@ -94,10 +97,23 @@ export default function registerBashTimeout(pi) {
     }
     const rem = remainingSeconds();
     if (rem !== null && rem <= warnSec) {
+      midpointNotified = true;
       notes.push(
         `[Time budget: ~${Math.max(0, rem)}s remaining before step timeout. ` +
         "Wrap up soon and return your final JSON object with all newly confirmed evidence.]"
       );
+    } else if (rem !== null && !midpointNotified && midpointSec !== null) {
+      const elapsedSec = Math.floor((Date.now() - startedAtMs) / 1000);
+      if (elapsedSec >= midpointSec) {
+        midpointNotified = true;
+        const elapsedMin = Math.round(elapsedSec / 60);
+        const leftMin = Math.max(1, Math.round(rem / 60));
+        notes.push(
+          `[Time check: ~${elapsedMin}m elapsed (~${leftMin}m left). ` +
+          "Keep going if making concrete progress on an active lead/exploit; " +
+          "if this surface shows no live signal or is already covered, wrap up and return your JSON Fact now.]"
+        );
+      }
     }
     if (notes.length === 0) return;
     const baseContent = Array.isArray(event?.content) ? event.content : [];

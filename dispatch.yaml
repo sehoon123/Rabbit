@@ -20,7 +20,7 @@ tasks:
     timeout: 900
     max_steps: 8
   execute:
-    timeout: 1800
+    timeout: 1200
 
 container:
   image: rabbit-pentest-worker:pi-0.84.4-jdk

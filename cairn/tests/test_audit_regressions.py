@@ -3783,10 +3783,13 @@ try {{
     m2.restore();
   }}
 
-  // Small stepTimeout (60s / 30s) preserves at least blockSec margin before step deadline.
+  // Small stepTimeout (60s / 30s) preserves at least blockSec margin before step deadline and never emits midpoint check.
   for (const [stepSec, remSec, expectedCap] of [[60, 8, 2], [30, 5, 2]]) {{
     const ms = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: String(stepSec), CAIRN_BASH_TIMEOUT_SECONDS: '300' }}, 3_000_000);
     try {{
+      ms.setNow(3_000_000 + Math.floor(stepSec * 0.5) * 1000);
+      const rSmallMid = await ms.handlers.tool_result({{ toolName: 'bash', toolCallId: 'sm1', content: [{{ type: 'text', text: 'ok' }}] }});
+      assert.equal(rSmallMid, undefined);
       ms.setNow(3_000_000 + (stepSec - remSec) * 1000);
       const eSmall = {{ toolName: 'bash', toolCallId: 's1', input: {{ timeout: 60 }} }};
       assert.equal(await ms.handlers.tool_call(eSmall), undefined);
@@ -3794,6 +3797,32 @@ try {{
     }} finally {{
       ms.restore();
     }}
+  }}
+
+  // 1200s step: midpoint check fires once at 10m elapsed (non-blocking), never repeats, never double-fires at warnSec.
+  const mm = mount({{ CAIRN_STEP_TIMEOUT_SECONDS: '1200', CAIRN_BASH_TIMEOUT_SECONDS: '300', CAIRN_BASH_TIMEOUT_MAX_SECONDS: '600' }}, 4_000_000);
+  try {{
+    mm.setNow(4_000_000 + 599 * 1000);
+    assert.equal(await mm.handlers.tool_result({{ toolName: 'bash', toolCallId: 'm0', content: [{{ type: 'text', text: 'early' }}] }}), undefined);
+
+    mm.setNow(4_000_000 + 600 * 1000);
+    const eMid = {{ toolName: 'bash', toolCallId: 'm1', input: {{ timeout: 120 }} }};
+    assert.equal(await mm.handlers.tool_call(eMid), undefined);
+    assert.equal(eMid.input.timeout, 120);
+    const rMid1 = await mm.handlers.tool_result({{ toolName: 'bash', toolCallId: 'm1', content: [{{ type: 'text', text: 'mid' }}] }});
+    assert.equal(rMid1.content.length, 2);
+    assert.match(rMid1.content[1].text, /Time check: ~10m elapsed \\(~10m left\\)/);
+
+    mm.setNow(4_000_000 + 660 * 1000);
+    const rMid2 = await mm.handlers.tool_result({{ toolName: 'bash', toolCallId: 'm2', content: [{{ type: 'text', text: 'later' }}] }});
+    assert.equal(rMid2, undefined);
+
+    mm.setNow(4_000_000 + 1080 * 1000);
+    const rWarn = await mm.handlers.tool_result({{ toolName: 'bash', toolCallId: 'm3', content: [{{ type: 'text', text: 'late' }}] }});
+    assert.equal(rWarn.content.length, 2);
+    assert.match(rWarn.content[1].text, /Time budget: ~120s remaining/);
+  }} finally {{
+    mm.restore();
   }}
 }} finally {{
   m.restore();
