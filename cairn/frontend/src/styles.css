@@ -60,6 +60,7 @@
   --bg-2: #eef4fb;
   --surface: rgba(255, 255, 255, 0.92);
   --surface-strong: #ffffff;
+  --surface-elev: #eef2f6;
   --line: rgba(15, 23, 42, 0.08);
   --line-strong: rgba(15, 23, 42, 0.16);
   --text: #0f172a;
@@ -2895,8 +2896,189 @@ input[aria-invalid="true"] {
 
 .graph-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.graph-lens-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+}
+
+.graph-lens-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.graph-lens-btn:hover {
+  color: var(--text);
+  background: var(--surface-elev);
+}
+
+.graph-lens-btn.active {
+  color: var(--blue);
+  background: var(--blue-soft);
+  font-weight: 600;
+}
+
+.graph-lens-count {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  opacity: 0.78;
+}
+
+.graph-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.graph-search:focus-within {
+  border-color: var(--blue);
+}
+
+.graph-search-icon {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.graph-search input {
+  width: 132px;
+  min-width: 0;
+  min-height: 0;
+  height: 28px;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.graph-search input:focus {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.graph-search input::placeholder {
+  color: var(--faint);
+}
+
+.graph-search-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 4px;
+  border-left: 1px solid var(--line);
+}
+
+.graph-search-count {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  padding: 0 3px;
+}
+
+.graph-search-step,
+.graph-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.graph-search-step:hover,
+.graph-search-clear:hover {
+  color: var(--text);
+  background: var(--surface-elev);
+}
+
+.graph-search-expand {
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 6px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.graph-search-expand:hover {
+  filter: brightness(1.08);
+}
+
+.graph-status-bar {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.graph-status-chip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-strong);
+  color: var(--text);
+  font-size: var(--fs-xs);
+  box-shadow: var(--shadow-soft);
+}
+
+.graph-status-action {
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 8px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.graph-status-action:hover {
+  filter: brightness(1.08);
 }
 
 .graph-controls button,
@@ -2936,8 +3118,12 @@ input[aria-invalid="true"] {
 }
 
 .graph-toolbar select {
+  width: auto;
+  flex: 0 0 auto;
+  height: 32px;
   min-height: 32px;
   min-width: 124px;
+  padding: 0 10px;
   border-radius: 6px;
   font-size: var(--fs-base);
 }
@@ -8342,6 +8528,13 @@ strong {
 [data-theme="dark"] select {
   background: #161b23;
   color: var(--text);
+}
+
+[data-theme="dark"] .graph-search input,
+[data-theme="dark"] .graph-search input:focus {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 [data-theme="dark"] .mini-stat,

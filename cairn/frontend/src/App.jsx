@@ -96,7 +96,14 @@ import {
   projectIdFromCreation,
   projectStatusErrorToast,
 } from "./projectSubmission";
-import { buildFactGraph, fitFactGraph } from "./graphModel";
+import {
+  DEFAULT_GRAPH_VIEW_MODE,
+  computeGraphView,
+  findCollapsedAncestors,
+  fitFactGraph,
+  normalizeGraphViewMode,
+  searchGraphElements,
+} from "./graphModel";
 import { findingText, findingType } from "./resultsPresentation.js";
 import {
   buildWorkerSessionRows,
@@ -205,6 +212,7 @@ const VULN_FOCUS_STORAGE_KEY = "rabbit:vuln-focus";
 const PROJECT_PRESET_STORAGE_KEY = "rabbit:project-preset";
 const WORKER_PRESET_STORAGE_KEY = "rabbit:worker-preset";
 const VULN_FILTERS_STORAGE_KEY = "rabbit:vuln-filters";
+const GRAPH_VIEW_MODE_STORAGE_KEY = "rabbit:graph-view-mode";
 
 function queueVulnerabilityFocus(id, hash = "#/vulnerabilities") {
   if (typeof window !== "undefined" && id) {
@@ -2607,6 +2615,18 @@ function ProjectWorkspace({
   const [modal, setModal] = useState(null);
   const [sessionViewer, setSessionViewer] = useState(null);
   const [layout, setLayout] = useState("dagre_tb");
+  const [graphMode, setGraphMode] = useState(() => {
+    try {
+      const storage = typeof window !== "undefined" ? getBrowserStorage(window) : null;
+      const stored = storage?.getItem(GRAPH_VIEW_MODE_STORAGE_KEY);
+      return stored ? normalizeGraphViewMode(stored) : DEFAULT_GRAPH_VIEW_MODE;
+    } catch {
+      return DEFAULT_GRAPH_VIEW_MODE;
+    }
+  });
+  const [collapsedNodeIds, setCollapsedNodeIds] = useState(() => new Set());
+  const [graphSearch, setGraphSearch] = useState("");
+  const [searchMatchIndex, setSearchMatchIndex] = useState(0);
   const stopStatusPoll = useRef(null);
   const [workspaceReadGate] = useState(createSerialReadGate);
   const [overviewReadGate] = useState(createSerialReadGate);
@@ -2730,6 +2750,9 @@ function ProjectWorkspace({
     setExecutionTraceError(null);
     setSelected(null);
     setSessionViewer(null);
+    setCollapsedNodeIds(new Set());
+    setGraphSearch("");
+    setSearchMatchIndex(0);
     lastWorkspaceProject.current = null;
     previousTraceRefreshStatus.current = null;
     load({ finishLoading: true });
@@ -2789,6 +2812,92 @@ function ProjectWorkspace({
   const keyFindings = results?.key_findings || [];
   const selectedFactIds = selected?.type === "fact" ? [selected.id] : facts.length ? ["origin"] : [];
   const selectedStep = selected?.type === "step" ? steps.find((step) => step.id === selected.id) : null;
+
+  const changeGraphMode = useCallback((nextMode) => {
+    const normalized = normalizeGraphViewMode(nextMode);
+    setGraphMode(normalized);
+    try {
+      const storage = typeof window !== "undefined" ? getBrowserStorage(window) : null;
+      storage?.setItem(GRAPH_VIEW_MODE_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }, []);
+
+  const toggleCollapseNode = useCallback((nodeId) => {
+    if (!nodeId) return;
+    setCollapsedNodeIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  }, []);
+
+  const expandAllCollapsed = useCallback(() => {
+    setCollapsedNodeIds(new Set());
+  }, []);
+
+  const graphView = useMemo(
+    () => computeGraphView(detail, t, { mode: graphMode, collapsedIds: collapsedNodeIds }),
+    [detail, t, graphMode, collapsedNodeIds],
+  );
+
+  const graphSearchResult = useMemo(
+    () => searchGraphElements(detail, graphSearch, graphView.visibleNodeIds, graphView.visibleStepIds),
+    [detail, graphSearch, graphView.visibleNodeIds, graphView.visibleStepIds],
+  );
+
+  const visibleSearchCount = graphSearchResult.visibleMatches.length;
+  const activeSearchMatchIndex = visibleSearchCount > 0
+    ? ((searchMatchIndex % visibleSearchCount) + visibleSearchCount) % visibleSearchCount
+    : 0;
+  const activeSearchMatch = visibleSearchCount > 0
+    ? graphSearchResult.visibleMatches[activeSearchMatchIndex]
+    : null;
+
+  const stepSearchMatch = useCallback((delta) => {
+    if (visibleSearchCount === 0) return;
+    setSearchMatchIndex((prev) => ((prev + delta) % visibleSearchCount + visibleSearchCount) % visibleSearchCount);
+  }, [visibleSearchCount]);
+
+  // If the user selects a node from Inspector that is hidden inside a collapsed
+  // subtree, automatically unfold just its collapsed ancestors so it becomes visible.
+  useEffect(() => {
+    if (!selected?.id || graphMode === "classic" || collapsedNodeIds.size === 0) return;
+    let targetNodeId = selected.id;
+    if (selected.type === "step") {
+      const step = steps.find((item) => item.id === selected.id);
+      targetNodeId = step?.to || selected.id;
+    } else if (selected.type === "finding") {
+      const finding = (detail?.findings || []).find((item) => item.id === selected.id);
+      targetNodeId = finding?.fact_id || null;
+    }
+    if (!targetNodeId || !graphView.hiddenByCollapse.has(targetNodeId)) return;
+    const blockedBy = findCollapsedAncestors(targetNodeId, graphView.primaryParentOf, collapsedNodeIds);
+    if (blockedBy.length === 0) return;
+    setCollapsedNodeIds((prev) => {
+      const next = new Set(prev);
+      for (const ancestorId of blockedBy) next.delete(ancestorId);
+      return next;
+    });
+  }, [selected, graphMode, collapsedNodeIds, steps, detail, graphView.hiddenByCollapse, graphView.primaryParentOf]);
+
+  const selectedHiddenByLens = useMemo(() => {
+    if (!selected?.id || graphMode === "classic" || graphMode === "all") return false;
+    if (selected.type === "step") {
+      const step = steps.find((item) => item.id === selected.id);
+      if (!step) return false;
+      const targetId = step.to || step.id;
+      return !graphView.visibleStepIds.has(selected.id) && !graphView.keptNodeIds.has(targetId);
+    }
+    if (selected.type === "finding") {
+      const finding = (detail?.findings || []).find((item) => item.id === selected.id);
+      if (!finding?.fact_id) return false;
+      return !graphView.keptNodeIds.has(finding.fact_id);
+    }
+    return !graphView.keptNodeIds.has(selected.id);
+  }, [selected, graphMode, steps, detail, graphView]);
 
   const updateTitle = () => {
     setModal("title");
@@ -3049,6 +3158,124 @@ function ProjectWorkspace({
               <option value="elk_tb">ELK ↓</option>
               <option value="elk_lr">ELK →</option>
             </select>
+            <div className="graph-lens-group" role="group" aria-label={t("graph.viewMode")}>
+              <button
+                type="button"
+                className={cn("graph-lens-btn", graphMode === "signal" && "active")}
+                aria-pressed={graphMode === "signal"}
+                title={t("graph.viewSignalHint")}
+                onClick={() => changeGraphMode("signal")}
+              >
+                <span>{t("graph.viewSignal")}</span>
+                <span className="graph-lens-count">{graphView.counts.signal}</span>
+              </button>
+              <button
+                type="button"
+                className={cn("graph-lens-btn", graphMode === "active" && "active")}
+                aria-pressed={graphMode === "active"}
+                title={t("graph.viewActiveHint")}
+                onClick={() => changeGraphMode("active")}
+              >
+                <span>{t("graph.viewActive")}</span>
+                <span className="graph-lens-count">{graphView.counts.active}</span>
+              </button>
+              <button
+                type="button"
+                className={cn("graph-lens-btn", graphMode === "all" && "active")}
+                aria-pressed={graphMode === "all"}
+                title={t("graph.viewAllHint")}
+                onClick={() => changeGraphMode("all")}
+              >
+                <span>{t("graph.viewAll")}</span>
+                <span className="graph-lens-count">{graphView.counts.all}</span>
+              </button>
+              <button
+                type="button"
+                className={cn("graph-lens-btn", graphMode === "classic" && "active")}
+                aria-pressed={graphMode === "classic"}
+                title={t("graph.viewClassicHint")}
+                onClick={() => changeGraphMode("classic")}
+              >
+                <span>{t("graph.viewClassic")}</span>
+              </button>
+            </div>
+            <div className="graph-search">
+              <Search size={14} className="graph-search-icon" aria-hidden="true" />
+              <input
+                type="text"
+                value={graphSearch}
+                aria-label={t("graph.searchLabel")}
+                placeholder={t("graph.searchPlaceholder")}
+                onChange={(event) => {
+                  setGraphSearch(event.target.value);
+                  setSearchMatchIndex(0);
+                }}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    stepSearchMatch(event.shiftKey ? -1 : 1);
+                  } else if (event.key === "Escape" && graphSearch) {
+                    event.preventDefault();
+                    setGraphSearch("");
+                    setSearchMatchIndex(0);
+                  }
+                }}
+              />
+              {graphSearch.trim() && visibleSearchCount > 0 && (
+                <div className="graph-search-nav">
+                  <span className="graph-search-count">
+                    {activeSearchMatchIndex + 1}/{visibleSearchCount}
+                  </span>
+                  <button
+                    type="button"
+                    className="graph-search-step"
+                    aria-label={t("graph.searchPrev")}
+                    title={t("graph.searchPrev")}
+                    onClick={() => stepSearchMatch(-1)}
+                  >
+                    <ChevronLeft size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="graph-search-step"
+                    aria-label={t("graph.searchNext")}
+                    title={t("graph.searchNext")}
+                    onClick={() => stepSearchMatch(1)}
+                  >
+                    <ChevronRight size={13} />
+                  </button>
+                </div>
+              )}
+              {graphSearch.trim() && visibleSearchCount === 0 && graphSearchResult.totalMatches > 0 && (
+                <button
+                  type="button"
+                  className="graph-search-expand"
+                  onClick={() => {
+                    expandAllCollapsed();
+                    if (graphMode !== "all" && graphMode !== "classic") {
+                      changeGraphMode("all");
+                    }
+                  }}
+                >
+                  {t("graph.searchShowAll", { count: graphSearchResult.totalMatches })}
+                </button>
+              )}
+              {graphSearch && (
+                <button
+                  type="button"
+                  className="graph-search-clear"
+                  aria-label={t("common.clearSearch")}
+                  title={t("common.clearSearch")}
+                  onClick={() => {
+                    setGraphSearch("");
+                    setSearchMatchIndex(0);
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
           </div>
           <div className="graph-actions">
             <button className="primary-outline compact" type="button" onClick={() => setModal("intent")}>
@@ -3074,7 +3301,52 @@ function ProjectWorkspace({
             </button>
           </div>
           </div>
-          <GraphCanvas detail={detail} selected={selected} onSelect={setSelected} layout={layout} />
+          <GraphCanvas
+            detail={detail}
+            selected={selected}
+            onSelect={setSelected}
+            layout={layout}
+            graphView={graphView}
+            searchQuery={graphSearch}
+            searchMatches={graphSearchResult.visibleMatches}
+            activeSearchMatch={activeSearchMatch}
+            onToggleCollapse={toggleCollapseNode}
+          />
+          {((graphMode !== "classic" && graphView.collapsedSummary.collapsedCount > 0)
+            || (graphMode === "active" && graphView.activeStepCount === 0)
+            || selectedHiddenByLens) && (
+            <div className="graph-status-bar">
+              {graphMode !== "classic" && graphView.collapsedSummary.collapsedCount > 0 && (
+                <div className="graph-status-chip">
+                  <span>
+                    {t("graph.collapsedSummary", {
+                      branches: graphView.collapsedSummary.collapsedCount,
+                      nodes: graphView.collapsedSummary.hiddenNodeCount,
+                    })}
+                  </span>
+                  <button type="button" className="graph-status-action" onClick={expandAllCollapsed}>
+                    {t("graph.expandAll")}
+                  </button>
+                </div>
+              )}
+              {graphMode === "active" && graphView.activeStepCount === 0 && (
+                <div className="graph-status-chip">
+                  <span>{t("graph.noActiveSteps")}</span>
+                  <button type="button" className="graph-status-action" onClick={() => changeGraphMode("signal")}>
+                    {t("graph.switchToSignal")}
+                  </button>
+                </div>
+              )}
+              {selectedHiddenByLens && (
+                <div className="graph-status-chip">
+                  <span>{t("graph.selectedHidden")}</span>
+                  <button type="button" className="graph-status-action" onClick={() => changeGraphMode("all")}>
+                    {t("graph.switchToAll")}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <Inspector
           detail={detail}
@@ -3184,18 +3456,151 @@ function ProjectWorkspace({
   );
 }
 
-export function GraphCanvas({ detail, selected, onSelect, layout }) {
+const EDGE_LABEL_ZOOM_THRESHOLD = 0.95;
+
+export function GraphCanvas({
+  detail,
+  selected,
+  onSelect,
+  layout,
+  graphView = null,
+  searchQuery = "",
+  searchMatches = [],
+  activeSearchMatch = null,
+  onToggleCollapse = null,
+}) {
   const { t } = useI18n();
   const containerRef = useRef(null);
   const cyRef = useRef(null);
 
-  const elements = useMemo(() => buildFactGraph(detail, t), [detail, t]);
+  const resolvedView = useMemo(
+    () => graphView || computeGraphView(detail, t, { mode: "classic" }),
+    [graphView, detail, t],
+  );
+  const elements = resolvedView.elements;
+  const viewMode = resolvedView.mode;
+  const projectId = detail?.project?.id || null;
+
+  const resolvedViewRef = useRef(resolvedView);
+  resolvedViewRef.current = resolvedView;
+  const onToggleCollapseRef = useRef(onToggleCollapse);
+  onToggleCollapseRef.current = onToggleCollapse;
+  const shouldFitNextLayoutRef = useRef(true);
+  const layoutRunningRef = useRef(false);
+  const layoutGenRef = useRef(0);
+  const activeLayoutRef = useRef(null);
+  const pendingFocusRef = useRef(null);
+  const programmaticViewportRef = useRef(false);
+  const viewportAnimGenRef = useRef(0);
+  const userMovedViewportRef = useRef(false);
+  const zoomDetailRef = useRef(false);
+  const lastCanvasTapKeyRef = useRef(null);
+  const lastPannedSelectionKeyRef = useRef(null);
+  const lastPannedSearchKeyRef = useRef(null);
+  const prevModeRef = useRef(viewMode);
+  const prevProjectIdRef = useRef(projectId);
+
+  const syncZoomDetail = useCallback((cy) => {
+    if (!cy) return;
+    const detailed = cy.zoom() >= EDGE_LABEL_ZOOM_THRESHOLD;
+    zoomDetailRef.current = detailed;
+    if (detailed) cy.edges(".clean-edge").addClass("zoom-detail");
+    else cy.edges(".clean-edge").removeClass("zoom-detail");
+  }, []);
+
+  const applyFit = useCallback(() => {
+    const cy = cyRef.current;
+    if (!cy) return;
+    const gen = ++viewportAnimGenRef.current;
+    pendingFocusRef.current = null;
+    cy.stop(true, false);
+    programmaticViewportRef.current = true;
+    userMovedViewportRef.current = false;
+    try {
+      fitFactGraph(cy);
+      syncZoomDetail(cy);
+    } finally {
+      if (viewportAnimGenRef.current === gen) {
+        programmaticViewportRef.current = false;
+      }
+    }
+  }, [syncZoomDetail]);
+
+  const animateFocusTarget = useCallback((cy, resolveTarget, minZoom = 0.85) => {
+    if (!cy || typeof resolveTarget !== "function") return;
+    if (layoutRunningRef.current) {
+      pendingFocusRef.current = { resolveTarget, minZoom };
+      return;
+    }
+    const target = resolveTarget(cy);
+    if (!target || target.length === 0) return;
+    const gen = ++viewportAnimGenRef.current;
+    const nextZoom = Math.min(2.2, Math.max(cy.zoom(), minZoom));
+    userMovedViewportRef.current = true;
+    programmaticViewportRef.current = true;
+    cy.stop(true, false);
+    cy.animate(
+      { center: { eles: target }, zoom: nextZoom },
+      {
+        duration: 260,
+        easing: "ease-out-cubic",
+        complete: () => {
+          if (viewportAnimGenRef.current !== gen) return;
+          programmaticViewportRef.current = false;
+          syncZoomDetail(cy);
+        },
+      },
+    );
+  }, [syncZoomDetail]);
+
+  const handleLayoutStop = useCallback(() => {
+    const cy = cyRef.current;
+    layoutRunningRef.current = false;
+    if (!cy) return;
+    const pending = pendingFocusRef.current;
+    if (pending) {
+      pendingFocusRef.current = null;
+      const shouldFitFallback = shouldFitNextLayoutRef.current;
+      shouldFitNextLayoutRef.current = false;
+      const target = pending.resolveTarget(cy);
+      if (target && target.length > 0) {
+        animateFocusTarget(cy, () => target, pending.minZoom);
+        return;
+      }
+      if (shouldFitFallback) {
+        applyFit();
+      }
+      return;
+    }
+    if (shouldFitNextLayoutRef.current) {
+      shouldFitNextLayoutRef.current = false;
+      applyFit();
+    }
+  }, [animateFocusTarget, applyFit]);
+
+  const handleLayoutStopRef = useRef(handleLayoutStop);
+  handleLayoutStopRef.current = handleLayoutStop;
 
   // Full re-layout, used when the user switches layout engine and when
   // updateGraph finds structural changes. Ported from Cairn core layoutOpts().
   const runLayout = useCallback(() => {
     const cy = cyRef.current;
     if (!cy) return;
+    const layoutGen = ++layoutGenRef.current;
+    if (activeLayoutRef.current) {
+      try {
+        activeLayoutRef.current.stop();
+      } catch {
+        // Ignore stop errors from an already-finished layout.
+      }
+      activeLayoutRef.current = null;
+    }
+    const layoutTargets = cy.elements().not(".secondary-ref-edge");
+    if (layoutTargets.length === 0) {
+      layoutRunningRef.current = false;
+      pendingFocusRef.current = null;
+      return;
+    }
     const direction = layout.endsWith("_lr") ? "LR" : "TB";
     const engine = layout.startsWith("elk") ? "elk" : layout.startsWith("klay") ? "klay" : "dagre";
     let options;
@@ -3253,7 +3658,25 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         animationEasing: "ease-in-out-cubic",
       };
     }
-    cy.layout(options).run();
+    const nextLayout = layoutTargets.layout({
+      ...options,
+      stop: () => {
+        if (layoutGenRef.current !== layoutGen) return;
+        activeLayoutRef.current = null;
+        handleLayoutStopRef.current();
+      },
+    });
+    activeLayoutRef.current = nextLayout;
+    layoutRunningRef.current = true;
+    try {
+      nextLayout.run();
+    } catch {
+      if (layoutGenRef.current === layoutGen) {
+        activeLayoutRef.current = null;
+        layoutRunningRef.current = false;
+        pendingFocusRef.current = null;
+      }
+    }
   }, [layout]);
 
   // Incremental graph update — ported from Cairn core (index.html updateGraph).
@@ -3295,10 +3718,10 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
       if (nodeData.sourceIds?.length) {
         return anchorPositionFromIds(nodeData.sourceIds, previousPositions, 40);
       }
-      const producer = detail.steps.find((item) => item.to === nodeData.id);
+      const producer = (detail?.steps || []).find((item) => item.to === nodeData.id);
       return producer ? anchorPositionFromIds(producer.from || [], previousPositions, 44) : null;
     },
-    [anchorPositionFromIds, detail.steps],
+    [anchorPositionFromIds, detail?.steps],
   );
 
   const fadeInFreshElement = useCallback((element) => {
@@ -3328,64 +3751,90 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
       const wantNodes = new Set(nodes.map((n) => n.data.id));
       const wantEdges = new Set(edges.map((e) => e.data.id));
       const previousPositions = snapshotNodePositions();
-      let changed = false;
+      const freshlyAdded = [];
+      let structuralChanged = false;
 
-      cy.nodes().forEach((n) => {
-        if (!wantNodes.has(n.id())) {
-          n.remove();
-          changed = true;
-        }
-      });
-      cy.edges().forEach((e) => {
-        if (!wantEdges.has(e.id())) {
-          e.remove();
-          changed = true;
-        }
-      });
-
-      for (const n of nodes) {
-        const ex = cy.getElementById(n.data.id);
-        if (ex.length === 0) {
-          const initialPosition = initialPositionForNode(n.data, previousPositions);
-          const added = cy.add(initialPosition ? { ...n, position: initialPosition } : n);
-          fadeInFreshElement(added);
-          changed = true;
-        } else if (
-          ex.data("nodeType") !== n.data.nodeType ||
-          ex.data("label") !== n.data.label ||
-          ex.data("description") !== n.data.description ||
-          ex.data("status") !== n.data.status ||
-          ex.data("worker") !== n.data.worker ||
-          ex.data("width") !== n.data.width ||
-          ex.data("height") !== n.data.height
-        ) {
-          ex.data(n.data);
-          changed = true;
-        }
-        if (ex.length > 0) {
-          if (n.data.nodeType === "in_progress") ex.addClass("node-active-worker");
-          else ex.removeClass("node-active-worker worker-pulse");
-        }
-      }
-      for (const e of edges) {
-        const ex = cy.getElementById(e.data.id);
-        if (ex.length === 0) {
-          const added = cy.add(e);
-          fadeInFreshElement(added);
-          changed = true;
-        } else {
-          if (ex.source().id() !== e.data.source || ex.target().id() !== e.data.target) {
-            ex.move({ source: e.data.source, target: e.data.target });
-            changed = true;
+      cy.batch(() => {
+        cy.nodes().forEach((n) => {
+          if (!wantNodes.has(n.id())) {
+            n.remove();
+            structuralChanged = true;
           }
-          ex.data(e.data);
+        });
+        cy.edges().forEach((e) => {
+          if (e.hasClass("secondary-ref-edge")) return;
+          if (!wantEdges.has(e.id())) {
+            e.remove();
+            structuralChanged = true;
+          }
+        });
+
+        for (const n of nodes) {
+          const ex = cy.getElementById(n.data.id);
+          if (ex.length === 0) {
+            const initialPosition = initialPositionForNode(n.data, previousPositions);
+            const added = cy.add(initialPosition ? { ...n, position: initialPosition } : n);
+            freshlyAdded.push(added);
+            structuralChanged = true;
+          } else {
+            const sizeChanged = ex.data("width") !== n.data.width || ex.data("height") !== n.data.height;
+            const dataChanged = sizeChanged ||
+              ex.data("nodeType") !== n.data.nodeType ||
+              ex.data("label") !== n.data.label ||
+              ex.data("description") !== n.data.description ||
+              ex.data("status") !== n.data.status ||
+              ex.data("worker") !== n.data.worker ||
+              ex.data("findingSeverity") !== n.data.findingSeverity ||
+              ex.data("findingCount") !== n.data.findingCount ||
+              ex.data("collapsed") !== n.data.collapsed ||
+              ex.data("hiddenCount") !== n.data.hiddenCount;
+            if (dataChanged) {
+              ex.data(n.data);
+              if (sizeChanged) structuralChanged = true;
+            }
+            if (n.data.nodeType === "in_progress") ex.addClass("node-active-worker");
+            else ex.removeClass("node-active-worker worker-pulse");
+            if (n.data.collapsed) ex.addClass("node-collapsed");
+            else ex.removeClass("node-collapsed");
+          }
         }
+        for (const e of edges) {
+          const ex = cy.getElementById(e.data.id);
+          const shouldClean = typeof e.classes === "string" && e.classes.includes("clean-edge");
+          if (ex.length === 0) {
+            const added = cy.add(e);
+            if (shouldClean && zoomDetailRef.current) added.addClass("zoom-detail");
+            freshlyAdded.push(added);
+            structuralChanged = true;
+          } else {
+            if (ex.source().id() !== e.data.source || ex.target().id() !== e.data.target) {
+              ex.move({ source: e.data.source, target: e.data.target });
+              structuralChanged = true;
+            }
+            ex.data(e.data);
+            if (shouldClean) {
+              ex.addClass("clean-edge");
+              if (zoomDetailRef.current) ex.addClass("zoom-detail");
+              else ex.removeClass("zoom-detail");
+            } else {
+              ex.removeClass("clean-edge zoom-detail");
+            }
+          }
+        }
+      });
+
+      if (freshlyAdded.length > 0 && freshlyAdded.length <= 12) {
+        for (const el of freshlyAdded) fadeInFreshElement(el);
       }
-      if (changed) {
+
+      if (structuralChanged) {
         runLayout();
+      } else if (shouldFitNextLayoutRef.current && !layoutRunningRef.current) {
+        shouldFitNextLayoutRef.current = false;
+        applyFit();
       }
     },
-    [snapshotNodePositions, initialPositionForNode, fadeInFreshElement, runLayout],
+    [snapshotNodePositions, initialPositionForNode, fadeInFreshElement, runLayout, applyFit],
   );
 
   useEffect(() => {
@@ -3477,6 +3926,51 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         {
           selector: 'node[nodeType="fact"][testResult="inconclusive"]',
           style: { "border-color": "#f59e0b", "border-width": 3 },
+        },
+        {
+          selector: 'node[nodeType="fact"][findingSeverity="low"]',
+          style: {
+            "border-color": "#38bdf8",
+            "border-width": 2,
+          },
+        },
+        {
+          selector: 'node[nodeType="fact"][findingSeverity="medium"]',
+          style: {
+            "border-color": "#eab308",
+            "border-width": 2.5,
+            "underlay-color": "#eab308",
+            "underlay-opacity": 0.16,
+            "underlay-padding": 4,
+          },
+        },
+        {
+          selector: 'node[nodeType="fact"][findingSeverity="high"]',
+          style: {
+            "border-color": "#f97316",
+            "border-width": 3,
+            "underlay-color": "#f97316",
+            "underlay-opacity": 0.24,
+            "underlay-padding": 5,
+          },
+        },
+        {
+          selector: 'node[nodeType="fact"][findingSeverity="critical"]',
+          style: {
+            "border-color": "#ef4444",
+            "border-width": 3.5,
+            "underlay-color": "#ef4444",
+            "underlay-opacity": 0.3,
+            "underlay-padding": 6,
+          },
+        },
+        {
+          selector: "node.node-collapsed",
+          style: {
+            "border-style": "double",
+            "border-width": 4,
+            "border-color": "#0f172a",
+          },
         },
         {
           selector: 'node[nodeType="in_progress"]',
@@ -3649,7 +4143,7 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
             "curve-style": "bezier",
             label: "data(label)",
             "font-size": 7,
-            color: "#94a3b8",
+            color: "#64748b",
             "text-rotation": "autorotate",
             "text-margin-y": -9,
             "text-max-width": 80,
@@ -3822,11 +4316,48 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
             "target-distance-from-node": 2,
           },
         },
-        { selector: ".highlight", style: { "z-index": 999 } },
-        { selector: "edge.highlight", style: { "z-index": 999 } },
+        {
+          selector: "edge.clean-edge",
+          style: {
+            "text-opacity": 0,
+            "text-background-opacity": 0,
+            "text-events": "no",
+          },
+        },
+        {
+          selector: "edge.clean-edge.zoom-detail, edge.clean-edge.hover-edge, edge.clean-edge.highlight, edge.clean-edge.focus, edge.clean-edge.search-match, edge.clean-edge.search-current",
+          style: {
+            "text-opacity": 1,
+            "text-background-opacity": 0.92,
+            "text-events": "yes",
+          },
+        },
+        {
+          selector: "edge.secondary-ref-edge",
+          style: {
+            width: 1.6,
+            "line-color": "#8b5cf6",
+            "line-style": "dashed",
+            "line-dash-pattern": [4, 4],
+            "target-arrow-color": "#8b5cf6",
+            "target-arrow-shape": "triangle",
+            "curve-style": "unbundled-bezier",
+            "control-point-distances": [-34],
+            "control-point-weights": [0.5],
+            "arrow-scale": 0.75,
+            label: "",
+            opacity: 0.85,
+            "z-index": 996,
+          },
+        },
+        { selector: ".faded", style: { opacity: 0.16 } },
+        { selector: ".search-dim", style: { opacity: 0.22 } },
+        { selector: ".highlight", style: { opacity: 1, "z-index": 999 } },
+        { selector: "edge.highlight", style: { opacity: 1, "z-index": 999 } },
         {
           selector: "node.focus",
           style: {
+            opacity: 1,
             "border-width": 3,
             "border-color": "#312e81",
             "border-opacity": 0.95,
@@ -3836,6 +4367,7 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         {
           selector: "edge.focus",
           style: {
+            opacity: 1,
             "z-index": 1000,
             "overlay-color": "#93c5fd",
             "overlay-opacity": 0.22,
@@ -3845,97 +4377,373 @@ export function GraphCanvas({ detail, selected, onSelect, layout }) {
         {
           selector: "node.selected-fact",
           style: {
-            "border-width": 0,
+            opacity: 1,
             "underlay-color": "#93c5fd",
             "underlay-padding": 8,
-            "underlay-opacity": 0.28,
+            "underlay-opacity": 0.34,
             "z-index": 1001,
           },
         },
-        { selector: ".faded", style: { opacity: 0.5 } },
+        {
+          selector: "node.search-match",
+          style: {
+            opacity: 1,
+            "border-width": 3,
+            "border-color": "#06b6d4",
+            "underlay-color": "#06b6d4",
+            "underlay-opacity": 0.28,
+            "underlay-padding": 5,
+            "z-index": 997,
+          },
+        },
+        {
+          selector: "edge.search-match",
+          style: {
+            opacity: 1,
+            "line-color": "#06b6d4",
+            "target-arrow-color": "#06b6d4",
+            width: 2.8,
+            "z-index": 997,
+          },
+        },
+        {
+          selector: "node.search-current",
+          style: {
+            opacity: 1,
+            "border-width": 3.5,
+            "border-color": "#f59e0b",
+            "underlay-color": "#f59e0b",
+            "underlay-opacity": 0.42,
+            "underlay-padding": 7,
+            "z-index": 1002,
+          },
+        },
+        {
+          selector: "edge.search-current",
+          style: {
+            opacity: 1,
+            "line-color": "#f59e0b",
+            "target-arrow-color": "#f59e0b",
+            width: 3.2,
+            "z-index": 1002,
+          },
+        },
         { selector: "node, edge", style: { "font-family": "sans-serif", "text-overflow-wrap": "anywhere" } },
       ],
     });
     cyRef.current = cy;
+    shouldFitNextLayoutRef.current = true;
     const workerPulseTimer = window.setInterval(() => {
       cy.nodes(".node-active-worker").toggleClass("worker-pulse");
     }, 1000);
-    const fitGraph = () => fitFactGraph(cy);
-    cy.on("layoutstop", fitGraph);
-    window.addEventListener("rabbit:fit-graph", fitGraph);
+    const onFitEvent = () => applyFit();
+    const onZoom = () => {
+      if (!programmaticViewportRef.current) userMovedViewportRef.current = true;
+      const detailed = cy.zoom() >= EDGE_LABEL_ZOOM_THRESHOLD;
+      if (detailed !== zoomDetailRef.current) {
+        zoomDetailRef.current = detailed;
+        if (detailed) cy.edges(".clean-edge").addClass("zoom-detail");
+        else cy.edges(".clean-edge").removeClass("zoom-detail");
+      }
+    };
+    const onPan = () => {
+      if (!programmaticViewportRef.current) userMovedViewportRef.current = true;
+    };
+    cy.on("zoom", onZoom);
+    cy.on("pan", onPan);
+    cy.on("mouseover", "edge", (event) => {
+      event.target.addClass("hover-edge");
+    });
+    cy.on("mouseout", "edge", (event) => {
+      event.target.removeClass("hover-edge");
+    });
+    window.addEventListener("rabbit:fit-graph", onFitEvent);
     cy.on("tap", "node", (event) => {
       const node = event.target;
       const nodeType = String(node.data("nodeType") || "fact");
       const type = node.data("stepId") ? "step" : nodeType === "origin" ? "fact" : nodeType;
+      lastCanvasTapKeyRef.current = `${type}:${node.id()}`;
       onSelect({ type, id: node.id() });
+    });
+    cy.on("dbltap", "node", (event) => {
+      const node = event.target;
+      const view = resolvedViewRef.current;
+      if (!view || view.mode === "classic" || !onToggleCollapseRef.current) return;
+      if (view.collapsibleIds.has(node.id()) || node.data("collapsed")) {
+        onToggleCollapseRef.current(node.id());
+      }
     });
     cy.on("tap", "edge", (event) => {
       const edge = event.target;
       const status = edge.data("status");
-      if (edge.data("stepId")) onSelect({ type: "step", id: edge.data("stepId") });
-      else if (status === "step_source") onSelect({ type: "step", id: edge.target().id() });
-      else if (status === "step_result" || status === "step_scope") onSelect({ type: "step", id: edge.source().id() });
-      else if (status === "finding") onSelect({ type: "finding", id: edge.target().id() });
-      else if (status === "goal_child" || status === "goal_evidence") onSelect({ type: "goal", id: edge.target().id() });
+      let next = null;
+      if (edge.data("stepId")) next = { type: "step", id: edge.data("stepId") };
+      else if (status === "step_source") next = { type: "step", id: edge.target().id() };
+      else if (status === "step_result" || status === "step_scope") next = { type: "step", id: edge.source().id() };
+      else if (status === "finding") next = { type: "finding", id: edge.target().id() };
+      else if (status === "goal_child" || status === "goal_evidence") next = { type: "goal", id: edge.target().id() };
+      if (next) {
+        lastCanvasTapKeyRef.current = `${next.type}:${next.id}`;
+        onSelect(next);
+      }
     });
     cy.on("tap", (event) => {
-      if (event.target === cy) onSelect(null);
+      if (event.target === cy) {
+        lastCanvasTapKeyRef.current = null;
+        onSelect(null);
+      }
     });
     const resizeObserver =
       typeof ResizeObserver === "undefined"
         ? null
         : new ResizeObserver(() => {
             cy.resize();
-            if (cy.elements().length > 0) {
-              fitGraph();
+            if (
+              cy.elements().length > 0
+              && !userMovedViewportRef.current
+              && !layoutRunningRef.current
+              && !pendingFocusRef.current
+              && !programmaticViewportRef.current
+            ) {
+              applyFit();
             }
           });
     resizeObserver?.observe(containerRef.current);
     return () => {
+      layoutGenRef.current += 1;
+      viewportAnimGenRef.current += 1;
+      if (activeLayoutRef.current) {
+        try {
+          activeLayoutRef.current.stop();
+        } catch {
+          // Ignore stop errors during teardown.
+        }
+        activeLayoutRef.current = null;
+      }
+      layoutRunningRef.current = false;
+      pendingFocusRef.current = null;
+      programmaticViewportRef.current = false;
       resizeObserver?.disconnect();
-      window.removeEventListener("rabbit:fit-graph", fitGraph);
+      window.removeEventListener("rabbit:fit-graph", onFitEvent);
       window.clearInterval(workerPulseTimer);
       cy.destroy();
       cyRef.current = null;
     };
-  }, [onSelect]);
+  }, [onSelect, applyFit]);
 
   // Data update: diff the desired elements into the live cy instance.
-  // Replaces the previous "destroy + recreate on every poll" behavior so the
-  // graph no longer visually flashes every 5s.
+  // Preserves user zoom/pan during background polls and only fits on mode/project switch.
   useEffect(() => {
+    if (prevModeRef.current !== viewMode || prevProjectIdRef.current !== projectId) {
+      prevModeRef.current = viewMode;
+      prevProjectIdRef.current = projectId;
+      shouldFitNextLayoutRef.current = true;
+      userMovedViewportRef.current = false;
+    }
     if (!cyRef.current) return;
     updateGraph(elements);
-  }, [elements, updateGraph]);
+  }, [elements, updateGraph, viewMode, projectId]);
 
   // Full re-layout only when the user switches layout engine.
   useEffect(() => {
     if (!cyRef.current) return;
+    shouldFitNextLayoutRef.current = true;
     runLayout();
   }, [runLayout]);
 
+  // Selection spotlight + on-demand secondary parent reference edges + Inspector pan.
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy) return;
-    cy.elements().removeClass("highlight focus faded selected-fact");
-    if (!selected?.id) return;
-    if (selected.type === "step") {
-      const stepEdges = cy.edges().filter(edge => edge.data("stepId") === selected.id);
-      const visible = stepEdges.add(stepEdges.connectedNodes());
-      visible.addClass("highlight");
-      cy.elements().not(visible).addClass("faded");
+    cy.batch(() => {
+      cy.edges(".secondary-ref-edge").remove();
+      cy.elements().removeClass("highlight focus faded selected-fact");
+    });
+    if (!selected?.id) {
+      lastPannedSelectionKeyRef.current = null;
+      lastCanvasTapKeyRef.current = null;
       return;
     }
-    const focusNode = cy.getElementById(selected.id);
-    if (!focusNode.length) return;
-    const connectedEdges = focusNode.connectedEdges();
-    const connectedNodes = connectedEdges.connectedNodes();
-    const visible = focusNode.add(connectedEdges).add(connectedNodes);
-    focusNode.addClass("focus selected-fact");
-    connectedEdges.addClass("highlight");
-    connectedNodes.addClass("highlight");
-    cy.elements().not(visible).addClass("faded");
-  }, [detail, selected]);
+
+    const selectionKey = `${selected.type}:${selected.id}`;
+    const isCleanTree = resolvedView.mode !== "classic";
+    let resolvePanTarget = null;
+
+    const addSecondaryRefs = (refs) => {
+      let added = cy.collection();
+      if (!isCleanTree || !refs?.length) return added;
+      for (const ref of refs) {
+        const srcEl = cy.getElementById(ref.source);
+        const tgtEl = cy.getElementById(ref.target);
+        if (!srcEl.length || !tgtEl.length) continue;
+        const refId = `ref:${ref.stepId}:${ref.source}:${ref.target}`;
+        if (cy.getElementById(refId).length) continue;
+        const created = cy.add({
+          group: "edges",
+          classes: "secondary-ref-edge highlight",
+          data: {
+            id: refId,
+            source: ref.source,
+            target: ref.target,
+            stepId: ref.stepId,
+            label: ref.label,
+            status: ref.status,
+          },
+        });
+        added = added.add(created).add(srcEl);
+      }
+      return added;
+    };
+
+    if (selected.type === "step") {
+      const stepEdges = cy.edges().filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === selected.id);
+      const stepNode = cy.getElementById(selected.id);
+      if (!stepEdges.length && !stepNode.length) {
+        lastPannedSelectionKeyRef.current = null;
+        return;
+      }
+      let visible = stepEdges.add(stepNode).add(stepEdges.connectedNodes());
+      if (isCleanTree) {
+        visible = visible
+          .add(stepEdges.sources().predecessors())
+          .add(stepNode.predecessors())
+          .add(stepEdges.targets().successors())
+          .add(addSecondaryRefs(resolvedView.secondaryParentsByStep.get(selected.id)));
+      }
+      cy.batch(() => {
+        stepEdges.addClass("focus");
+        stepNode.addClass("focus");
+        visible.not(stepEdges).not(stepNode).addClass("highlight");
+        cy.elements().not(visible).addClass("faded");
+      });
+      const stepId = selected.id;
+      resolvePanTarget = (liveCy) => {
+        const node = liveCy.getElementById(stepId);
+        if (node.length) return node;
+        return liveCy.edges()
+          .filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === stepId)
+          .targets()
+          .first();
+      };
+    } else {
+      let focusId = selected.id;
+      if (selected.type === "finding") {
+        const finding = (detail?.findings || []).find((item) => item.id === selected.id);
+        focusId = finding?.fact_id || null;
+      }
+      if (!focusId) {
+        lastPannedSelectionKeyRef.current = null;
+        return;
+      }
+      const focusNode = cy.getElementById(focusId);
+      if (!focusNode.length) {
+        lastPannedSelectionKeyRef.current = null;
+        return;
+      }
+      let visible;
+      if (isCleanTree) {
+        visible = focusNode
+          .add(focusNode.predecessors())
+          .add(focusNode.successors())
+          .add(addSecondaryRefs(resolvedView.secondaryParentsByTarget.get(focusId)));
+      } else {
+        const connectedEdges = focusNode.connectedEdges();
+        visible = focusNode.add(connectedEdges).add(connectedEdges.connectedNodes());
+      }
+      cy.batch(() => {
+        focusNode.addClass("focus selected-fact");
+        visible.not(focusNode).addClass("highlight");
+        cy.elements().not(visible).addClass("faded");
+      });
+      resolvePanTarget = (liveCy) => liveCy.getElementById(focusId);
+    }
+
+    if (resolvePanTarget) {
+      const cameFromCanvas = lastCanvasTapKeyRef.current === selectionKey;
+      lastCanvasTapKeyRef.current = null;
+      if (!cameFromCanvas && lastPannedSelectionKeyRef.current !== selectionKey) {
+        lastPannedSelectionKeyRef.current = selectionKey;
+        animateFocusTarget(cy, resolvePanTarget, 0.85);
+      } else {
+        lastPannedSelectionKeyRef.current = selectionKey;
+      }
+    }
+  }, [detail, selected, resolvedView, animateFocusTarget]);
+
+  // Search match highlighting and smooth jump to active match.
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy) return;
+    cy.batch(() => {
+      cy.elements().removeClass("search-match search-current search-dim");
+    });
+    const trimmed = String(searchQuery || "").trim();
+    if (!trimmed) {
+      lastPannedSearchKeyRef.current = null;
+      return;
+    }
+
+    let matched = cy.collection();
+    for (const match of searchMatches || []) {
+      if (match.type === "step" && !match.isOpen) {
+        const edges = cy.edges().filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === match.id);
+        matched = matched.add(edges);
+        const tgt = cy.getElementById(match.targetNodeId);
+        if (tgt.length) matched = matched.add(tgt);
+      } else {
+        const el = cy.getElementById(match.id);
+        if (el.length) matched = matched.add(el);
+      }
+    }
+
+    let currentEl = cy.collection();
+    let panEl = null;
+    if (activeSearchMatch) {
+      if (activeSearchMatch.type === "step" && !activeSearchMatch.isOpen) {
+        const edges = cy.edges().filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === activeSearchMatch.id);
+        const tgt = cy.getElementById(activeSearchMatch.targetNodeId);
+        currentEl = edges.add(tgt);
+        panEl = tgt.length ? tgt : edges;
+      } else {
+        currentEl = cy.getElementById(activeSearchMatch.id);
+        panEl = currentEl;
+      }
+    }
+
+    cy.batch(() => {
+      if (matched.length > 0) {
+        cy.elements().not(matched).addClass("search-dim");
+        matched.addClass("search-match");
+      }
+      if (currentEl.length > 0) {
+        currentEl.addClass("search-current");
+      }
+    });
+
+    if (panEl && panEl.length && activeSearchMatch) {
+      const searchKey = `${activeSearchMatch.type}:${activeSearchMatch.id}`;
+      if (lastPannedSearchKeyRef.current !== searchKey) {
+        lastPannedSearchKeyRef.current = searchKey;
+        const matchSnapshot = activeSearchMatch;
+        animateFocusTarget(
+          cy,
+          (liveCy) => {
+            if (matchSnapshot.type === "step" && !matchSnapshot.isOpen) {
+              const tgt = liveCy.getElementById(matchSnapshot.targetNodeId);
+              if (tgt.length) return tgt;
+              return liveCy.edges().filter(
+                (edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === matchSnapshot.id,
+              );
+            }
+            return liveCy.getElementById(matchSnapshot.id);
+          },
+          0.9,
+        );
+      }
+    } else {
+      lastPannedSearchKeyRef.current = null;
+    }
+  }, [searchQuery, searchMatches, activeSearchMatch, resolvedView, animateFocusTarget]);
 
   return <div className="graph-canvas" ref={containerRef} />;
 }
