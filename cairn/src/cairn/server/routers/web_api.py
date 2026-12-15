@@ -21,7 +21,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.server import db, reporting
+from cairn.server import db, librarian, reporting
 from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
 from cairn.server.routers.projects import (
     ReopenBody,
@@ -927,12 +927,49 @@ def _is_truthy_flag(value: str | int | bool | None) -> bool:
     return False
 
 
+def _is_folded_duplicate(
+    conn,
+    project_id: str,
+    finding_id: str,
+    review_status: str,
+    curation_cache: dict[str, dict[str, dict]],
+    active_cache: dict[str, set[str]],
+) -> bool:
+    if review_status == "ignored":
+        return False
+    if project_id not in curation_cache:
+        curation_cache[project_id] = reporting.load_project_curations(conn, project_id)
+        if curation_cache[project_id]:
+            active_cache[project_id] = {
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM findings WHERE project_id=? AND COALESCE(review_status, 'confirmed') != 'ignored'",
+                    (project_id,),
+                ).fetchall()
+            }
+        else:
+            active_cache[project_id] = set()
+    if not curation_cache[project_id]:
+        return False
+    return (
+        reporting.get_effective_canonical_id(
+            conn,
+            project_id,
+            finding_id,
+            curations=curation_cache[project_id],
+            active_ids=active_cache[project_id],
+        )
+        is not None
+    )
+
+
 @router.get("/vulnerabilities")
 def list_vulnerabilities(
     project_id: str | None = None,
     severity: str | None = None,
     status: str | None = None,
     limit: int = 200,
+    curated: bool = True,
 ):
     limit = max(1, min(limit, 500))
     clauses: list[str] = []
@@ -943,29 +980,53 @@ def list_vulnerabilities(
     if severity:
         clauses.append("LOWER(findings.severity)=?")
         params.append(severity.strip().lower())
-    if status:
-        normalized_status = status.strip().lower()
+    normalized_status = status.strip().lower() if status else None
+    if normalized_status:
         clauses.append("COALESCE(findings.review_status, 'confirmed')=?")
         params.append(normalized_status)
     where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-    params.append(limit)
+    fetch_limit = min(max(limit * 3, 200), 1000) if curated and normalized_status != "ignored" else limit
+    params.append(fetch_limit)
     with db.get_conn() as conn:
         rows = conn.execute(
-            f"SELECT findings.project_id, findings.id FROM findings "
-            f"JOIN projects ON projects.id=findings.project_id "
+            f"SELECT findings.project_id, findings.id, COALESCE(findings.review_status, 'confirmed') AS review_status "
+            f"FROM findings JOIN projects ON projects.id=findings.project_id "
             f"{where_sql}"
             f"ORDER BY findings.created_at DESC, findings.project_id DESC, findings.id DESC LIMIT ?",
             tuple(params),
         ).fetchall()
-        items = [
-            reporting.serialize_vulnerability_item(
-                reporting.load_finding_context(
-                    conn, row["project_id"], row["id"], include_report_context=False
+        curation_cache: dict[str, dict[str, dict]] = {}
+        active_cache: dict[str, set[str]] = {}
+        items = []
+        for row in rows:
+            pid, fid, rev_st = row["project_id"], row["id"], row["review_status"]
+            if curated and _is_folded_duplicate(conn, pid, fid, rev_st, curation_cache, active_cache):
+                continue
+            items.append(
+                reporting.serialize_vulnerability_item(
+                    reporting.load_finding_context(
+                        conn,
+                        pid,
+                        fid,
+                        include_report_context=False,
+                        include_curated_duplicates=curated,
+                    )
                 )
             )
-            for row in rows
-        ]
+            if len(items) >= limit:
+                break
     return items
+
+
+@router.post("/projects/{project_id}/curate")
+def curate_project_findings_endpoint(project_id: str, force: bool = False):
+    """Run server-side Librarian deduplication and evidence-grounding audit for a project."""
+    try:
+        return librarian.curate_project_findings(
+            project_id, _read_dispatch_config(), force=force
+        )
+    except reporting.ReportModelError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
 
 
 @router.post("/vulnerabilities/refresh")
@@ -1078,6 +1139,8 @@ def export_vulnerabilities(
     project_id: str | None = None,
     severity: str | None = None,
     status: str | None = None,
+    curated: bool = True,
+    auto_curate: bool = False,
 ):
     fmt = (format or "md").strip().lower()
     if fmt == "markdown":
@@ -1097,7 +1160,12 @@ def export_vulnerabilities(
                 ).fetchone()
         if active_tpl is None:
             raise HTTPException(404, "No active DOCX report template available")
-        return export_template_report(active_tpl["id"], project_id=project_id)
+        return export_template_report(
+            active_tpl["id"],
+            project_id=project_id,
+            curated=curated,
+            auto_curate=auto_curate,
+        )
 
     if fmt not in {"md", "json", "csv"}:
         raise HTTPException(422, f"Unsupported export format: {format}")
@@ -1105,6 +1173,8 @@ def export_vulnerabilities(
     requested_ids = [
         item.strip() for item in (vulnerability_ids or "").split(",") if item.strip()
     ]
+    if curated and auto_curate and project_id and not requested_ids:
+        librarian.try_auto_curate_project(project_id, _read_dispatch_config())
     with db.get_conn() as conn:
         target_keys: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
@@ -1124,25 +1194,37 @@ def export_vulnerabilities(
             if severity:
                 clauses.append("LOWER(findings.severity)=?")
                 params.append(severity.strip().lower())
-            if status:
+            normalized_status = status.strip().lower() if status else None
+            if normalized_status:
                 clauses.append("COALESCE(findings.review_status, 'confirmed')=?")
-                params.append(status.strip().lower())
+                params.append(normalized_status)
             where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
             rows = conn.execute(
-                f"SELECT findings.project_id, findings.id FROM findings "
-                f"JOIN projects ON projects.id=findings.project_id "
+                f"SELECT findings.project_id, findings.id, COALESCE(findings.review_status, 'confirmed') AS review_status "
+                f"FROM findings JOIN projects ON projects.id=findings.project_id "
                 f"{where_sql}ORDER BY findings.created_at DESC, findings.id DESC LIMIT 500",
                 tuple(params),
             ).fetchall()
+            curation_cache: dict[str, dict[str, dict]] = {}
+            active_cache: dict[str, set[str]] = {}
             for row in rows:
-                target_keys.append((row["project_id"], row["id"]))
+                pid, fid, rev_st = row["project_id"], row["id"], row["review_status"]
+                if curated and _is_folded_duplicate(conn, pid, fid, rev_st, curation_cache, active_cache):
+                    continue
+                target_keys.append((pid, fid))
 
         bundles: list[tuple[dict, dict]] = []
         canonical_ids: list[str] = []
         project_names: set[str] = set()
         project_ids: set[str] = set()
         for proj_id, fid in target_keys:
-            ctx = reporting.load_finding_context(conn, proj_id, fid, include_report_context=True)
+            ctx = reporting.load_finding_context(
+                conn,
+                proj_id,
+                fid,
+                include_report_context=True,
+                include_curated_duplicates=curated,
+            )
             draft = reporting.get_cached_model_report(conn, proj_id, fid) or reporting.compose_template_report(ctx)
             bundles.append((ctx, draft))
             canonical_ids.append(reporting.make_vulnerability_id(proj_id, fid))
@@ -1462,7 +1544,19 @@ def upload_report_template(body: ReportTemplateUploadBody):
 
 
 @router.get("/report-templates/{template_id}/export")
-def export_template_report(template_id: str, project_id: str):
+def export_template_report(
+    template_id: str,
+    project_id: str,
+    curated: bool = True,
+    auto_curate: bool = False,
+):
+    with db.get_conn() as conn:
+        if conn.execute("SELECT 1 FROM report_templates WHERE id=?", (template_id,)).fetchone() is None:
+            raise HTTPException(404, "Report template not found")
+        if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+            raise HTTPException(404, "Project not found")
+    if curated and auto_curate:
+        librarian.try_auto_curate_project(project_id, _read_dispatch_config())
     with db.get_conn() as conn:
         tpl = conn.execute(
             "SELECT id, name, content FROM report_templates WHERE id=?",
@@ -1489,16 +1583,36 @@ def export_template_report(template_id: str, project_id: str):
             "ORDER BY created_at ASC, id ASC",
             (project_id,),
         ).fetchall()
+        curations = reporting.load_project_curations(conn, project_id) if curated else {}
+        active_ids = {r["id"] for r in finding_rows}
         bundles = []
         for frow in finding_rows:
-            ctx = reporting.load_finding_context(conn, project_id, frow["id"], include_report_context=True)
+            if curated and curations:
+                eff_canon = reporting.get_effective_canonical_id(
+                    conn,
+                    project_id,
+                    frow["id"],
+                    curations=curations,
+                    active_ids=active_ids,
+                )
+                if eff_canon is not None:
+                    continue
+            ctx = reporting.load_finding_context(
+                conn,
+                project_id,
+                frow["id"],
+                include_report_context=True,
+                include_curated_duplicates=curated,
+            )
             draft = reporting.get_cached_model_report(conn, project_id, frow["id"]) or reporting.compose_template_report(ctx)
+            shot_fids = [frow["id"], *(d["id"] for d in ctx.get("consolidated_duplicates") or [])]
+            placeholders = ",".join("?" for _ in shot_fids)
             shots = [
                 dict(s)
                 for s in conn.execute(
-                    "SELECT filename, mime_type, content FROM vulnerability_evidence "
-                    "WHERE project_id=? AND finding_id=? ORDER BY created_at ASC, id ASC",
-                    (project_id, frow["id"]),
+                    f"SELECT filename, mime_type, content FROM vulnerability_evidence "
+                    f"WHERE project_id=? AND finding_id IN ({placeholders}) ORDER BY created_at ASC, id ASC",
+                    (project_id, *shot_fids),
                 ).fetchall()
             ]
             bundles.append((ctx, draft, shots))
@@ -1689,11 +1803,13 @@ def project_results(project_id: str):
 
 
 @report_router.get("/projects/{project_id}/report")
-def project_report(project_id: str):
+def project_report(project_id: str, curated: bool = True, auto_curate: bool = False):
     """Generate a complete Markdown report of the project's findings and facts."""
+    if curated and auto_curate:
+        librarian.try_auto_curate_project(project_id, _read_dispatch_config())
     result, facts = _project_results(project_id)
     with db.get_conn() as conn:
-        content = reporting.render_project_markdown_report(conn, result, facts)
+        content = reporting.render_project_markdown_report(conn, result, facts, curated=curated)
     return PlainTextResponse(
         content,
         media_type="text/markdown",

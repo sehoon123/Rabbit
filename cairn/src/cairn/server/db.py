@@ -59,6 +59,19 @@ CREATE TABLE IF NOT EXISTS vulnerability_reports (
     PRIMARY KEY (project_id, finding_id),
     FOREIGN KEY (finding_id, project_id) REFERENCES findings(id, project_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS finding_curations (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    finding_id TEXT NOT NULL,
+    canonical_finding_id TEXT,
+    evidence_status TEXT NOT NULL DEFAULT 'unverified'
+        CHECK(evidence_status IN ('verified','partial','unverified','contradicted')),
+    rationale TEXT,
+    model TEXT,
+    findings_fingerprint TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, finding_id),
+    FOREIGN KEY (finding_id, project_id) REFERENCES findings(id, project_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS vulnerability_evidence (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -203,6 +216,7 @@ CREATE INDEX IF NOT EXISTS idx_hints_project ON hints(project_id);
 CREATE INDEX IF NOT EXISTS idx_executions_project_kind_status ON executions(project_id, kind, status);
 CREATE INDEX IF NOT EXISTS idx_artifacts_project ON artifacts(project_id);
 CREATE INDEX IF NOT EXISTS idx_vuln_evidence_finding ON vulnerability_evidence(project_id, finding_id);
+CREATE INDEX IF NOT EXISTS idx_finding_curations_canonical ON finding_curations(project_id, canonical_finding_id);
 CREATE INDEX IF NOT EXISTS idx_export_records_created ON export_records(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_report_templates_active ON report_templates(is_active, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_step_execution ON executions(project_id, step_id)

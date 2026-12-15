@@ -565,12 +565,109 @@ def _extract_evidence_highlights(context: dict[str, Any]) -> list[str]:
     return highlights[:10]
 
 
+def load_project_curations(
+    conn: sqlite3.Connection,
+    project_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Return persisted ``finding_curations`` rows keyed by finding_id (empty if uncurated)."""
+    try:
+        rows = conn.execute(
+            "SELECT finding_id, canonical_finding_id, evidence_status, rationale, model, "
+            "findings_fingerprint, updated_at "
+            "FROM finding_curations WHERE project_id=? ORDER BY finding_id ASC",
+            (project_id,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {row["finding_id"]: dict(row) for row in rows}
+
+
+def get_effective_canonical_id(
+    conn: sqlite3.Connection,
+    project_id: str,
+    finding_id: str,
+    *,
+    curations: dict[str, dict[str, Any]] | None = None,
+    active_ids: set[str] | None = None,
+) -> str | None:
+    """Return canonical finding ID only if it points to another active root finding."""
+    cur_map = curations if curations is not None else load_project_curations(conn, project_id)
+    entry = cur_map.get(finding_id)
+    if not entry:
+        return None
+    canon = entry.get("canonical_finding_id")
+    if not canon or canon == finding_id:
+        return None
+    if active_ids is None:
+        active_ids = {
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM findings WHERE project_id=? AND COALESCE(review_status, 'confirmed') != 'ignored'",
+                (project_id,),
+            ).fetchall()
+        }
+    if canon not in active_ids:
+        return None
+    # Defense-in-depth: never fold under a target that is itself folded under
+    # another active finding (prevents a 2-hop chain or cycle from hiding rows).
+    canon_entry = cur_map.get(canon)
+    canon_parent = canon_entry.get("canonical_finding_id") if canon_entry else None
+    if canon_parent and canon_parent != canon and canon_parent in active_ids:
+        return None
+    return canon
+
+
+def _duplicate_corroborating_text(
+    dup: dict[str, Any],
+    primary_finding: dict[str, Any],
+    *,
+    primary_expanded_desc: str = "",
+) -> str:
+    """Return verbatim corroborating text from a folded duplicate if distinct from the primary."""
+    primary_texts = {
+        (primary_finding.get("verification_detail") or "").strip(),
+        (primary_finding.get("description") or "").strip(),
+        (primary_expanded_desc or "").strip(),
+    } - {""}
+    parts: list[str] = []
+    for field in ("verification_detail", "description"):
+        candidate = (dup.get(field) or "").strip()
+        if not candidate or candidate in primary_texts:
+            continue
+        if any(candidate in existing for existing in parts):
+            continue
+        parts = [existing for existing in parts if existing not in candidate]
+        parts.append(candidate)
+    return " — ".join(parts)
+
+
+def load_absorbed_duplicate_ids(
+    conn: sqlite3.Connection,
+    project_id: str,
+    canonical_finding_id: str,
+) -> list[str]:
+    """Return non-ignored finding IDs folded under ``canonical_finding_id``."""
+    try:
+        rows = conn.execute(
+            "SELECT fc.finding_id FROM finding_curations fc "
+            "JOIN findings f ON f.project_id = fc.project_id AND f.id = fc.finding_id "
+            "WHERE fc.project_id=? AND fc.canonical_finding_id=? AND fc.finding_id != ? "
+            "AND COALESCE(f.review_status, 'confirmed') != 'ignored' "
+            "ORDER BY f.created_at ASC, fc.finding_id ASC",
+            (project_id, canonical_finding_id, canonical_finding_id),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [row["finding_id"] for row in rows]
+
+
 def load_finding_context(
     conn: sqlite3.Connection,
     project_id: str,
     finding_id: str,
     *,
     include_report_context: bool = True,
+    include_curated_duplicates: bool = True,
 ) -> dict[str, Any]:
     finding_row = resolve_finding_row(conn, finding_id, project_id=project_id)
     finding = dict(finding_row)
@@ -660,6 +757,95 @@ def load_finding_context(
         sibling_findings = []
         screenshots = []
 
+    project_curations = load_project_curations(conn, resolved_project_id)
+    curation_row = project_curations.get(resolved_finding_id)
+    active_ids: set[str] | None = None
+    if project_curations and review_status != "ignored":
+        active_ids = {
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM findings WHERE project_id=? AND COALESCE(review_status, 'confirmed') != 'ignored'",
+                (resolved_project_id,),
+            ).fetchall()
+        }
+    effective_canonical = (
+        get_effective_canonical_id(
+            conn,
+            resolved_project_id,
+            resolved_finding_id,
+            curations=project_curations,
+            active_ids=active_ids,
+        )
+        if review_status != "ignored"
+        else None
+    )
+    curation = (
+        {
+            **curation_row,
+            "canonical_finding_id": effective_canonical,
+        }
+        if curation_row is not None
+        else None
+    )
+
+    consolidated_duplicates: list[dict[str, Any]] = []
+    if include_curated_duplicates and review_status != "ignored" and effective_canonical is None and project_curations:
+        dup_ids = [
+            dup_id
+            for dup_id in load_absorbed_duplicate_ids(conn, resolved_project_id, resolved_finding_id)
+            if get_effective_canonical_id(
+                conn,
+                resolved_project_id,
+                dup_id,
+                curations=project_curations,
+                active_ids=active_ids,
+            )
+            == resolved_finding_id
+        ]
+        seen_art_ids = {a["id"] for a in artifacts}
+        seen_cap_ids = {c["id"] for c in capabilities}
+        seen_shot_ids = {s["id"] for s in screenshots}
+        for dup_id in dup_ids:
+            try:
+                dup_ctx = load_finding_context(
+                    conn,
+                    resolved_project_id,
+                    dup_id,
+                    include_report_context=include_report_context,
+                    include_curated_duplicates=False,
+                )
+            except HTTPException:
+                continue
+            dup_f = dup_ctx["finding"]
+            dup_cur = dup_ctx.get("curation") or {}
+            for art in dup_ctx["artifacts"]:
+                if art["id"] not in seen_art_ids:
+                    seen_art_ids.add(art["id"])
+                    artifacts.append(art)
+            for cap in dup_ctx["capabilities"]:
+                if cap["id"] not in seen_cap_ids:
+                    seen_cap_ids.add(cap["id"])
+                    capabilities.append(cap)
+            for shot in dup_ctx["screenshots"]:
+                if shot["id"] not in seen_shot_ids:
+                    seen_shot_ids.add(shot["id"])
+                    screenshots.append(shot)
+            consolidated_duplicates.append({
+                "id": dup_f["id"],
+                "title": dup_f.get("title") or dup_f["id"],
+                "severity": (dup_f.get("severity") or "info").lower(),
+                "location": dup_f.get("location"),
+                "verification": dup_f.get("verification"),
+                "verification_detail": dup_f.get("verification_detail"),
+                "step_id": dup_ctx["source_step_id"],
+                "fact_id": dup_f.get("fact_id"),
+                "worker": dup_ctx["source_worker"],
+                "description": dup_ctx["expanded_finding_description"] or dup_f.get("description") or "",
+                "evidence_status": dup_cur.get("evidence_status"),
+                "rationale": dup_cur.get("rationale"),
+                "evidence_fingerprint": dup_ctx["evidence_fingerprint"],
+            })
+
     fingerprint_material = json.dumps(
         {
             "finding": {
@@ -680,6 +866,10 @@ def load_finding_context(
             "artifacts": [(a["id"], a["sha256"]) for a in artifacts],
             "capabilities": [c["id"] for c in capabilities],
             "upstream_capabilities": [c["id"] for c in upstream_capabilities],
+            "consolidated_duplicates": [
+                (d["id"], d.get("verification"), d.get("evidence_status"), d.get("evidence_fingerprint"))
+                for d in consolidated_duplicates
+            ],
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -706,17 +896,32 @@ def load_finding_context(
         "upstream_capabilities": upstream_capabilities,
         "sibling_findings": sibling_findings,
         "screenshots": screenshots,
+        "curation": curation,
+        "consolidated_duplicates": consolidated_duplicates,
         "evidence_fingerprint": evidence_fingerprint,
     }
     context["attack_surface"] = _extract_attack_surface(context)
     context["proof_packets"] = _extract_proof_packets(context)
     context["evidence_highlights"] = _extract_evidence_highlights(context)
+    if consolidated_duplicates:
+        seen_hl = set(context["evidence_highlights"])
+        for dup in consolidated_duplicates:
+            detail = _duplicate_corroborating_text(
+                dup, finding, primary_expanded_desc=expanded_finding_desc
+            )
+            if detail:
+                line = f"[{dup['id']}] {' '.join(detail.split())[:300]}"
+                if line not in seen_hl and len(context["evidence_highlights"]) < 12:
+                    seen_hl.add(line)
+                    context["evidence_highlights"].append(line)
     return context
 
 
 def serialize_vulnerability_item(context: dict[str, Any]) -> dict[str, Any]:
     finding = context["finding"]
     review_status = finding["review_status"]
+    curation = context.get("curation") or {}
+    consolidated = context.get("consolidated_duplicates") or []
     return {
         "id": make_vulnerability_id(context["project_id"], finding["id"]),
         "finding_id": finding["id"],
@@ -732,6 +937,11 @@ def serialize_vulnerability_item(context: dict[str, Any]) -> dict[str, Any]:
         "discovered_at": finding.get("created_at"),
         "status": review_status,
         "review_status": review_status,
+        "canonical_finding_id": curation.get("canonical_finding_id"),
+        "evidence_status": curation.get("evidence_status"),
+        "curation_rationale": curation.get("rationale"),
+        "duplicate_finding_ids": [d["id"] for d in consolidated],
+        "duplicate_count": len(consolidated),
         "source_step_id": context["source_step_id"],
         "source_worker": context["source_worker"],
         "evidence": context["evidence_highlights"],
@@ -1300,6 +1510,19 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
             for sf in context["sibling_findings"][:15]
         ],
         "attached_screenshots": [s["filename"] for s in context["screenshots"]],
+        "consolidated_duplicate_findings": [
+            {
+                "id": d["id"],
+                "title": d["title"],
+                "location": d.get("location"),
+                "verification": d.get("verification"),
+                "verification_detail": _slice_head_tail(d.get("verification_detail") or "", 1500),
+                "description": _slice_head_tail(d.get("description") or "", 2000),
+                "step_id": d.get("step_id"),
+                "fact_id": d.get("fact_id"),
+            }
+            for d in context.get("consolidated_duplicates", [])[:8]
+        ],
     }
     return (
         "Compose a thorough, strictly evidence-grounded technical vulnerability report JSON object "
@@ -1470,7 +1693,11 @@ def _invoke_model_provider(config: ModelProviderConfig, system_prompt: str, user
     return _extract_llm_response_text(config.provider_api, body)
 
 
-def _parse_model_report_json(raw_text: str) -> dict[str, Any]:
+def _parse_model_report_json(
+    raw_text: str,
+    *,
+    preferred_keys: tuple[str, ...] = ("executive_summary", "vulnerability_proof"),
+) -> dict[str, Any]:
     cleaned = _THINK_BLOCK_RE.sub("", raw_text or "").strip()
     if not cleaned:
         raise ReportModelError("Report model returned an empty draft", status_code=502)
@@ -1481,31 +1708,41 @@ def _parse_model_report_json(raw_text: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
-    # Try fenced JSON blocks (newest first).
+    # Try fenced JSON blocks (newest first), preferring blocks with expected keys.
+    fenced_fallback: dict[str, Any] | None = None
     for lang, block in reversed(_CODE_FENCE_RE.findall(cleaned)):
         if lang.lower() in {"", "json"}:
             try:
                 obj = json.loads(block.strip())
                 if isinstance(obj, dict):
-                    return obj
+                    if not preferred_keys or any(key in obj for key in preferred_keys):
+                        return obj
+                    if fenced_fallback is None:
+                        fenced_fallback = obj
             except json.JSONDecodeError:
                 continue
 
-    # Fallback: scan balanced top-level JSON objects from the end.
+    # Fallback: scan balanced top-level JSON objects from the end, preferring
+    # objects containing expected schema keys (and otherwise the widest dict).
     decoder = json.JSONDecoder()
     fallback_obj: dict[str, Any] | None = None
+    fallback_span = -1
     for idx in range(len(cleaned) - 1, -1, -1):
         if cleaned[idx] != "{":
             continue
         try:
-            obj, _ = decoder.raw_decode(cleaned, idx)
+            obj, end = decoder.raw_decode(cleaned, idx)
             if isinstance(obj, dict):
-                if "executive_summary" in obj or "vulnerability_proof" in obj:
+                if preferred_keys and any(key in obj for key in preferred_keys):
                     return obj
-                if fallback_obj is None:
+                span = end - idx
+                if span > fallback_span:
                     fallback_obj = obj
+                    fallback_span = span
         except json.JSONDecodeError:
             continue
+    if fenced_fallback is not None:
+        return fenced_fallback
     if fallback_obj is not None:
         return fallback_obj
     raise ReportModelError("Report model did not return a valid JSON report draft", status_code=502)
@@ -1741,11 +1978,33 @@ def render_vulnerabilities_markdown(
         ])
         if report.get("composer_source") == "model":
             lines.append(f"- **Report Source**: Model ({report.get('composer_model') or 'configured'})")
+        if ctx.get("curation") and ctx["curation"].get("evidence_status"):
+            ev_line = f"- **Evidence Audit**: {ctx['curation']['evidence_status']}"
+            if ctx["curation"].get("rationale"):
+                ev_line += f" — {ctx['curation']['rationale']}"
+            lines.append(ev_line)
+        if ctx.get("consolidated_duplicates"):
+            dup_refs = ", ".join(f"`{d['id']}`" for d in ctx["consolidated_duplicates"])
+            lines.append(f"- **Consolidated Duplicates**: {dup_refs}")
         if report.get("attack_surface"):
             lines.append(f"- **Attack Surface**: {', '.join(f'`{s}`' for s in report['attack_surface'])}")
 
         lines.extend(["", "### Executive Summary", "", report.get("executive_summary") or ""])
         lines.extend(["", "### Vulnerability Proof", "", report.get("vulnerability_proof") or ""])
+
+        if ctx.get("consolidated_duplicates"):
+            extra_proofs = []
+            for d in ctx["consolidated_duplicates"]:
+                corr = _duplicate_corroborating_text(
+                    d, f, primary_expanded_desc=ctx.get("expanded_finding_description") or ""
+                )
+                if corr:
+                    formatted_corr = "\n  ".join(corr.splitlines())
+                    extra_proofs.append(
+                        f"- `{d['id']}` ({d.get('step_id') or '-'} / {d.get('fact_id') or '-'}): {formatted_corr}"
+                    )
+            if extra_proofs:
+                lines.extend(["", "### Corroborating Evidence", "", *extra_proofs])
 
         if report.get("exploit_script"):
             fence_lang, clean_code = _split_script_fence(report["exploit_script"])
@@ -1832,6 +2091,8 @@ def render_project_markdown_report(
     conn: sqlite3.Connection,
     project_results: dict[str, Any],
     facts: list[dict[str, Any]],
+    *,
+    curated: bool = True,
 ) -> str:
     project = project_results["project"]
     project_id = project["id"]
@@ -1847,13 +2108,31 @@ def render_project_markdown_report(
 
     # Load all structured findings with full context + cached model drafts
     finding_rows = conn.execute(
-        "SELECT id FROM findings WHERE project_id=? ORDER BY created_at ASC, id ASC",
+        "SELECT id, COALESCE(review_status, 'confirmed') AS review_status "
+        "FROM findings WHERE project_id=? ORDER BY created_at ASC, id ASC",
         (project_id,),
     ).fetchall()
+    curations = load_project_curations(conn, project_id) if curated else {}
+    active_ids = {r["id"] for r in finding_rows if r["review_status"] != "ignored"}
     confirmed_bundles: list[tuple[dict[str, Any], dict[str, Any]]] = []
     ignored_titles: list[str] = []
     for row in finding_rows:
-        ctx = load_finding_context(conn, project_id, row["id"])
+        if curated and row["review_status"] != "ignored":
+            eff_canon = get_effective_canonical_id(
+                conn,
+                project_id,
+                row["id"],
+                curations=curations,
+                active_ids=active_ids,
+            )
+            if eff_canon is not None:
+                continue
+        ctx = load_finding_context(
+            conn,
+            project_id,
+            row["id"],
+            include_curated_duplicates=curated,
+        )
         if ctx["finding"]["review_status"] == "ignored":
             ignored_titles.append(f"[{ctx['finding']['severity']}] {ctx['finding']['title']} (`{row['id']}`)")
             continue
@@ -1886,8 +2165,30 @@ def render_project_markdown_report(
                 lines.append(f"- **Target**: `{f['location']}`")
             if f.get("verification"):
                 lines.append(f"- **Verification**: {f['verification']}")
+            curation = ctx.get("curation") or {}
+            if curation.get("evidence_status"):
+                ev_line = f"- **Evidence Audit**: {curation['evidence_status']}"
+                if curation.get("rationale"):
+                    ev_line += f" — {curation['rationale']}"
+                lines.append(ev_line)
+            if ctx.get("consolidated_duplicates"):
+                dup_refs = ", ".join(f"`{d['id']}`" for d in ctx["consolidated_duplicates"])
+                lines.append(f"- **Consolidated Duplicates**: {dup_refs}")
             lines.append("")
             lines.append(report.get("vulnerability_proof") or ctx["expanded_finding_description"])
+            if ctx.get("consolidated_duplicates"):
+                extra_proofs = []
+                for d in ctx["consolidated_duplicates"]:
+                    corr = _duplicate_corroborating_text(
+                        d, f, primary_expanded_desc=ctx.get("expanded_finding_description") or ""
+                    )
+                    if corr:
+                        formatted_corr = "\n  ".join(corr.splitlines())
+                        extra_proofs.append(
+                            f"- `{d['id']}` ({d.get('step_id') or '-'} / {d.get('fact_id') or '-'}): {formatted_corr}"
+                        )
+                if extra_proofs:
+                    lines.extend(["", "**Corroborating Evidence**:", *extra_proofs])
             if report.get("exploit_script"):
                 fence_lang, clean_code = _split_script_fence(report["exploit_script"])
                 if clean_code:
@@ -2427,7 +2728,15 @@ def render_client_docx_report(
             meta_bits.append(f"Step: {ctx['source_step_id']}")
         if f.get("fact_id"):
             meta_bits.append(f"Fact: {f['fact_id']}")
+        curation = ctx.get("curation") or {}
+        if curation.get("evidence_status"):
+            meta_bits.append(f"Evidence Audit: {curation['evidence_status']}")
+        if ctx.get("consolidated_duplicates"):
+            dup_ids_str = ", ".join(d["id"] for d in ctx["consolidated_duplicates"])
+            meta_bits.append(f"Consolidated Duplicates: {dup_ids_str}")
         elements.append(_docx_paragraph(" | ".join(meta_bits), font_size_half_pt=18, color="4B5563"))
+        if curation.get("rationale"):
+            elements.append(_docx_paragraph(f"Audit Note: {curation['rationale']}", font_size_half_pt=18, color="374151"))
 
         for heading, body_text in (
             ("Executive Summary", report.get("executive_summary")),
@@ -2438,6 +2747,30 @@ def render_client_docx_report(
             if body_text:
                 elements.append(_docx_paragraph(heading, bold=True, font_size_half_pt=21, color="1F2937", space_before=100, space_after=40))
                 elements.append(_docx_paragraph(str(body_text), font_size_half_pt=20))
+
+        if ctx.get("consolidated_duplicates"):
+            extra_proofs = []
+            for d in ctx["consolidated_duplicates"]:
+                corr = _duplicate_corroborating_text(
+                    d, f, primary_expanded_desc=ctx.get("expanded_finding_description") or ""
+                )
+                if corr:
+                    extra_proofs.append(
+                        f"• {d['id']} ({d.get('step_id') or '-'} / {d.get('fact_id') or '-'}): {corr}"
+                    )
+            if extra_proofs:
+                elements.append(
+                    _docx_paragraph(
+                        "Corroborating Evidence",
+                        bold=True,
+                        font_size_half_pt=21,
+                        color="1F2937",
+                        space_before=100,
+                        space_after=40,
+                    )
+                )
+                for proof_line in extra_proofs:
+                    elements.append(_docx_paragraph(proof_line, font_size_half_pt=19))
 
         if report.get("exploit_script"):
             clean_code = _strip_script_fences(report["exploit_script"])
