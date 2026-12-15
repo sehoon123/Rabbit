@@ -5,6 +5,7 @@ import codecs
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
+import re
 import threading
 import time
 from typing import Any, Protocol, runtime_checkable
@@ -17,6 +18,98 @@ LOG = logging.getLogger(__name__)
 EXEC_KILL_JOIN_TIMEOUT_SECONDS = 5.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 WATCHDOG_POLL_INTERVAL_SECONDS = 5.0
+_TRANSIENT_STREAM_EVENT_RE = re.compile(
+    r'^\s*\{\s*"type"\s*:\s*"(?:message_update|tool_execution_update)"\s*(?:,|\})'
+)
+_STREAM_LINE_DECIDE_CHARS = 96
+
+
+class StdoutStreamBuffer:
+    """Line-oriented stdout accumulator that drops high-volume transient JSONL delta events.
+
+    Pi ``--mode json`` emits a cumulative ``message_update`` or ``tool_execution_update``
+    JSON line on every streamed token/tool chunk, causing O(N^2) memory blowup (hundreds
+    of megabytes per long worker) even though no consumer reads those intermediate deltas.
+    Dropping them inline while streaming keeps dispatcher RAM bounded without losing any
+    session, tool-completion, final assistant response, or plain-text stdout.
+    """
+
+    _DECIDING = 0
+    _KEEPING = 1
+    _DROPPING = 2
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._kept: list[str] = []
+        self._pending = ""
+        self._state = self._DECIDING
+        self._dropped_lines = 0
+        self._dropped_chars = 0
+
+    @property
+    def dropped_lines(self) -> int:
+        with self._lock:
+            return self._dropped_lines
+
+    @property
+    def dropped_chars(self) -> int:
+        with self._lock:
+            return self._dropped_chars
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            pos = 0
+            n = len(chunk)
+            while pos < n:
+                nl = chunk.find("\n", pos)
+                if nl == -1:
+                    seg = chunk[pos:]
+                    if self._state == self._KEEPING:
+                        self._kept.append(seg)
+                    elif self._state == self._DROPPING:
+                        self._dropped_chars += len(seg)
+                    else:
+                        self._pending += seg
+                        if len(self._pending) >= _STREAM_LINE_DECIDE_CHARS:
+                            if _TRANSIENT_STREAM_EVENT_RE.match(self._pending):
+                                self._dropped_chars += len(self._pending)
+                                self._pending = ""
+                                self._state = self._DROPPING
+                            else:
+                                self._kept.append(self._pending)
+                                self._pending = ""
+                                self._state = self._KEEPING
+                    break
+
+                seg = chunk[pos : nl + 1]
+                pos = nl + 1
+                if self._state == self._KEEPING:
+                    self._kept.append(seg)
+                elif self._state == self._DROPPING:
+                    self._dropped_chars += len(seg)
+                    self._dropped_lines += 1
+                else:
+                    line = self._pending + seg
+                    self._pending = ""
+                    if _TRANSIENT_STREAM_EVENT_RE.match(line):
+                        self._dropped_chars += len(line)
+                        self._dropped_lines += 1
+                    else:
+                        self._kept.append(line)
+                self._state = self._DECIDING
+
+    def snapshot(self) -> tuple[str, int, int]:
+        with self._lock:
+            text = "".join(self._kept)
+            if self._state == self._DECIDING and self._pending:
+                if not _TRANSIENT_STREAM_EVENT_RE.match(self._pending):
+                    text += self._pending
+            return text, self._dropped_lines, self._dropped_chars
+
+    def getvalue(self) -> str:
+        return self.snapshot()[0]
 
 
 @dataclass(slots=True)
@@ -64,7 +157,7 @@ class ManagedProcess:
         self._exec_tag = uuid.uuid4().hex
         self._stream: Any | None = None
         self._reader: threading.Thread | None = None
-        self._stdout: list[str] = []
+        self._stdout_buf = StdoutStreamBuffer()
         self._stderr: list[str] = []
         self._returncode: int | None = None
         self._timed_out = False
@@ -163,9 +256,17 @@ class ManagedProcess:
                 )
         if self._read_error and not self._stderr:
             self._stderr.append(self._read_error)
+        stdout_text, dropped_lines, dropped_chars = self._stdout_buf.snapshot()
+        if dropped_chars >= 1_000_000:
+            LOG.info(
+                "dropped transient stream deltas exec_id=%s lines=%d dropped_mb=%.1f",
+                self._exec_id,
+                dropped_lines,
+                dropped_chars / (1024 * 1024),
+            )
         return ProcessResult(
             returncode=self._returncode if self._returncode is not None else 1,
-            stdout="".join(self._stdout),
+            stdout=stdout_text,
             stderr="".join(self._stderr),
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
@@ -241,13 +342,13 @@ class ManagedProcess:
                 stdout, stderr = self._split_chunk(chunk, stdout_decoder, stderr_decoder)
                 if stdout:
                     self._last_activity_ts = time.monotonic()
-                    self._stdout.append(stdout)
+                    self._stdout_buf.feed(stdout)
                 if stderr:
                     self._last_activity_ts = time.monotonic()
                     self._stderr.append(stderr)
             stdout_tail = stdout_decoder.decode(b"", final=True)
             if stdout_tail:
-                self._stdout.append(stdout_tail)
+                self._stdout_buf.feed(stdout_tail)
             stderr_tail = stderr_decoder.decode(b"", final=True)
             if stderr_tail:
                 self._stderr.append(stderr_tail)

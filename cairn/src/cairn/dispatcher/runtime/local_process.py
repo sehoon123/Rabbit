@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
-from cairn.dispatcher.runtime.process import ProcessResult
+from cairn.dispatcher.runtime.process import ProcessResult, StdoutStreamBuffer
 
 LOG = logging.getLogger(__name__)
 
@@ -56,7 +56,7 @@ class LocalProcess:
         self._term_grace = max(1.0, float(term_grace_seconds))
         self._process: subprocess.Popen[str] | None = None
         self._pgid: int | None = None
-        self._stdout_chunks: list[str] = []
+        self._stdout_buf = StdoutStreamBuffer()
         self._stderr_chunks: list[str] = []
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
@@ -108,7 +108,7 @@ class LocalProcess:
             except OSError:
                 self._pgid = self._process.pid
         self._stdout_thread = threading.Thread(
-            target=self._drain, args=(self._process.stdout, self._stdout_chunks), daemon=True
+            target=self._drain, args=(self._process.stdout, self._stdout_buf), daemon=True
         )
         self._stderr_thread = threading.Thread(
             target=self._drain, args=(self._process.stderr, self._stderr_chunks), daemon=True
@@ -187,9 +187,17 @@ class LocalProcess:
         returncode = self._process.returncode
         if returncode is None:
             returncode = 137 if self._timed_out else 1
+        stdout_text, dropped_lines, dropped_chars = self._stdout_buf.snapshot()
+        if dropped_chars >= 1_000_000:
+            LOG.info(
+                "dropped transient stream deltas pgid=%s lines=%d dropped_mb=%.1f",
+                self._pgid,
+                dropped_lines,
+                dropped_chars / (1024 * 1024),
+            )
         return ProcessResult(
             returncode=returncode,
-            stdout="".join(self._stdout_chunks),
+            stdout=stdout_text,
             stderr="".join(self._stderr_chunks),
             timed_out=self._timed_out,
             cancelled=self._cancel_reason is not None,
@@ -305,7 +313,7 @@ class LocalProcess:
             return ()
         return tuple(sorted(entries))
 
-    def _drain(self, pipe, sink: list[str]) -> None:
+    def _drain(self, pipe, sink: StdoutStreamBuffer | list[str]) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
             while True:
@@ -315,10 +323,16 @@ class LocalProcess:
                 self._last_activity_ts = time.monotonic()
                 chunk = decoder.decode(data)
                 if chunk:
-                    sink.append(chunk)
+                    if isinstance(sink, StdoutStreamBuffer):
+                        sink.feed(chunk)
+                    else:
+                        sink.append(chunk)
             tail = decoder.decode(b"", final=True)
             if tail:
-                sink.append(tail)
+                if isinstance(sink, StdoutStreamBuffer):
+                    sink.feed(tail)
+                else:
+                    sink.append(tail)
         except (ValueError, OSError):
             pass
         finally:

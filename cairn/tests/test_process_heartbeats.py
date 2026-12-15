@@ -442,3 +442,143 @@ def test_local_process_reaps_residual_group_safely(monkeypatch, tmp_path) -> Non
     assert proc._reap_residual_group() is True
     assert (4242, local_process_module.signal.SIGTERM) in signals_sent
     assert (4242, sigkill) in signals_sent
+
+
+def test_stdout_stream_buffer_drops_pi_deltas_across_chunks_and_preserves_needed_events() -> None:
+    import json
+    import threading
+    from cairn.dispatcher.runtime.process import StdoutStreamBuffer
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    session_line = json.dumps({"type": "session", "id": "sess-oom-1"}) + "\n"
+    huge_delta = json.dumps({"type": "message_update", "message": {"text": "X" * 200_000}}) + "\n"
+    tool_delta = '  { "type" : "tool_execution_update" , "partialResult": "' + ("Y" * 50_000) + '"}\r\n'
+    large_kept = json.dumps({"type": "tool_execution_end", "toolName": "bash", "result": "K" * 80_000}) + "\n"
+    final_msg = json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "stop",
+            "content": [{"type": "text", "text": '{"accepted": true, "data": {"description": "TOKEN_RAW_123"}}'}],
+        },
+    }) + "\n"
+    truncated_delta_no_nl = '{"type":"message_update","partial":"cut-off'
+
+    # Feed in awkward small chunks that split right through JSON keys, delimiters, CRLF, and >64KB kept lines.
+    stream = session_line + huge_delta + tool_delta + large_kept + final_msg + truncated_delta_no_nl
+    for step in (7, 13, 19, 65536):
+        b = StdoutStreamBuffer()
+        for i in range(0, len(stream), step):
+            b.feed(stream[i : i + step])
+        out = b.getvalue()
+        assert "message_update" not in out
+        assert "tool_execution_update" not in out
+        assert b.dropped_lines == 2
+        assert b.dropped_chars >= 250_000
+        assert ("K" * 80_000) in out
+        assert len(out) < 85_000
+        driver = PiDriver(local=False)
+        assert driver.extract_session(None, out, "") == "sess-oom-1"
+        assert "TOKEN_RAW_123" in driver.extract_response_text(out, "")
+
+    # Plain non-JSON stdout without trailing newline is preserved verbatim.
+    plain = StdoutStreamBuffer()
+    plain.feed('{"accepted": true}')
+    assert plain.getvalue() == '{"accepted": true}'
+
+    # Concurrent feed() + getvalue()/snapshot() must never duplicate prefixes or corrupt JSONL lines.
+    race_buf = StdoutStreamBuffer()
+    kept_line = '{"type":"message_end","payload":"' + ("Q" * 150) + '"}\n'
+    done = threading.Event()
+
+    def _writer() -> None:
+        for _ in range(200):
+            for i in range(0, len(kept_line), 32):
+                race_buf.feed(kept_line[i : i + 32])
+        done.set()
+
+    t = threading.Thread(target=_writer)
+    t.start()
+    while not done.is_set():
+        snap = race_buf.getvalue()
+        # Every completed line in any mid-flight snapshot must match kept_line verbatim.
+        for ln in snap.splitlines(keepends=True):
+            if ln.endswith("\n"):
+                assert ln == kept_line
+    t.join()
+    assert race_buf.getvalue().count(kept_line) == 200
+
+
+def test_managed_and_local_process_drop_deltas_while_keeping_watchdog_alive(
+    monkeypatch, tmp_path,
+) -> None:
+    import json
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    monkeypatch.setattr(process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(local_process_module, "WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
+
+    # 1) ManagedProcess: streaming message_update chunks keep no_progress watchdog alive
+    #    while keeping final result.stdout tiny and parseable by PiDriver.
+    class _DeltaStreamApi:
+        def exec_create(self, *args, **kwargs):
+            return {"Id": "exec-delta"}
+
+        def exec_start(self, *args, **kwargs):
+            yield (b'{"type":"session","id":"sess-ctr"}\n', None)
+            delta = ('{"type":"message_update","msg":"' + ("Z" * 100_000) + '"}\n').encode("utf-8")
+            for _ in range(6):
+                yield (delta, None)
+                time.sleep(0.025)
+            end = (
+                json.dumps({
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "CTR_OK"}],
+                    },
+                })
+                + "\n"
+            ).encode("utf-8")
+            yield (end, None)
+
+        def exec_inspect(self, exec_id):
+            return {"Running": False, "ExitCode": 0}
+
+    container = SimpleNamespace(id="ctr-delta", name="ctr-delta", client=SimpleNamespace(api=_DeltaStreamApi()))
+    mproc = ManagedProcess(container, ["pi"], {}, no_progress_seconds=0.08)
+    mproc.start()
+    mres = mproc.communicate(timeout=5.0)
+    assert mres.returncode == 0
+    assert not mres.timed_out and not mres.no_progress
+    assert "message_update" not in mres.stdout
+    assert len(mres.stdout) < 1_000
+    assert PiDriver(local=False).extract_session(None, mres.stdout, "") == "sess-ctr"
+    assert PiDriver(local=False).extract_response_text(mres.stdout, "") == "CTR_OK"
+
+    # 2) LocalProcess: real subprocess streaming huge message_update lines keeps watchdog alive
+    #    and drops deltas from result.stdout.
+    script = (
+        "import json, time\n"
+        "print(json.dumps({'type': 'session', 'id': 'sess-loc'}), flush=True)\n"
+        "delta = json.dumps({'type': 'message_update', 'msg': 'A' * 50000})\n"
+        "for _ in range(6):\n"
+        "    print(delta, flush=True)\n"
+        "    time.sleep(0.025)\n"
+        "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'LOC_OK'}]}}), flush=True)\n"
+    )
+    lproc = LocalProcess(
+        [sys.executable, "-c", script],
+        cwd=str(tmp_path),
+        env=os.environ.copy(),
+        no_progress_seconds=0.08,
+    )
+    lproc.start()
+    lres = lproc.communicate(timeout=5.0)
+    assert lres.returncode == 0
+    assert not lres.timed_out and not lres.no_progress
+    assert "message_update" not in lres.stdout
+    assert len(lres.stdout) < 1_000
+    assert PiDriver(local=True).extract_session(None, lres.stdout, "") == "sess-loc"
+    assert PiDriver(local=True).extract_response_text(lres.stdout, "") == "LOC_OK"
