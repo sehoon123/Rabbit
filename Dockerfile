@@ -17,4 +17,10 @@ COPY --from=frontend /frontend-dist/ /cairn/src/cairn/server/static/
 COPY ./.rabbit /cairn/.rabbit
 RUN uv sync --frozen -i https://mirrors.aliyun.com/pypi/simple/
 
+# Record the source revision at build time for traceability
+# (overrides the inherited label from the uv base image):
+#   docker compose build --build-arg GIT_REVISION=$(git rev-parse HEAD)
+ARG GIT_REVISION=unknown
+LABEL org.opencontainers.image.revision="${GIT_REVISION}"
+
 ENV TZ=Asia/Shanghai
