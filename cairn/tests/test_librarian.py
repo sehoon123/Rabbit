@@ -756,3 +756,58 @@ def test_librarian_lossless_both_fields_and_empty_items_fail_closed(
     assert "q=1/0 -&gt; HTTP 500" in doc_xml or "q=1/0 -> HTTP 500" in doc_xml
     assert "admin:S3cr3tP@ss99" in doc_xml
     assert "FLAG{only_in_desc_42}" in doc_xml
+
+
+def test_librarian_prompt_budget_scales_for_large_projects_without_dropping_findings() -> None:
+    project = {"id": "proj_big", "title": "Large Pentest", "mode": "pentest"}
+
+    def _make_cards(n: int) -> list[dict]:
+        return [
+            {
+                "finding_id": f"v{i:03d}",
+                "kind": "security_vulnerability",
+                "severity": "high",
+                "title": f"Finding title {i}",
+                "location": f"https://target.example/api/v1/resource/{i}",
+                "verification": "confirmed",
+                "verification_detail": f"PROOF_{i}_" + ("A" * 1100),
+                "description": f"DESC_{i}_" + ("B" * 1100),
+                "fact_id": f"f{i:03d}",
+                "fact_kind": "observation",
+                "fact_test_result": "supported",
+                "fact_excerpt": f"FACT_{i}_" + ("C" * 1100),
+                "capabilities": [{"type": "exploit", "scope": f"host:{i}"}],
+                "artifact_excerpts": [
+                    {"id": f"art_{i}_1", "sha256": "deadbeef1234", "excerpt": "X" * 750},
+                    {"id": f"art_{i}_2", "sha256": "cafebabe5678", "excerpt": "Y" * 750},
+                    {"id": f"art_{i}_3", "sha256": "feedface9012", "excerpt": "Z" * 750},
+                ],
+                "_finding": {},
+                "_fact": {},
+            }
+            for i in range(1, n + 1)
+        ]
+
+    # Small project (5 findings): retains rich detail and up to 2 artifact excerpts.
+    small_prompt = librarian._build_user_prompt(project, _make_cards(5))
+    assert "art_1_1" in small_prompt and "art_1_2" in small_prompt
+    assert "art_1_3" not in small_prompt
+    assert "FACT_1_" in small_prompt
+
+    # Medium-large project (40 findings): stays compact (<= 55K chars) with all IDs + proofs preserved.
+    medium_prompt = librarian._build_user_prompt(project, _make_cards(40))
+    assert len(medium_prompt) <= 55_000
+    for i in range(1, 41):
+        assert f'"finding_id":"v{i:03d}"' in medium_prompt
+        assert f"PROOF_{i}_" in medium_prompt
+        assert f"DESC_{i}_" in medium_prompt
+    assert "art_1_1" in medium_prompt and "art_1_2" not in medium_prompt
+
+    # Very large project (100 findings): drops fact/artifact bloat while keeping all 100 IDs + proofs.
+    huge_prompt = librarian._build_user_prompt(project, _make_cards(100))
+    assert len(huge_prompt) <= 70_000
+    assert "artifact_excerpts" not in huge_prompt
+    assert "fact_excerpt" not in huge_prompt
+    for i in range(1, 101):
+        assert f'"finding_id":"v{i:03d}"' in huge_prompt
+        assert f"PROOF_{i}_" in huge_prompt

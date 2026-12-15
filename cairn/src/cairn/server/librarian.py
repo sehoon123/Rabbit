@@ -37,6 +37,7 @@ _EVIDENCE_RANK: dict[str, int] = {
 }
 
 _MAX_FIELD_CHARS = 1200
+_MAX_PROMPT_CHARS = 48_000
 
 _LOCKS_GUARD = threading.Lock()
 _PROJECT_LOCKS: dict[str, threading.Lock] = {}
@@ -323,10 +324,64 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
     )
     lang = reporting._detect_primary_language(sample_text)
     lang_hint = "Korean (keep technical terms/artifacts verbatim)" if lang == "ko" else "English"
-    clean_cards = [
-        {k: v for k, v in card.items() if not k.startswith("_")}
-        for card in cards
-    ]
+
+    count = max(1, len(cards))
+    # Dynamically scale per-card excerpts so small projects retain rich detail while
+    # large projects (30-100+ findings) stay compact and finish within LLM timeouts.
+    per_card_budget = min(3600, max(320, (_MAX_PROMPT_CHARS - count * 450) // count))
+    detail_limit = min(_MAX_FIELD_CHARS, max(140, per_card_budget * 35 // 100))
+    desc_limit = min(_MAX_FIELD_CHARS, max(140, per_card_budget * 35 // 100))
+    fact_limit = min(_MAX_FIELD_CHARS, per_card_budget * 15 // 100) if per_card_budget >= 700 else 0
+    if per_card_budget >= 1800:
+        max_artifacts, art_limit = 2, min(600, per_card_budget * 15 // 100)
+    elif per_card_budget >= 700:
+        max_artifacts, art_limit = 1, min(300, per_card_budget * 15 // 100)
+    else:
+        max_artifacts, art_limit = 0, 0
+
+    clean_cards: list[dict[str, Any]] = []
+    for card in cards:
+        item: dict[str, Any] = {
+            "finding_id": card["finding_id"],
+            "kind": card.get("kind") or "security_vulnerability",
+            "severity": card.get("severity") or "info",
+            "title": _truncate(card.get("title"), 200),
+            "location": _truncate(card.get("location"), 200),
+            "verification": card.get("verification") or "",
+        }
+        ver_detail = _truncate(card.get("verification_detail"), detail_limit)
+        if ver_detail:
+            item["verification_detail"] = ver_detail
+        desc = _truncate(card.get("description"), desc_limit)
+        if desc:
+            item["description"] = desc
+        if card.get("fact_id"):
+            item["fact_id"] = card["fact_id"]
+        if card.get("fact_kind"):
+            item["fact_kind"] = card["fact_kind"]
+        if card.get("fact_test_result"):
+            item["fact_test_result"] = card["fact_test_result"]
+        if fact_limit > 0:
+            fact_excerpt = _truncate(card.get("fact_excerpt"), fact_limit)
+            if fact_excerpt and fact_excerpt != desc:
+                item["fact_excerpt"] = fact_excerpt
+        caps = card.get("capabilities") or []
+        if caps:
+            item["capabilities"] = caps[:4]
+        if max_artifacts > 0:
+            arts = [
+                {
+                    "id": a["id"],
+                    "sha256": a["sha256"],
+                    "excerpt": _truncate(a.get("excerpt"), art_limit),
+                }
+                for a in (card.get("artifact_excerpts") or [])[:max_artifacts]
+                if a.get("excerpt")
+            ]
+            if arts:
+                item["artifact_excerpts"] = arts
+        clean_cards.append(item)
+
     payload = {
         "project": {
             "id": project["id"],
@@ -339,7 +394,7 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
     return (
         "Curate the following raw findings for deduplication and evidence grounding.\n"
         "Return strict JSON matching the schema in your instructions.\n\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
 
 
