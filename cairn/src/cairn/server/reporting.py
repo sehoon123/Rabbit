@@ -1315,7 +1315,7 @@ def resolve_model_provider_config(dispatch_config: dict[str, Any]) -> ModelProvi
     if raw_max.isdigit():
         configured_max = int(raw_max)
         if configured_max >= 512:
-            max_tokens = min(configured_max, 16384)
+            max_tokens = min(configured_max, 65536)
 
     timeout_seconds = DEFAULT_MODEL_TIMEOUT_SECONDS
     raw_timeout = _pick("CAIRN_REPORT_TIMEOUT_SECONDS")
