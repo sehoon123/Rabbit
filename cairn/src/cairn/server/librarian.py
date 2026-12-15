@@ -56,7 +56,7 @@ Your two jobs in a single JSON response:
      - "partial": real vulnerability signal observed, but full exploitability or claimed impact is not yet completely proven.
      - "unverified": speculative, indirect, third-party note, or lacks concrete observed target proof.
      - "contradicted": observed target output or linked fact refutes or shows mitigation of the claimed issue.
-   - Write a concise 1-sentence `rationale` in the project's primary language explaining the evidence verdict and (if duplicate) why it folds into the canonical finding.
+   - Write a concise 1-sentence `rationale` strictly in English explaining the evidence verdict and (if duplicate) why it folds into the canonical finding, regardless of the language of the input findings.
    - Preserve technical artifacts, URLs, paths, parameters, credentials, tokens, hashes, keys, flags, and commands verbatim (NEVER mask or redact).
 
 Return ONE valid JSON object ONLY with exact schema:
@@ -319,11 +319,7 @@ def _normalize_curation_items(
 
 
 def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> str:
-    sample_text = " ".join(
-        [str(project.get("title") or ""), *(c["title"] for c in cards[:5])]
-    )
-    lang = reporting._detect_primary_language(sample_text)
-    lang_hint = "Korean (keep technical terms/artifacts verbatim)" if lang == "ko" else "English"
+    lang_hint = "English (keep technical terms and raw artifacts verbatim)"
 
     count = max(1, len(cards))
     # Dynamically scale per-card excerpts so small projects retain rich detail while
@@ -392,7 +388,8 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
         "findings": clean_cards,
     }
     return (
-        "Curate the following raw findings for deduplication and evidence grounding.\n"
+        "Curate the following raw findings for deduplication and evidence grounding, "
+        "writing every rationale strictly in English.\n"
         "Return strict JSON matching the schema in your instructions.\n\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )

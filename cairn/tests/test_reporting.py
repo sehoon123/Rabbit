@@ -1023,3 +1023,51 @@ def test_reporting_preserves_fence_language_head_tail_and_dedup_artifacts(report
     }]
     bin_prompt = reporting._build_model_user_prompt(fake_ctx)
     assert '"inlined_in_description": true' not in bin_prompt
+
+
+def test_reports_always_use_english_regardless_of_input_finding_language(report_client: TestClient):
+    proj_id = report_client.post(
+        "/projects",
+        json={"title": "한국어 진단 프로젝트", "origin": "https://example.test", "goal": "취약점 진단"},
+    ).json()["project"]["id"]
+
+    # Seed findings in Korean and Portuguese/Spanish to ensure reports stay strictly English
+    # while keeping raw evidence verbatim without masking.
+    for title, desc in (
+        (
+            "인증 우회 및 비밀번호 노출 취약점",
+            "관리자 비밀번호 SuperSecret#2026 이 응답 본문에서 확인되었습니다.",
+        ),
+        (
+            "Recuperação de hash NT via NetNTLMv1 (SMB signing não obrigatório)",
+            "Hash recuperado: 4cde225bb0df9933dcc7712ea306f84b sem restrição de acesso.",
+        ),
+    ):
+        seeded = _seed_step_fact_artifact_finding(
+            report_client,
+            proj_id,
+            step_desc="Verify exposure",
+            worker="w1",
+            fact_desc=desc,
+            artifact_text=desc,
+            finding_kind="security_vulnerability",
+            severity="high",
+            title=title,
+            finding_desc=desc,
+            location="https://example.test/admin",
+        )
+        with db.get_conn() as conn:
+            ctx = reporting.load_finding_context(conn, proj_id, seeded["finding"]["id"])
+
+        tpl = reporting.compose_template_report(ctx)
+        labels = [pt["label"] for pt in tpl["proof_points"]]
+        assert "Target / Location" in labels
+        assert "대상 위치" not in labels
+        assert "Assessed as a [HIGH]" in tpl["impact"]
+        assert all(not any("\uac00" <= ch <= "\ud7a3" for ch in r) for r in tpl["remediation"])
+
+        user_prompt = reporting._build_model_user_prompt(ctx)
+        assert '"report_language": "English"' in user_prompt
+        assert "in English" in user_prompt
+        assert "strictly in clear technical English" in reporting._REPORT_SYSTEM_PROMPT
+        assert "NEVER translate, redact, mask, or censor" in reporting._REPORT_SYSTEM_PROMPT

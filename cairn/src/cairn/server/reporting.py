@@ -74,7 +74,7 @@ STRICT RULES:
 1. Ground EVERY statement strictly in the provided evidence bundle (finding, linked fact, artifacts, step details, and direct acquired capabilities). Never invent endpoints, credentials, payloads, CVEs, outputs, or results not supported by the evidence.
 2. Treat `sibling_project_findings`, `provenance_ancestors`, `upstream_prerequisite_capabilities`, and `project.goals` as attack-chain/precondition context ONLY — never attribute another finding's unlinked proof or impact to this finding.
 3. If the evidence shows a partial test, reconnaissance observation, or negative/mitigated/non-exploitable result, state that honestly without exaggerating impact.
-4. Write narrative fields in the SAME primary language as the finding's title/description. Preserve ALL evidence verbatim — NEVER redact, mask, or censor credentials, tokens, hashes, keys, flags, payloads, raw requests/responses, commands, or paths.
+4. Write ALL narrative fields strictly in clear technical English, regardless of the language of the input finding, fact, or evidence (translate non-English narrative prose into English). Preserve ALL raw technical artifacts verbatim — NEVER translate, redact, mask, or censor credentials, tokens, hashes, keys, flags, payloads, raw requests/responses, commands, URLs, or paths.
 5. For `exploit_script`:
    - Provide a clean, self-contained runnable reproduction PoC in the natural language for the verified evidence (e.g., ```python ... ```, ```bash ... ```, ```powershell ... ```, ```http ... ```) ONLY when the evidence contains concrete reproducible mechanics. Never invent untested Python wrappers around native CLI commands.
    - If purely informational, negative/mitigated, or not faithfully reproducible without guessing, return "".
@@ -963,13 +963,6 @@ def _is_non_exploitable_observation(finding: dict[str, Any], fact: dict[str, Any
     return severity == "info" or is_informational_finding_kind(kind)
 
 
-def _detect_primary_language(text: str) -> str:
-    korean_chars = sum(1 for ch in text if "\uac00" <= ch <= "\ud7a3")
-    if korean_chars >= 6:
-        return "ko"
-    return "en"
-
-
 def _humanize_kind(kind: str) -> str:
     cleaned = (kind or "security_vulnerability").replace("_", " ").replace("-", " ").strip()
     return " ".join(part.capitalize() for part in cleaned.split()) or "Security Finding"
@@ -988,14 +981,8 @@ def _build_general_remediation(
     finding: dict[str, Any],
     fact: dict[str, Any] | None,
     is_info_or_neg: bool,
-    lang: str,
 ) -> list[str]:
     if is_info_or_neg:
-        if lang == "ko":
-            return [
-                "본 항목은 정보 수집 또는 비취약/미검증 관찰 기록입니다. 노출된 서비스·구성 정보 중 불필요한 항목은 최소 권한 원칙에 따라 축소하세요.",
-                "환경 설정 변경 또는 패치 적용 후에도 차단/비활성 상태가 유지되는지 회귀 점검을 권장합니다.",
-            ]
         return [
             "This record documents reconnaissance or a negative/mitigated observation. Minimize any unnecessary exposed surface under least-privilege principles.",
             "Keep configuration hardening and patch baselines verified through periodic regression checks.",
@@ -1014,38 +1001,26 @@ def _build_general_remediation(
 
     if any(k in combined for k in ("credential", "password", "hash", "token", "secret", "keytab", "jwt", "자격", "비밀번호", "암호", "해시", "토큰", "키탭")):
         items.append(
-            "노출되었거나 재사용된 모든 자격증명·토큰·비밀키를 즉시 폐기/교체하고, 서비스·도메인 간 암호 재사용을 차단하며 시크릿 저장소 및 최소 권한 파일 ACL을 적용하세요."
-            if lang == "ko"
-            else "Immediately rotate all exposed or reused credentials, tokens, and keys; eliminate cross-service/domain password reuse and enforce least-privilege secret storage and file ACLs."
+            "Immediately rotate all exposed or reused credentials, tokens, and keys; eliminate cross-service/domain password reuse and enforce least-privilege secret storage and file ACLs."
         )
     if any(k in combined for k in ("injection", "ssti", "sqli", "xss", "rce", "command", "eval", "exec", "인젝션", "템플릿", "명령 실행")):
         items.append(
-            "사용자 입력이 템플릿 엔진·인터프리터·쿼리·셸에 직접 전달되지 않도록 엄격한 입력 검증, 매개변수화/이스케이프 처리, 샌드박싱을 적용하세요."
-            if lang == "ko"
-            else "Eliminate untrusted input reaching template engines, interpreters, queries, or shells by enforcing strict allowlist validation, parameterization/output encoding, and execution sandboxing."
+            "Eliminate untrusted input reaching template engines, interpreters, queries, or shells by enforcing strict allowlist validation, parameterization/output encoding, and execution sandboxing."
         )
     if any(k in combined for k in ("idor", "access control", "authorization", "privilege", "session", "hijack", "relay", "acl", "권한", "소유권", "세션", "릴레이")):
         items.append(
-            "모든 객체·기능·프로토콜 경로에서 서버 측 인증 및 소유권/권한 검증을 강제하고, 세션 바인딩·서명·채널 바인딩(EPA/CBT)을 활성화하세요."
-            if lang == "ko"
-            else "Enforce server-side authentication and object-level authorization on every endpoint and protocol path, and enable strict session integrity and channel binding/signing controls."
+            "Enforce server-side authentication and object-level authorization on every endpoint and protocol path, and enable strict session integrity and channel binding/signing controls."
         )
     if any(k in combined for k in ("rate limit", "enumeration", "brute", "열거", "우회", "차단")):
         items.append(
-            "신뢰할 수 없는 프록시 헤더(X-Forwarded-For 등)를 속도 제한 키로 사용하지 말고, 인증/가입 응답을 통일해 계정 열거를 차단하세요."
-            if lang == "ko"
-            else "Do not trust spoofable client headers (such as X-Forwarded-For) for rate-limit bucketing, and normalize authentication/registration responses to prevent account enumeration."
+            "Do not trust spoofable client headers (such as X-Forwarded-For) for rate-limit bucketing, and normalize authentication/registration responses to prevent account enumeration."
         )
     if not items:
         items.append(
-            "기록된 공격 표면과 재현 절차를 기준으로 입력 검증·인증/인가 통제·최소 권한 구성을 적용하고, 수정 후 동일 오라클로 재검증하세요."
-            if lang == "ko"
-            else "Harden the affected attack surface with strict input validation, server-side authorization, and least-privilege configuration, then re-test against the recorded verification oracle."
+            "Harden the affected attack surface with strict input validation, server-side authorization, and least-privilege configuration, then re-test against the recorded verification oracle."
         )
     items.append(
-        "관련 로그 및 탐지 규칙을 보강하여 동일 공격 기법의 재시도를 모니터링하세요."
-        if lang == "ko"
-        else "Add targeted logging and detection coverage to alert on future exploitation attempts against this surface."
+        "Add targeted logging and detection coverage to alert on future exploitation attempts against this surface."
     )
     return items
 
@@ -1063,7 +1038,6 @@ def compose_template_report(context: dict[str, Any]) -> dict[str, Any]:
     verification = (finding.get("verification") or "").strip()
     verification_detail = (finding.get("verification_detail") or "").strip()
 
-    lang = _detect_primary_language(f"{title}\n{full_desc}")
     is_info_or_neg = _is_non_exploitable_observation(finding, fact)
 
     # Executive summary: concise, complete, never mid-word chopped
@@ -1092,7 +1066,7 @@ def compose_template_report(context: dict[str, Any]) -> dict[str, Any]:
     proof_points: list[dict[str, str]] = []
     if location:
         proof_points.append({
-            "label": "대상 위치" if lang == "ko" else "Target / Location",
+            "label": "Target / Location",
             "content": location,
         })
     if verification or verification_detail or (fact and fact.get("test_result")):
@@ -1100,17 +1074,17 @@ def compose_template_report(context: dict[str, Any]) -> dict[str, Any]:
         if not ver_bits and fact and fact.get("test_result"):
             ver_bits.append(f"test_result={fact['test_result']}")
         proof_points.append({
-            "label": "검증 상태" if lang == "ko" else "Verification",
+            "label": "Verification",
             "content": " — ".join(ver_bits),
         })
     if fact and fact.get("test_method"):
         proof_points.append({
-            "label": "검증 방법" if lang == "ko" else "Test Method",
+            "label": "Test Method",
             "content": str(fact["test_method"]).strip(),
         })
     elif step and step.get("description"):
         proof_points.append({
-            "label": "실행 가설/절차" if lang == "ko" else "Execution Step",
+            "label": "Execution Step",
             "content": str(step["description"]).strip()[:500],
         })
     if context["capabilities"]:
@@ -1119,64 +1093,39 @@ def compose_template_report(context: dict[str, Any]) -> dict[str, Any]:
             for c in context["capabilities"]
         ]
         proof_points.append({
-            "label": "확보된 권한/자산" if lang == "ko" else "Acquired Capabilities",
+            "label": "Acquired Capabilities",
             "content": "; ".join(cap_lines),
         })
     if context["artifacts"]:
         art_summary = ", ".join(f"{a['id']} ({a['byte_length']}B)" for a in context["artifacts"][:5])
         proof_points.append({
-            "label": "증거 아티팩트" if lang == "ko" else "Evidence Artifacts",
+            "label": "Evidence Artifacts",
             "content": art_summary,
         })
 
     # Honest impact & root cause grounded strictly in recorded evidence
     if is_info_or_neg:
-        if lang == "ko":
-            impact = (
-                f"심각도 [{severity.upper()}] 관찰/비취약 기록입니다. "
-                "직접적인 악용이나 권한 상승은 확인되지 않았으며, 공격면 파악 및 제외 근거로 활용됩니다."
-            )
-            root_cause = (
-                "보안 통제·패치 또는 설정으로 인해 테스트한 공격 경로가 차단되었거나, "
-                "초기 정찰/열거 과정에서 확인된 환경 특성입니다."
-            )
-        else:
-            impact = (
-                f"Recorded as a [{severity.upper()}] informational or negative observation. "
-                "No direct exploitation or privilege escalation was confirmed from this item alone."
-            )
-            root_cause = (
-                "Observed environment/service characteristic or an existing control/patch that prevented exploitation along the tested path."
-            )
+        impact = (
+            f"Recorded as a [{severity.upper()}] informational or negative observation. "
+            "No direct exploitation or privilege escalation was confirmed from this item alone."
+        )
+        root_cause = (
+            "Observed environment/service characteristic or an existing control/patch that prevented exploitation along the tested path."
+        )
     else:
         cap_note = ""
         if context["capabilities"]:
             scopes = [c.get("scope") or c["value_ref"] for c in context["capabilities"][:3]]
-            cap_note = (
-                f" 확인된 확보 자산/권한: {', '.join(scopes)}."
-                if lang == "ko"
-                else f" Confirmed acquired capabilities: {', '.join(scopes)}."
-            )
-        if lang == "ko":
-            impact = (
-                f"심각도 [{severity.upper()}] 취약점({kind})으로 확인되었습니다. "
-                f"공격자가 기록된 경로를 악용해 기밀성·무결성·가용성 또는 권한 경계를 침해할 수 있습니다.{cap_note}"
-            )
-            root_cause = (
-                verification_detail
-                or (fact.get("test_question") if fact else None)
-                or "기록된 공격 표면에서 입력 검증, 인증/인가 또는 비밀정보 보호 통제가 불충분하여 발생한 것으로 관찰됩니다. 상세 기술 원인 분석은 ‘모델로 다시 생성’으로 보강할 수 있습니다."
-            )
-        else:
-            impact = (
-                f"Assessed as a [{severity.upper()}] {kind} finding. "
-                f"Exploitation along the recorded path compromises confidentiality, integrity, availability, or trust boundaries.{cap_note}"
-            )
-            root_cause = (
-                verification_detail
-                or (fact.get("test_question") if fact else None)
-                or "Insufficient validation, authorization enforcement, or secret/configuration hardening on the affected surface. Use 'Regenerate with model' for deeper technical synthesis."
-            )
+            cap_note = f" Confirmed acquired capabilities: {', '.join(scopes)}."
+        impact = (
+            f"Assessed as a [{severity.upper()}] {kind} finding. "
+            f"Exploitation along the recorded path compromises confidentiality, integrity, availability, or trust boundaries.{cap_note}"
+        )
+        root_cause = (
+            verification_detail
+            or (fact.get("test_question") if fact else None)
+            or "Insufficient validation, authorization enforcement, or secret/configuration hardening on the affected surface. Use 'Regenerate with model' for deeper technical synthesis."
+        )
 
     operator_notes: list[str] = []
     if context["source_step_id"] or context["source_worker"]:
@@ -1205,7 +1154,7 @@ def compose_template_report(context: dict[str, Any]) -> dict[str, Any]:
         "impact": impact,
         "root_cause": str(root_cause).strip(),
         "evidence_highlights": context["evidence_highlights"],
-        "remediation": _build_general_remediation(finding, fact, is_info_or_neg, lang),
+        "remediation": _build_general_remediation(finding, fact, is_info_or_neg),
         "operator_notes": operator_notes,
     }
 
@@ -1421,6 +1370,7 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
         linked_artifacts.append(entry)
 
     payload = {
+        "report_language": "English",
         "project": {
             "id": context["project_id"],
             "title": context["project_name"],
@@ -1526,7 +1476,7 @@ def _build_model_user_prompt(context: dict[str, Any]) -> str:
     }
     return (
         "Compose a thorough, strictly evidence-grounded technical vulnerability report JSON object "
-        "for the target finding below.\n\n"
+        "in English for the target finding below.\n\n"
         f"```json\n{json.dumps(payload, ensure_ascii=False, indent=2)}\n```"
     )
 

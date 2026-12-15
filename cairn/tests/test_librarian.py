@@ -811,3 +811,13 @@ def test_librarian_prompt_budget_scales_for_large_projects_without_dropping_find
     for i in range(1, 101):
         assert f'"finding_id":"v{i:03d}"' in huge_prompt
         assert f"PROOF_{i}_" in huge_prompt
+
+    # Even with Korean/Portuguese project and finding titles, Librarian enforces English rationale.
+    non_en_project = {"id": "proj_ko", "title": "한국어 웹 모의해킹 프로젝트", "mode": "pentest"}
+    non_en_cards = _make_cards(2)
+    non_en_cards[0]["title"] = "인증 우회 취약점 발견"
+    non_en_cards[1]["title"] = "Vulnerabilidad de inyección SQL en el panel"
+    non_en_prompt = librarian._build_user_prompt(non_en_project, non_en_cards)
+    assert '"rationale_language":"English (keep technical terms and raw artifacts verbatim)"' in non_en_prompt
+    assert "Korean" not in non_en_prompt
+    assert "strictly in English" in librarian._LIBRARIAN_SYSTEM_PROMPT
