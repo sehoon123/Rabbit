@@ -2,8 +2,10 @@ server: http://rabbit-pentest-server:8000
 
 common_env:
   PI_MODEL: deepseek/deepseek-flash
+  PI_MODEL_MAX_TOKENS: '65536'
   PI_THINKING_LEVEL: xhigh
-  # Optional per-role overrides: PI_DECIDE_THINKING_LEVEL, PI_EXECUTE_THINKING_LEVEL
+  PI_DECIDE_THINKING_LEVEL: high
+  # Optional execute override: PI_EXECUTE_THINKING_LEVEL (inherits PI_THINKING_LEVEL)
 
 runtime:
   execution: local
@@ -12,7 +14,7 @@ runtime:
   # CAIRN_MAX_PROJECT_WORKERS — per-project concurrent tasks
   # CAIRN_MAX_RUNNING_PROJECTS — max active projects
   max_workers: 12
-  max_project_workers: 12
+  max_project_workers: 8
   max_running_projects: 4
   interval: 3
   prompt_group: default

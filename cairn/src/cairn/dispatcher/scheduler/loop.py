@@ -203,7 +203,13 @@ class DispatcherLoop:
         return selected[0] if selected else None
 
     def _worker_capacity(
-        self, task_type: str, *, reserved_worker_name: str | None = None,
+        self,
+        task_type: str,
+        *,
+        reserved_worker_name: str | None = None,
+        project_id: str | None = None,
+        active_project_steps: int | None = None,
+        pending_steps: int = 0,
     ) -> tuple[int, int]:
         counts = self._counts()
         reserved_slots = 0
@@ -214,7 +220,7 @@ class DispatcherLoop:
             worker for worker in self.config.workers
             if worker.enabled and task_type in worker.task_types
         ]
-        total = min(
+        global_total = min(
             self.config.runtime.max_workers,
             sum(worker.max_running for worker in workers),
         )
@@ -226,7 +232,20 @@ class DispatcherLoop:
             0,
             self.config.runtime.max_workers - len(self.futures) - reserved_slots,
         )
-        return min(worker_idle, global_idle), total
+        effective_pending = max(0, pending_steps)
+        idle = max(0, min(worker_idle, global_idle) - effective_pending)
+        total = global_total
+        if project_id is not None:
+            project_limit = self.config.runtime.max_project_workers
+            total = min(global_total, project_limit)
+            local_project_tasks = sum(
+                1 for task in self.futures.values()
+                if task.project_id == project_id and task.task_type == task_type
+            )
+            occupied = max(local_project_tasks, max(0, active_project_steps or 0))
+            project_idle = max(0, project_limit - occupied - effective_pending)
+            idle = min(idle, project_idle)
+        return idle, total
 
     def _dispatch(self) -> None:
         try:
@@ -581,8 +600,15 @@ class DispatcherLoop:
                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
                     entry["reason"] = "no_worker"
                 else:
+                    claimed_open_count = sum(
+                        1 for step in open_steps if step.worker is not None
+                    )
                     execute_capacity = self._worker_capacity(
-                        "execute", reserved_worker_name=worker.name,
+                        "execute",
+                        reserved_worker_name=worker.name,
+                        project_id=summary.id,
+                        active_project_steps=claimed_open_count,
+                        pending_steps=len(dispatchable),
                     )
                     graph = build_decision_context(
                         project,

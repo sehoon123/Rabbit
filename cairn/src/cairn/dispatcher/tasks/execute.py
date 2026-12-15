@@ -280,6 +280,15 @@ def _try_parse_execute_json(text: str) -> tuple[str, dict | None] | None:
     return None
 
 
+def _looks_like_damaged_json_envelope(text: str) -> bool:
+    stripped = text.lstrip()
+    return (
+        stripped.startswith("{")
+        or '"accepted"' in stripped
+        or "```json" in stripped.lower()
+    )
+
+
 def _run_pi_finalize_step(
     driver,
     manager,
@@ -299,6 +308,7 @@ def _run_pi_finalize_step(
     timeout_seconds: int,
     log_label: str,
     narrative_prefix: str | None = None,
+    allow_repair: bool = False,
 ) -> tuple[str, dict | None] | None:
     """Run a bounded read-only Pi finalize turn on the active session to repair or salvage output."""
     extract_session = getattr(driver, "extract_session", None)
@@ -350,6 +360,41 @@ def _run_pi_finalize_step(
             fin_answer = driver.extract_response_text(fin_res.stdout, fin_res.stderr)
             recovered = _try_parse_execute_json(fin_answer)
             if recovered is None:
+                if (
+                    allow_repair
+                    and fin_stop_reason != "toolUse"
+                    and _looks_like_damaged_json_envelope(fin_answer)
+                    and (cancellation is None or not cancellation.is_cancelled)
+                ):
+                    if callable(heartbeat):
+                        try:
+                            heartbeat()
+                        except Exception:
+                            pass
+                    if cancellation is not None and cancellation.is_cancelled:
+                        return "cancelled", None
+                    diagnostic = serialization_diagnostic(fin_answer)
+                    repair_prompt = (
+                        f"Your previous JSON wrap-up could not be parsed ({diagnostic}). "
+                        "Re-emit that exact wrap-up as ONE valid single-line JSON object — escape "
+                        "every interior double quote as \\\" and every newline as \\n, preserving "
+                        "all raw evidence, commands, credentials, findings, and acquired "
+                        "capabilities verbatim without masking."
+                    )
+                    repaired = _run_pi_finalize_step(
+                        driver, manager, container, worker, env, watch_dir,
+                        command, result, repair_prompt, heartbeat, cancellation,
+                        project_id, step_id,
+                        execution_id=execution_id,
+                        timeout_seconds=min(60, timeout_seconds),
+                        log_label=f"{log_label} json repair",
+                        narrative_prefix=None,
+                        allow_repair=False,
+                    )
+                    if repaired is not None:
+                        return repaired
+                    if cancellation is not None and cancellation.is_cancelled:
+                        return "cancelled", None
                 if (
                     narrative_prefix is not None
                     and fin_stop_reason != "toolUse"
@@ -593,6 +638,7 @@ def _salvage_timed_out_execute(
         timeout_seconds=90,
         log_label=f"{reason} session wrap-up",
         narrative_prefix=narrative_prefix,
+        allow_repair=True,
     )
     if salvaged_wrapup is not None:
         return salvaged_wrapup

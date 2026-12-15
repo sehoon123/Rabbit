@@ -4806,3 +4806,204 @@ def test_default_prompts_and_agents_preserve_target_availability_without_overfit
     combined = "\n".join([decide_text, execute_text, *agents_texts]).lower()
     for forbidden in ("geonetwork", "jetty", "xslt", "dbcp", "redeye", "rocketchat"):
         assert forbidden not in combined
+
+
+def test_default_dispatch_templates_use_65536_max_tokens_and_decide_high() -> None:
+    from cairn.dispatcher.config import DispatchConfig
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for template_rel in ("dispatch.yaml", "cairn/dispatch.local.example.yaml"):
+        cfg = DispatchConfig.load(repo_root / template_rel)
+        assert all(w.env.get("PI_MODEL_MAX_TOKENS") == "65536" for w in cfg.workers)
+        assert all(w.env.get("PI_THINKING_LEVEL") == "xhigh" for w in cfg.workers)
+        assert all(w.env.get("PI_DECIDE_THINKING_LEVEL") == "high" for w in cfg.workers)
+
+    root_cfg = DispatchConfig.load(repo_root / "dispatch.yaml")
+    assert root_cfg.runtime.max_workers == 12
+    assert root_cfg.runtime.max_project_workers == 8
+
+
+def test_worker_capacity_honors_project_fanout_limit_and_pending_steps() -> None:
+    from cairn.dispatcher.config import RuntimeConfig, WorkerConfig
+    from cairn.dispatcher.scheduler.loop import DispatcherLoop, RunningTask
+
+    workers = [
+        WorkerConfig(
+            name=f"w{i}",
+            type="pi",
+            enabled=True,
+            task_types=["decide", "execute"],
+            max_running=1,
+            priority=i,
+            env={},
+        )
+        for i in range(1, 13)
+    ]
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(
+        runtime=RuntimeConfig(
+            max_workers=12,
+            max_project_workers=8,
+            max_running_projects=4,
+            interval=3,
+            execution="local",
+            prompt_group="default",
+        ),
+        workers=workers,
+    )
+    loop.futures = {}
+
+    # 1. Backwards-compatible global call without project_id.
+    assert loop._worker_capacity("execute", reserved_worker_name="w1") == (11, 12)
+
+    # 2. Project-scoped call caps total to max_project_workers=8 and subtracts running + pending steps.
+    for idx in range(1, 6):
+        loop.futures[f"f{idx}"] = RunningTask("proj_a", "execute", f"w{idx}", SimpleNamespace(), step_id=f"s00{idx}")
+    assert loop._worker_capacity(
+        "execute",
+        reserved_worker_name="w6",
+        project_id="proj_a",
+        active_project_steps=5,
+        pending_steps=1,
+    ) == (2, 8)
+
+    # 3. Server-claimed steps (e.g. post-restart before local futures exist) still bound project idle slots.
+    loop.futures = {}
+    assert loop._worker_capacity(
+        "execute",
+        reserved_worker_name="w1",
+        project_id="proj_a",
+        active_project_steps=7,
+        pending_steps=1,
+    ) == (0, 8)
+
+    # 4. Multi-project contention: global idle workers tighter than project_idle still bounds idle.
+    for idx in range(1, 10):
+        loop.futures[f"other{idx}"] = RunningTask("proj_b", "execute", f"w{idx}", SimpleNamespace(), step_id=f"s00{idx}")
+    assert loop._worker_capacity(
+        "execute",
+        reserved_worker_name="w10",
+        project_id="proj_a",
+        active_project_steps=0,
+        pending_steps=0,
+    ) == (2, 8)
+
+
+def test_timeout_wrapup_repairs_unescaped_quote_json_and_preserves_findings() -> None:
+    from cairn.dispatcher.runtime.process import ProcessResult
+    from cairn.dispatcher.tasks import execute as execute_task
+    from cairn.dispatcher.workers.adapters.pi import PiDriver
+
+    pi_session_stdout = json.dumps({"type": "session", "id": "sess-wrap-repair"}) + "\n"
+    malformed_wrapup_text = (
+        '{"accepted": true, "data": {"description": "Protocol probe got immediate `EOF` '
+        '("Invalid packet CRC"); valid frame accepted.", "test_result": "supported", '
+        '"findings": [{"kind": "security_vulnerability", "title": "Unauthenticated Internal Bus", '
+        '"severity": "high", "location": "127.0.0.1:43319", "description": "Accepts unauth packets", '
+        '"verification": "confirmed", "verification_detail": "CRC check observed"}], '
+        '"acquired": [{"type": "exploit", "scope": "127.0.0.1:43319"}]}}'
+    )
+    repaired_wrapup_text = json.dumps({
+        "accepted": True,
+        "data": {
+            "description": 'Protocol probe got immediate `EOF` ("Invalid packet CRC"); valid frame accepted.',
+            "test_result": "supported",
+            "findings": [{
+                "kind": "security_vulnerability",
+                "title": "Unauthenticated Internal Bus",
+                "severity": "high",
+                "location": "127.0.0.1:43319",
+                "description": "Accepts unauth packets",
+                "verification": "confirmed",
+                "verification_detail": "CRC check observed",
+            }],
+            "acquired": [{"type": "exploit", "scope": "127.0.0.1:43319"}],
+        },
+    })
+
+    def _pi_msg(text: str) -> str:
+        return json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": text}],
+            },
+        }) + "\n"
+
+    class _SeqManager:
+        def __init__(self, responses: list[str]) -> None:
+            self.responses = list(responses)
+            self.calls = 0
+
+        def write_text_file(self, *args, **kwargs):
+            pass
+
+        def build_exec_process(self, *args, **kwargs):
+            self.calls += 1
+            out = self.responses.pop(0) if self.responses else ""
+            return SimpleNamespace(
+                start=lambda: None,
+                communicate=lambda timeout=None: ProcessResult(returncode=0, stdout=out, stderr=""),
+            )
+
+    wcfg = SimpleNamespace(
+        name="pi-repair",
+        type="pi",
+        env={
+            "PI_MODEL": "gpt-4o",
+            "PI_BASE_URL": "https://api.example.test/v1",
+            "PI_API_KEY": "sk-test",
+            "PI_PROVIDER_API": "openai-completions",
+        },
+    )
+    heartbeats = [0]
+    mgr = _SeqManager([_pi_msg(malformed_wrapup_text), _pi_msg(repaired_wrapup_text)])
+    salvaged = execute_task._salvage_timed_out_execute(
+        PiDriver(local=False),
+        mgr,
+        "ctr-1",
+        wcfg,
+        {},
+        None,
+        SimpleNamespace(session="sess-wrap-repair"),
+        ProcessResult(returncode=124, stdout=pi_session_stdout, stderr="", timed_out=True),
+        lambda: heartbeats.__setitem__(0, heartbeats[0] + 1),
+        None,
+        "proj_rep",
+        "s058",
+    )
+    assert salvaged is not None
+    kind, data = salvaged
+    assert kind == "fact"
+    assert mgr.calls == 2
+    assert heartbeats[0] == 2  # Once before wrap-up, once before 1-shot repair.
+    assert data["test_result"] == "supported"
+    assert '"Invalid packet CRC"' in data["description"]
+    assert len(data["findings"]) == 1
+    assert data["findings"][0]["title"] == "Unauthenticated Internal Bus"
+    assert data["acquired"] == [{"type": "exploit", "scope": "127.0.0.1:43319"}]
+
+    # If the 1-shot repair turn ALSO returns malformed JSON, it does NOT recurse further
+    # and falls back losslessly to Turn 1 raw narrative with inconclusive test_result.
+    mgr_fail = _SeqManager([_pi_msg(malformed_wrapup_text), _pi_msg(malformed_wrapup_text)])
+    fallback = execute_task._salvage_timed_out_execute(
+        PiDriver(local=False),
+        mgr_fail,
+        "ctr-1",
+        wcfg,
+        {},
+        None,
+        SimpleNamespace(session="sess-wrap-repair"),
+        ProcessResult(returncode=124, stdout=pi_session_stdout, stderr="", timed_out=True),
+        None,
+        None,
+        "proj_rep",
+        "s058",
+    )
+    assert fallback is not None
+    assert mgr_fail.calls == 2  # Strictly bounded to 1 repair turn.
+    fb_kind, fb_data = fallback
+    assert fb_kind == "fact"
+    assert fb_data["test_result"] == "inconclusive"
+    assert "Invalid packet CRC" in fb_data["description"]
