@@ -322,3 +322,17 @@ test("signal lens filters execution_error test_result, accepts case-insensitive 
   const classicEvidenceEdges = classic.elements.filter((el) => el.data.status === "goal_evidence" && el.data.source === "f003");
   assert.equal(classicEvidenceEdges.length, 1);
 });
+
+test("completed projects ignore leftover open steps in Active and Signal lenses", () => {
+  const data = complexFixture();
+  data.project = { id: "proj_done", status: "completed" };
+  const active = computeGraphView(data, createTranslator("en"), { mode: "active" });
+  assert.equal(active.activeStepCount, 0);
+  assert.equal(active.counts.active, 0);
+  assert.ok(!active.visibleNodeIds.has("s006"));
+  assert.deepEqual([...active.visibleNodeIds].sort(), ["g001", "origin"]);
+
+  const signal = computeGraphView(data, createTranslator("en"), { mode: "signal" });
+  assert.ok(!signal.visibleNodeIds.has("s006"));
+  assert.ok(signal.visibleNodeIds.has("f003"));
+});

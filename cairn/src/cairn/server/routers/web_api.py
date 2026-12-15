@@ -1995,7 +1995,8 @@ def _project_results(project_id: str) -> tuple[dict, list[dict]]:
             (project_id,),
         ).fetchall()
         facts = conn.execute(
-            "SELECT id, description, created_at FROM facts WHERE project_id=? ORDER BY created_at",
+            "SELECT id, description, created_at, kind, test_result "
+            "FROM facts WHERE project_id=? ORDER BY created_at",
             (project_id,),
         ).fetchall()
         findings = conn.execute(
@@ -2127,13 +2128,24 @@ def project_results(project_id: str):
 
 
 @report_router.get("/projects/{project_id}/report")
-def project_report(project_id: str, curated: bool = True, auto_curate: bool = False):
-    """Generate a complete Markdown report of the project's findings and facts."""
+def project_report(
+    project_id: str,
+    curated: bool = True,
+    auto_curate: bool = False,
+    include_all_facts: bool = False,
+):
+    """Generate a Markdown report of the project's findings and supporting facts."""
     if curated and auto_curate:
         librarian.try_auto_curate_project(project_id, _read_dispatch_config())
     result, facts = _project_results(project_id)
     with db.get_conn() as conn:
-        content = reporting.render_project_markdown_report(conn, result, facts, curated=curated)
+        content = reporting.render_project_markdown_report(
+            conn,
+            result,
+            facts,
+            curated=curated,
+            include_all_facts=include_all_facts,
+        )
     return PlainTextResponse(
         content,
         media_type="text/markdown",

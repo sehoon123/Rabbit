@@ -1003,7 +1003,14 @@ def _build_general_remediation(
         items.append(
             "Immediately rotate all exposed or reused credentials, tokens, and keys; eliminate cross-service/domain password reuse and enforce least-privilege secret storage and file ACLs."
         )
-    if any(k in combined for k in ("injection", "ssti", "sqli", "xss", "rce", "command", "eval", "exec", "인젝션", "템플릿", "명령 실행")):
+    if any(k in combined for k in ("writable", "icacls", "adcs", "tamemycerts", "policyfiles", "appenddata", "createfiles", "certificate template", "pkinit", "gplink")):
+        items.append(
+            "Review filesystem, AD object, certificate template, and CA policy directory ACLs. "
+            "Remove unauthorized write and permission-management rights while preserving required service, read, and enrollment access."
+        )
+    if re.search(r"\b(?:injection|ssti|sqli|xss|xslt|rce|eval|exec)\b", combined) or any(
+        k in combined for k in ("command execution", "code execution", "인젝션", "명령 실행")
+    ):
         items.append(
             "Eliminate untrusted input reaching template engines, interpreters, queries, or shells by enforcing strict allowlist validation, parameterization/output encoding, and execution sandboxing."
         )
@@ -2043,7 +2050,38 @@ def render_project_markdown_report(
     facts: list[dict[str, Any]],
     *,
     curated: bool = True,
+    include_all_facts: bool = False,
 ) -> str:
+    limit = 240
+
+    def plain_text(text: str) -> str:
+        return " ".join(_INLINE_ARTIFACT_REF_RE.sub("", text).split())
+
+    def clip(text: str) -> str:
+        return text if len(text) <= limit else text[:limit - 1].rstrip()
+
+    def render_preview(text: str) -> str:
+        return clip(text) + ("…" if len(text) > limit else "")
+
+    def passage(text: str) -> re.Pattern[str]:
+        return re.compile(rf"(?<!\w){re.escape(text)}(?!\w)")
+
+    def display_text(value: str | None, *included_in: str) -> str:
+        raw = str(value or "")
+        if include_all_facts:
+            return raw
+        refs = dict.fromkeys(_INLINE_ARTIFACT_REF_RE.findall(raw))
+        text = render_preview(plain_text(raw))
+        if text and any(
+            text == render_preview(plain_text(other))
+            and set(refs).issubset(_INLINE_ARTIFACT_REF_RE.findall(other))
+            for other in included_in
+        ):
+            return ""
+        # Neutralize block openers without double-escaping entities in links.
+        text = text.replace("<", "&lt;").replace("`", "&#96;").replace("~", "&#126;")
+        return " ".join([text, *(f"[Artifact {ref}]" for ref in refs)]).lstrip()
+
     project = project_results["project"]
     project_id = project["id"]
     lines = [f"# {project['title']}", ""]
@@ -2096,6 +2134,40 @@ def render_project_markdown_report(
         )
     )
 
+    capabilities = conn.execute(
+        "SELECT id, type, value_ref, scope, source_fact_id, status FROM capabilities "
+        "WHERE project_id=? ORDER BY acquired_at ASC, id ASC",
+        (project_id,),
+    ).fetchall()
+    supporting_facts = facts
+    if not include_all_facts:
+        linked_fact_ids = {"origin"}
+        for ctx, _ in confirmed_bundles:
+            if ctx["finding"].get("fact_id"):
+                linked_fact_ids.add(ctx["finding"]["fact_id"])
+            for dup in ctx.get("consolidated_duplicates") or []:
+                if dup.get("fact_id"):
+                    linked_fact_ids.add(dup["fact_id"])
+        linked_fact_ids.update(cap["source_fact_id"] for cap in capabilities if cap["source_fact_id"])
+        linked_fact_ids.update(
+            row["fact_id"] for row in conn.execute(
+                "SELECT fact_id FROM goal_sources WHERE project_id=?", (project_id,)
+            ) if row["fact_id"]
+        )
+        supporting_facts = []
+        for fact in facts:
+            kind = str(fact.get("kind") or "").lower()
+            test_res = str(fact.get("test_result") or "").lower()
+            if (
+                fact["id"] in linked_fact_ids
+                or test_res == "supported"
+                or (
+                    kind not in ("negative_result", "execution_error")
+                    and test_res not in ("not_observed", "inconclusive", "execution_error")
+                )
+            ):
+                supporting_facts.append(fact)
+
     lines.append("## Key Findings")
     if confirmed_bundles:
         counts = {k: 0 for k in ("critical", "high", "medium", "low", "info")}
@@ -2113,19 +2185,49 @@ def render_project_markdown_report(
             lines.append(f"### {idx}. [{sev}] {f['title']} (`{f['id']}`)")
             if f.get("location"):
                 lines.append(f"- **Target**: `{f['location']}`")
-            if f.get("verification"):
-                lines.append(f"- **Verification**: {f['verification']}")
+            if f.get("fact_id"):
+                lines.append(f"- **Linked Fact**: `{f['fact_id']}`")
+            description = f.get("description") or ""
+            verification = f.get("verification") or ""
+            ver_detail = (f.get("verification_detail") or "").strip()
+            if not include_all_facts:
+                refs = _INLINE_ARTIFACT_REF_RE.findall(description)
+                description = plain_text(description)
+                # End a plain summary before long evidence that crosses its cutoff.
+                # Do not edit links, fences, or emphasized prose; allow identifier underscores.
+                if not re.search(r"[\[<`*~\\]|(?<!\w)_|_(?!\w)", description):
+                    end = cutoff = len(clip(description))
+                    for value in (verification, ver_detail):
+                        note = plain_text(value)
+                        if len(note) > limit // 2:
+                            for match in passage(note).finditer(description):
+                                if match.start() < end < match.end():
+                                    end = match.start()
+                    if end < cutoff:
+                        description = description[:end].rstrip() + "…"
+                description = " ".join([description, *(f"[Full output: artifact/{ref}]" for ref in refs)]).strip()
+            shown = [description]
+            if verification_text := display_text(verification, *shown):
+                lines.append(f"- **Verification**: {verification_text}")
+                shown.append(verification)
             curation = ctx.get("curation") or {}
             if curation.get("evidence_status"):
                 ev_line = f"- **Evidence Audit**: {curation['evidence_status']}"
                 if curation.get("rationale"):
-                    ev_line += f" — {curation['rationale']}"
+                    ev_line += f" — {display_text(curation['rationale'])}"
                 lines.append(ev_line)
             if ctx.get("consolidated_duplicates"):
                 dup_refs = ", ".join(f"`{d['id']}`" for d in ctx["consolidated_duplicates"])
                 lines.append(f"- **Consolidated Duplicates**: {dup_refs}")
             lines.append("")
-            lines.append(report.get("vulnerability_proof") or ctx["expanded_finding_description"])
+            if not include_all_facts:
+                if summary := display_text(description):
+                    lines.append(summary)
+                if detail_text := display_text(ver_detail, *shown):
+                    lines.append(f"[Verification Detail] {detail_text}")
+                    shown.append(ver_detail)
+            else:
+                lines.append(report.get("vulnerability_proof") or ctx["expanded_finding_description"])
             if ctx.get("consolidated_duplicates"):
                 extra_proofs = []
                 for d in ctx["consolidated_duplicates"]:
@@ -2133,37 +2235,39 @@ def render_project_markdown_report(
                         d, f, primary_expanded_desc=ctx.get("expanded_finding_description") or ""
                     )
                     if corr:
-                        formatted_corr = "\n  ".join(corr.splitlines())
+                        formatted_corr = "\n  ".join(display_text(corr).splitlines())
                         extra_proofs.append(
                             f"- `{d['id']}` ({d.get('step_id') or '-'} / {d.get('fact_id') or '-'}): {formatted_corr}"
                         )
                 if extra_proofs:
                     lines.extend(["", "**Corroborating Evidence**:", *extra_proofs])
-            if report.get("exploit_script"):
+            if include_all_facts and report.get("exploit_script"):
                 fence_lang, clean_code = _split_script_fence(report["exploit_script"])
                 if clean_code:
                     lines.extend(["", f"```{fence_lang}", clean_code, "```"])
             if report.get("impact"):
-                lines.extend(["", f"**Impact**: {report['impact']}"])
-            if report.get("root_cause"):
-                lines.extend(["", f"**Root Cause**: {report['root_cause']}"])
+                lines.extend(["", f"**Impact**: {display_text(report['impact'])}"])
+            if root_cause := display_text(report.get("root_cause"), *shown):
+                lines.extend(["", f"**Root Cause**: {root_cause}"])
             if report.get("remediation"):
                 lines.append("")
                 lines.append("**Remediation**:")
                 for rem in report["remediation"]:
-                    lines.append(f"- {rem}")
+                    lines.append(f"- {display_text(rem)}")
             lines.append("")
-    elif project_results.get("key_findings"):
-        for finding in project_results["key_findings"]:
-            lines.append(f"- {finding['description']}")
     else:
-        lines.append("- None recorded")
+        entries = project_results.get("key_findings") or []
+        if include_all_facts:
+            fallback = [f"- {entry['description']}" for entry in entries]
+        else:
+            # The API preview may already have clipped an inline artifact reference.
+            supporting_text = {fact["id"]: fact.get("description") for fact in supporting_facts}
+            fallback = [
+                f"- {display_text(supporting_text[entry['id']])}"
+                for entry in entries if entry["id"] in supporting_text
+            ]
+        lines.extend(fallback or ["- None recorded"])
 
-    capabilities = conn.execute(
-        "SELECT id, type, value_ref, scope, source_fact_id, status FROM capabilities "
-        "WHERE project_id=? ORDER BY acquired_at ASC, id ASC",
-        (project_id,),
-    ).fetchall()
     if capabilities:
         lines.extend(["", "## Acquired Capabilities"])
         for cap in capabilities:
@@ -2177,21 +2281,28 @@ def render_project_markdown_report(
         for item in ignored_titles:
             lines.append(f"- {item}")
 
-    # Expand full artifact text for facts verbatim instead of truncating at 150 chars.
-    artifact_rows = conn.execute(
-        "SELECT id, media_type, content FROM artifacts WHERE project_id=?",
-        (project_id,),
-    ).fetchall()
-    art_map = {
-        r["id"]: _decode_artifact_text(r)
-        for r in artifact_rows
-        if (r["media_type"] or "").startswith("text/") or "json" in (r["media_type"] or "")
-    }
-
-    lines.extend(["", "## All Facts"])
-    for fact in facts:
-        expanded = _expand_inline_artifacts(fact.get("description") or "", art_map)
-        lines.append(f"- [{fact['id']}] {expanded}")
+    if include_all_facts:
+        artifact_rows = conn.execute(
+            "SELECT id, media_type, content FROM artifacts WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        art_map = {
+            r["id"]: _decode_artifact_text(r)
+            for r in artifact_rows
+            if (r["media_type"] or "").startswith("text/") or "json" in (r["media_type"] or "")
+        }
+        lines.extend(["", "## All Facts"])
+        for fact in facts:
+            expanded = _expand_inline_artifacts(fact.get("description") or "", art_map)
+            lines.append(f"- [{fact['id']}] {expanded}")
+    else:
+        lines.extend(["", "## Supporting Facts"])
+        for fact in supporting_facts:
+            lines.append(f"- [{fact['id']}] {display_text(fact.get('description'))}".rstrip())
+        omitted_count = len(facts) - len(supporting_facts)
+        if omitted_count:
+            lines.extend(["", f"_Omitted {omitted_count} negative/inconclusive exploration facts._"])
+        lines.extend(["", "_Use `include_all_facts=true` for full Fact text and finding proof._"])
 
     return "\n".join(lines).rstrip() + "\n"
 

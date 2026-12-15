@@ -2766,6 +2766,9 @@ input[aria-invalid="true"] {
 .finding-list {
   display: grid;
   gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .finding-card {
@@ -9697,6 +9700,19 @@ strong {
 
 .project-results-panel.panel-collapsed {
   padding-bottom: 14px;
+}
+
+.project-results-panel.panel-collapsed .project-results-header {
+  padding-bottom: 0;
+  align-items: center;
+}
+
+.project-results-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .project-results-panel.panel-collapsed .results-metrics {

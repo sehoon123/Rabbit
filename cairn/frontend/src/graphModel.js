@@ -452,10 +452,14 @@ export function computeGraphView(detail, t = defaultTranslate, options = {}) {
     ...stepEntries.filter((entry) => entry.meta.isOpen).map((entry) => entry.step.id),
   ]);
 
-  const activeStepCount = stepEntries.filter((entry) => entry.meta.isActiveOrQueued).length;
+  const projectCompleted = String(detail?.project?.status || "").toLowerCase() === "completed";
+  const activeStepEntries = projectCompleted
+    ? []
+    : stepEntries.filter((entry) => entry.meta.isActiveOrQueued);
+  const activeStepCount = activeStepEntries.length;
   const activeSeeds = new Set();
-  for (const entry of stepEntries) {
-    if (entry.meta.isActiveOrQueued) activeSeeds.add(entry.step.id);
+  for (const entry of activeStepEntries) {
+    activeSeeds.add(entry.step.id);
   }
   for (const goal of goals) {
     activeSeeds.add(goal.id);
@@ -475,7 +479,7 @@ export function computeGraphView(detail, t = defaultTranslate, options = {}) {
 
   const counts = {
     signal: signalNodeIds.size,
-    active: activeNodeIds.size,
+    active: projectCompleted ? 0 : activeNodeIds.size,
     all: allNodeIds.size,
     classic: allNodeIds.size,
   };

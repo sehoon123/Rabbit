@@ -323,11 +323,14 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
 
     count = max(1, len(cards))
     # Dynamically scale per-card excerpts so small projects retain rich detail while
-    # large projects (30-100+ findings) stay compact and finish within LLM timeouts.
-    per_card_budget = min(3600, max(320, (_MAX_PROMPT_CHARS - count * 450) // count))
-    detail_limit = min(_MAX_FIELD_CHARS, max(140, per_card_budget * 35 // 100))
-    desc_limit = min(_MAX_FIELD_CHARS, max(140, per_card_budget * 35 // 100))
+    # large projects (30-150+ findings) stay compact and finish within LLM timeouts.
+    per_card_budget = min(3600, max(180, (_MAX_PROMPT_CHARS - count * 450) // count))
+    title_limit = 120 if count > 50 else 200
+    location_limit = 100 if count > 50 else 200
+    detail_limit = min(_MAX_FIELD_CHARS, max(90, per_card_budget * 35 // 100))
+    desc_limit = min(_MAX_FIELD_CHARS, max(90, per_card_budget * 35 // 100))
     fact_limit = min(_MAX_FIELD_CHARS, per_card_budget * 15 // 100) if per_card_budget >= 700 else 0
+    include_caps = per_card_budget >= 420
     if per_card_budget >= 1800:
         max_artifacts, art_limit = 2, min(600, per_card_budget * 15 // 100)
     elif per_card_budget >= 700:
@@ -341,9 +344,9 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
             "finding_id": card["finding_id"],
             "kind": card.get("kind") or "security_vulnerability",
             "severity": card.get("severity") or "info",
-            "title": _truncate(card.get("title"), 200),
-            "location": _truncate(card.get("location"), 200),
-            "verification": card.get("verification") or "",
+            "title": _truncate(card.get("title"), title_limit),
+            "location": _truncate(card.get("location"), location_limit),
+            "verification": _truncate(card.get("verification"), detail_limit),
         }
         ver_detail = _truncate(card.get("verification_detail"), detail_limit)
         if ver_detail:
@@ -361,9 +364,10 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
             fact_excerpt = _truncate(card.get("fact_excerpt"), fact_limit)
             if fact_excerpt and fact_excerpt != desc:
                 item["fact_excerpt"] = fact_excerpt
-        caps = card.get("capabilities") or []
-        if caps:
-            item["capabilities"] = caps[:4]
+        if include_caps:
+            caps = card.get("capabilities") or []
+            if caps:
+                item["capabilities"] = caps[:4]
         if max_artifacts > 0:
             arts = [
                 {
@@ -378,21 +382,49 @@ def _build_user_prompt(project: dict[str, Any], cards: list[dict[str, Any]]) -> 
                 item["artifact_excerpts"] = arts
         clean_cards.append(item)
 
-    payload = {
-        "project": {
-            "id": project["id"],
-            "title": project.get("title") or project["id"],
-            "mode": project.get("mode"),
-            "rationale_language": lang_hint,
-        },
-        "findings": clean_cards,
+    project_card = {
+        "id": project["id"],
+        "title": _truncate(project.get("title") or project["id"], 200),
+        "mode": project.get("mode"),
+        "rationale_language": lang_hint,
     }
-    return (
+    prefix = (
         "Curate the following raw findings for deduplication and evidence grounding, "
         "writing every rationale strictly in English.\n"
         "Return strict JSON matching the schema in your instructions.\n\n"
-        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
+
+    def render(items: list[dict[str, Any]], project_fields: dict[str, Any]) -> str:
+        return prefix + json.dumps(
+            {"project": project_fields, "findings": items}, ensure_ascii=False, separators=(",", ":")
+        )
+
+    prompt = render(clean_cards, project_card)
+    if len(prompt) <= _MAX_PROMPT_CHARS:
+        return prompt
+
+    identifiers = {"finding_id", "fact_id"}
+    references = [{key: text for key, text in item.items() if key in identifiers} for item in clean_cards]
+    compact_project = {"id": project["id"]}
+    if len(render(references, compact_project)) > _MAX_PROMPT_CHARS:
+        raise HTTPException(413, "Finding references exceed the report curation input limit")
+
+    # Recheck the serialized size after clipping prose, never the IDs.
+    prose = {"title", "location", "verification", "verification_detail", "description", "fact_excerpt"}
+    optional = {"fact_excerpt", "artifact_excerpts", "capabilities"}
+    for limit in (160, 80, 40, 20, 10, 5):
+        compact_cards = [
+            {
+                key: value[:limit] if key in prose else value
+                for key, value in item.items() if limit >= 80 or key not in optional
+            }
+            for item in clean_cards
+        ]
+        prompt = render(compact_cards, compact_project)
+        if len(prompt) <= _MAX_PROMPT_CHARS:
+            return prompt
+
+    raise HTTPException(422, "Finding evidence cannot fit within the report curation input limit")
 
 
 def _summarize_curation(

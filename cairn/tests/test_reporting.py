@@ -5,7 +5,9 @@ import io
 import json
 import sqlite3
 import zipfile
+from html import unescape
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import MagicMock
 from xml.etree import ElementTree as ET
 
@@ -503,8 +505,11 @@ def test_screenshots_exports_export_records_docx_templates_and_project_report(re
     proj_md = report_client.get(f"/projects/{proj_id}/report")
     assert proj_md.status_code == 200
     assert "Server-Side Template Injection in Profile Bio" in proj_md.text
-    assert "MARKER_FULL_98765" in proj_md.text
+    assert "MARKER_FULL_98765" not in proj_md.text
     assert "## Ignored Findings" in proj_md.text
+    full_md = report_client.get(f"/projects/{proj_id}/report?include_all_facts=true")
+    assert full_md.status_code == 200
+    assert "MARKER_FULL_98765" in full_md.text
 
     campaign = report_client.get(f"/api/projects/{proj_id}/campaign").json()
     assert campaign["counts"]["high_value_vulnerabilities"] == 1
@@ -676,7 +681,10 @@ def test_audit_hardening_env_only_docx_redownload_secret_artifacts_and_hostile_d
         f"/projects/{proj_id}/steps/{step['id']}/facts",
         headers={**hdrs, "Idempotency-Key": "sec-fact"},
         json={
-            "description": f"Observed config issue\n[Full output: artifact id {normal_art['artifact_id']}]",
+            "description": (
+                f"Observed config issue {'x' * 300}\n"
+                f"[Full output: artifact id {normal_art['artifact_id']}]"
+            ),
             "kind": "observation",
             "source_fact_ids": ["origin"],
             "artifact_ids": [secret_art["artifact_id"], normal_art["artifact_id"]],
@@ -703,7 +711,10 @@ def test_audit_hardening_env_only_docx_redownload_secret_artifacts_and_hostile_d
     assert "PUBLIC_EVIDENCE_INLINE_ID_CHECK" in tpl_json
 
     proj_md = report_client.get(f"/projects/{proj_id}/report").text
-    assert "PUBLIC_EVIDENCE_INLINE_ID_CHECK" in proj_md
+    assert f"[Artifact {normal_art['artifact_id']}]" in proj_md
+    assert "PUBLIC_EVIDENCE_INLINE_ID_CHECK" not in proj_md
+    full_md = report_client.get(f"/projects/{proj_id}/report?include_all_facts=true").text
+    assert "PUBLIC_EVIDENCE_INLINE_ID_CHECK" in full_md
 
     # 3. Hostile DOCX templates (UTF-8 DTD, UTF-16 DTD, unsupported ZIP_LZMA compression) return 422.
     dtd_buf = io.BytesIO()
@@ -1071,3 +1082,247 @@ def test_reports_always_use_english_regardless_of_input_finding_language(report_
         assert "in English" in user_prompt
         assert "strictly in clear technical English" in reporting._REPORT_SYSTEM_PROMPT
         assert "NEVER translate, redact, mask, or censor" in reporting._REPORT_SYSTEM_PROMPT
+
+
+def test_project_report_omits_repeated_fact_dumps_and_negative_noise_by_default(report_client: TestClient) -> None:
+    proj_id = report_client.post(
+        "/projects",
+        json={"title": "Slim Report Fixture", "origin": "fixture.invalid", "goal": "Review configuration"},
+    ).json()["project"]["id"]
+
+    # Seed one supported finding on a large fact and one negative dead-end fact with no finding.
+    big_fact_marker = "UNIQUE_LARGE_FACT_BODY_MARKER_" + ("X" * 300)
+    seeded = _seed_step_fact_artifact_finding(
+        report_client,
+        proj_id,
+        step_desc="Review certificate policy directory permissions",
+        worker="w1",
+        fact_desc="Verified writable policy directory fixture",
+        artifact_text=f"Fixture records a write grant to a broad group.\n{big_fact_marker}",
+        finding_kind="security_vulnerability",
+        severity="critical",
+        title="Writable certificate policy directory ACL",
+        finding_desc="A broad write grant allows unauthorized changes to policy files.",
+        location="/fixtures/certificate-policy",
+    )
+    neg_step = report_client.post(
+        f"/projects/{proj_id}/steps",
+        json={"from": ["origin"], "description": "Record a control comparison", "creator": "planner"},
+    ).json()
+    neg_claim = report_client.post(f"/projects/{proj_id}/steps/{neg_step['id']}/claim", json={"worker": "w2"})
+    neg_hdrs = {k: v for k, v in neg_claim.headers.items() if k.lower().startswith("x-rabbit-")}
+    neg_fact = report_client.post(
+        f"/projects/{proj_id}/steps/{neg_step['id']}/facts",
+        headers={**neg_hdrs, "Idempotency-Key": "neg-fact-1"},
+        json={
+            "description": "DEAD_END_NEGATIVE_PROBE_NOISE",
+            "kind": "negative_result",
+            "test_result": "not_observed",
+            "source_fact_ids": ["origin"],
+            "artifact_ids": [],
+            "test": {
+                "key": "fixture-control",
+                "question": "Was the fixture condition observed?",
+                "method": "Recorded comparison",
+                "condition_fact_ids": ["origin"],
+            },
+        },
+    )
+    assert neg_fact.status_code in (200, 201)
+
+    default_md = report_client.get(f"/projects/{proj_id}/report").text
+    assert "## Supporting Facts" in default_md
+    assert f"- **Linked Fact**: `{seeded['fact']['id']}`" in default_md
+    assert f"- [{seeded['fact']['id']}] Verified writable" in default_md
+    assert big_fact_marker not in default_md
+    assert "DEAD_END_NEGATIVE_PROBE_NOISE" not in default_md
+    assert "Omitted 1 negative/inconclusive exploration facts" in default_md
+    # ADCS / ACL remediation matches policy directory hardening, not generic SSTI template engine advice.
+    assert "CA policy directory ACLs" in default_md
+    assert "preserving required service, read, and enrollment access" in default_md
+    assert "template engines" not in default_md
+
+    full_md = report_client.get(f"/projects/{proj_id}/report?include_all_facts=true").text
+    findings_md, all_facts_md = full_md.split("\n## All Facts\n", 1)
+    assert big_fact_marker in findings_md  # Full export preserves the template's assembled proof.
+    assert all_facts_md.count(big_fact_marker) == 1
+    assert "DEAD_END_NEGATIVE_PROBE_NOISE" in all_facts_md
+
+
+@pytest.mark.parametrize("title", ["LDAP injection", "NoSQL injection", "Arbitrary code execution"])
+def test_template_remediation_keeps_injection_and_execution_coverage(title: str) -> None:
+    guidance = reporting._build_general_remediation({"title": title}, None, False)
+    assert any("Eliminate untrusted input" in reminder for reminder in guidance)
+
+
+def test_project_report_bounds_ordinary_facts_and_filters_fallback(report_client: TestClient) -> None:
+    proj_id = report_client.post(
+        "/projects", json={"title": "Export fixture", "origin": "fixture.invalid", "goal": "Summarize records"},
+    ).json()["project"]["id"]
+    path = f"/projects/{proj_id}/report"
+    insert_fact = (
+        "INSERT INTO facts (id, project_id, description, kind, test_result, created_at) "
+        "VALUES (?, ?, ?, ?, ?, '2026-01-01T00:00:00Z')"
+    )
+    large = "Ordinary note " + "x" * (128 * 1024) + "UNLINKED_TAIL_MARKER"
+    with db.get_conn() as conn:
+        conn.execute(insert_fact, ("f001", proj_id, large, "observation", None))
+    default_md = report_client.get(path).text
+    assert "- [f001] Ordinary note" in default_md
+    assert "UNLINKED_TAIL_MARKER" not in default_md
+    assert len(default_md) < 1024
+    assert large in report_client.get(path, params={"include_all_facts": "true"}).text
+
+    negative = "Password review inconclusive: NEGATIVE_FALLBACK_MARKER"
+    with db.get_conn() as conn:
+        conn.execute(insert_fact, ("f002", proj_id, negative, "negative_result", "inconclusive"))
+    default_md = report_client.get(path).text
+    assert "## Key Findings\n- None recorded" in default_md
+    assert negative not in default_md
+    assert "Omitted 1 negative/inconclusive exploration facts" in default_md
+    assert negative in report_client.get(path, params={"include_all_facts": "true"}).text
+
+    positive = "Password review summary is ready"
+    description = positive.ljust(490) + "[Full output: artifact/art_fallback]"
+    with db.get_conn() as conn:
+        conn.execute(insert_fact, ("f003", proj_id, description, "observation", "supported"))
+    default_md = report_client.get(path).text
+    assert f"## Key Findings\n- {positive} [Artifact art_fallback]\n" in default_md
+    assert negative not in default_md
+
+
+def test_project_report_default_does_not_reuse_full_finding_proof(report_client: TestClient) -> None:
+    proj_id = report_client.post(
+        "/projects", json={"title": "Proof fixture", "origin": "fixture.invalid", "goal": "Summarize records"},
+    ).json()["project"]["id"]
+    marker = "RAW_PROOF_FIXTURE_MARKER"
+    seeded = _seed_step_fact_artifact_finding(
+        report_client, proj_id, step_desc="Record documentation", worker="fixture",
+        fact_desc="Observation from the fixture", artifact_text=marker,
+        finding_kind="configuration", severity="medium", title="Fixture finding", finding_desc="",
+    )
+    fid = seeded["finding"]["id"]
+    path = f"/projects/{proj_id}/report"
+    assert marker not in report_client.get(path).text  # Empty template description must not fall back to full proof.
+
+    detail = "VERIFICATION_DETAIL_FIXTURE_MARKER"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET verification=?, verification_detail=? WHERE project_id=? AND id=?",
+            (detail, detail, proj_id, fid),
+        )
+    assert report_client.get(path).text.count(detail) == 1
+
+    long_detail = "LONG_VERIFICATION_FIXTURE_MARKER " + "x" * 300
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=?, verification=?, verification_detail=? WHERE project_id=? AND id=?",
+            (f"Confirmed: {long_detail}", long_detail, long_detail, proj_id, fid),
+        )
+    assert report_client.get(path).text.count("LONG_VERIFICATION_FIXTURE_MARKER") == 1
+
+    tail_detail = "Verification outside the description preview"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=?, verification=?, verification_detail=? WHERE project_id=? AND id=?",
+            (f"Summary {'x' * 300} {tail_detail}", tail_detail, tail_detail, proj_id, fid),
+        )
+    default_md = report_client.get(path).text
+    assert f"**Verification**: {tail_detail}" in default_md
+    assert default_md.count(tail_detail) == 1
+
+    crossing_detail = "VERIFICATION_ACROSS_CUTOFF " + "y" * 170
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=?, verification=?, verification_detail=? WHERE project_id=? AND id=?",
+            (f"Description context {'x' * 90} {crossing_detail}", crossing_detail, crossing_detail, proj_id, fid),
+        )
+    default_md = report_client.get(path).text
+    assert f"**Verification**: {crossing_detail}" in default_md
+    assert default_md.count("VERIFICATION_ACROSS_CUTOFF") == 1
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=?, verification=?, verification_detail=? WHERE project_id=? AND id=?",
+            ("The observation remains unverified. [Full output: artifact/art-ref-verified]", "verified", "verified", proj_id, fid),
+        )
+    default_md = report_client.get(path).text
+    assert "**Verification**: verified\n" in default_md
+    assert "The observation remains unverified. [Artifact art-ref-verified]" in default_md
+
+    link_description = "[Evidence](https://example.invalid/verified?id=1&amp;page=2)"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=? WHERE project_id=? AND id=?",
+            (link_description, proj_id, fid),
+        )
+    default_md = report_client.get(path).text
+    assert "**Verification**: verified\n" in default_md
+    link = next(line for line in default_md.splitlines() if line.startswith("[Evidence]("))
+    destination = unescape(link.removeprefix("[Evidence](").removesuffix(")"))
+    assert parse_qs(urlsplit(destination).query) == {"id": ["1"], "page": ["2"]}
+
+    exact_detail = "Exact verification " + "z" * (239 - len("Exact verification "))
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=?, verification=? WHERE project_id=? AND id=?",
+            (f"{exact_detail} continued", exact_detail, proj_id, fid),
+        )
+    default_md = report_client.get(path).text
+    assert f"**Verification**: {exact_detail}\n" in default_md
+    assert f"{exact_detail}…" in default_md
+
+    marked_description = f"Description context {'x' * 90} *{crossing_detail}*"
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE findings SET description=?, verification=? WHERE project_id=? AND id=?",
+            (marked_description, crossing_detail, proj_id, fid),
+        )
+    default_md = report_client.get(path).text
+    assert f"**Verification**: {crossing_detail}\n" in default_md
+    assert f"{marked_description[:239]}…" in default_md
+
+    with db.get_conn() as conn:
+        reporting.save_cached_model_report(
+            conn, proj_id, fid,
+            {"composer_source": "model", "vulnerability_proof": f"Stored report proof: {marker}"},
+            evidence_fingerprint="fixture",
+        )
+    default_md = report_client.get(path).text
+    assert f"- **Linked Fact**: `{seeded['fact']['id']}`" in default_md
+    assert marker not in default_md
+    full_md = report_client.get(path, params={"include_all_facts": "true"}).text
+    assert f"Stored report proof: {marker}" in full_md
+
+    dup = report_client.post(
+        f"/projects/{proj_id}/findings",
+        json={
+            "fact_id": seeded["fact"]["id"], "title": "Folded fixture finding",
+            "description": "Folded supporting note " + "x" * 1024 + "FOLDED_TAIL_MARKER",
+        },
+    ).json()
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO finding_curations (project_id, finding_id, canonical_finding_id, findings_fingerprint, updated_at) "
+            "VALUES (?, ?, ?, 'fixture', '2026-01-01T00:00:00Z')",
+            (proj_id, dup["id"], fid),
+        )
+    default_md = report_client.get(path).text
+    assert "Confirmed Findings: 1" in default_md
+    assert "Folded fixture finding" not in default_md
+    assert f"**Consolidated Duplicates**: `{dup['id']}`" in default_md
+    assert f"**Corroborating Evidence**:\n- `{dup['id']}` " in default_md
+    assert "Folded supporting note" in default_md
+    assert "FOLDED_TAIL_MARKER" not in default_md
+    assert "FOLDED_TAIL_MARKER" in report_client.get(path, params={"include_all_facts": "true"}).text
+
+    for opening, closing in (("```", "```"), ("~~~", "~~~"), ("<pre>", "</pre>")):
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE findings SET description=? WHERE project_id=? AND id=?",
+                (f"{opening}\nLiteral preview {'x' * 300}\n{closing}", proj_id, fid),
+            )
+        default_md = report_client.get(path).text
+        assert "Literal preview" in default_md
+        assert f"\n{opening}" not in default_md
+        assert "## Supporting Facts" in default_md

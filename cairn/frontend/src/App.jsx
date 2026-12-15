@@ -2429,11 +2429,22 @@ function NewProjectModal({ onClose, onCreated, runAction, initial = null }) {
   );
 }
 
-function ProjectResultsPanel({ project, results, facts, steps, completedGoals, keyFindings, onExport, onViewFact }) {
+function ProjectResultsPanel({
+  project,
+  results,
+  facts,
+  steps,
+  completedGoals,
+  keyFindings,
+  onExport,
+  onViewFact,
+  onCurate = null,
+  curating = false,
+}) {
   const { t } = useI18n();
   const [expandedGoals, setExpandedGoals] = useState(() => new Set());
   const [expandedFindings, setExpandedFindings] = useState(() => new Set());
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpenOverride, setPanelOpenOverride] = useState(null);
 
   const toggleExpanded = (setter, id) => {
     setter((current) => {
@@ -2463,6 +2474,9 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
 
   const totalSteps = results?.total_steps ?? steps.length;
   const totalFacts = results?.total_facts ?? facts.length;
+  const defaultPanelOpen = Math.max(totalFacts, facts.length) <= 20 && keyFindings.length <= 12;
+  const panelOpen = panelOpenOverride ?? defaultPanelOpen;
+  const factIds = new Set(facts.map((fact) => fact.id));
 
   return (
     <section className={cn("project-results-panel", !panelOpen && "panel-collapsed")}>
@@ -2471,7 +2485,7 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
           className="project-results-toggle"
           type="button"
           aria-expanded={panelOpen}
-          onClick={() => setPanelOpen(!panelOpen)}
+          onClick={() => setPanelOpenOverride((open) => !(open ?? defaultPanelOpen))}
         >
           <div className="project-results-heading">
             <span className="project-results-status">
@@ -2487,12 +2501,24 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
           </div>
           <ChevronDown className={cn("panel-chevron", panelOpen && "expanded")} size={20} />
         </button>
-        {panelOpen && (
+        <div className="project-results-actions">
+          {onCurate && (
+            <button
+              className="ghost-button compact"
+              type="button"
+              disabled={curating}
+              title={t("results.curateHint")}
+              onClick={onCurate}
+            >
+              {curating ? <Loader2 className="spin" size={16} /> : <Sparkles size={16} />}
+              {t(curating ? "results.curating" : "results.curateFindings")}
+            </button>
+          )}
           <button className="primary-outline compact" type="button" onClick={onExport}>
             <Download size={16} />
             {t("results.exportReport")}
           </button>
-        )}
+        </div>
       </header>
 
       {panelOpen && (
@@ -2535,10 +2561,18 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
           {keyFindings.length > 0 ? (
             <div className="finding-list">
               {keyFindings.map((finding, index) => {
-                const findingKey = finding.id || index;
+                const findingKey = finding.id ?? index;
                 const expanded = expandedFindings.has(findingKey);
-                const meta = findingMeta(finding.description);
-                const text = findingText(finding.description);
+                const description = String(finding.description || "");
+                const meta = findingMeta(`${finding.title || ""} ${description}`);
+                const text = finding.title
+                  ? {
+                    title: finding.title,
+                    body: description,
+                    preview: description.slice(0, 150),
+                    canExpand: description.length > 150,
+                  }
+                  : findingText(description);
                 const bodyId = `finding-body-${index}`;
                 return (
                   <article className="finding-card" key={findingKey}>
@@ -2568,10 +2602,12 @@ function ProjectResultsPanel({ project, results, facts, steps, completedGoals, k
                           <ChevronDown className={cn(expanded && "expanded")} size={14} />
                         </button>
                       )}
-                      <button className="finding-fact-link" type="button" onClick={() => onViewFact(finding.id)}>
-                        {t("results.viewFact")}
-                        <ChevronRight size={14} />
-                      </button>
+                      {factIds.has(finding.fact_id) && (
+                        <button className="finding-fact-link" type="button" onClick={() => onViewFact(finding.fact_id)}>
+                          {t("results.viewFact")}
+                          <ChevronRight size={14} />
+                        </button>
+                      )}
                     </div>
                   </article>
                 );
@@ -2627,6 +2663,7 @@ function ProjectWorkspace({
   const [collapsedNodeIds, setCollapsedNodeIds] = useState(() => new Set());
   const [graphSearch, setGraphSearch] = useState("");
   const [searchMatchIndex, setSearchMatchIndex] = useState(0);
+  const [curatingFindings, setCuratingFindings] = useState(false);
   const stopStatusPoll = useRef(null);
   const [workspaceReadGate] = useState(createSerialReadGate);
   const [overviewReadGate] = useState(createSerialReadGate);
@@ -2753,6 +2790,7 @@ function ProjectWorkspace({
     setCollapsedNodeIds(new Set());
     setGraphSearch("");
     setSearchMatchIndex(0);
+    setCuratingFindings(false);
     lastWorkspaceProject.current = null;
     previousTraceRefreshStatus.current = null;
     load({ finishLoading: true });
@@ -2809,7 +2847,9 @@ function ProjectWorkspace({
   const completedGoals = (results?.goals || detail?.goals || []).filter(
     (goal) => goal.status === "completed",
   );
-  const keyFindings = results?.key_findings || [];
+  const keyFindings = detail?.findings?.length
+    ? detail.findings
+    : (results?.key_findings || []).map((fact) => ({ ...fact, fact_id: fact.id }));
   const selectedFactIds = selected?.type === "fact" ? [selected.id] : facts.length ? ["origin"] : [];
   const selectedStep = selected?.type === "step" ? steps.find((step) => step.id === selected.id) : null;
 
@@ -3004,6 +3044,46 @@ function ProjectWorkspace({
     await runAction(null, () => downloadFromApi(`/projects/${project.id}/report`, `${project.id}-report.md`));
   };
 
+  const curateProjectFindings = async () => {
+    if (curatingFindings || !project?.id) return;
+    const snapshot = authController.capture();
+    const viewGeneration = workspaceViewGeneration.current;
+    const targetProjectId = project.id;
+    setCuratingFindings(true);
+    try {
+      const summary = await apiRequest(`/api/projects/${targetProjectId}/curate`, { method: "POST" });
+      if (
+        workspaceViewGeneration.current !== viewGeneration
+        || currentProjectId.current !== targetProjectId
+        || !authController.isCurrent(snapshot)
+      ) return;
+      setToast({
+        type: "success",
+        messageKey: "results.curatedSummary",
+        messageParams: {
+          total: Number(summary?.total_findings || 0),
+          canonical: Number(summary?.canonical_count || 0),
+          duplicates: Number(summary?.duplicate_count || 0),
+        },
+      });
+    } catch (error) {
+      if (
+        workspaceViewGeneration.current !== viewGeneration
+        || currentProjectId.current !== targetProjectId
+        || !authController.isCurrent(snapshot)
+      ) return;
+      setToast({ type: "danger", ...toastMessage(error, { messageKey: "results.curateFailed" }) });
+    } finally {
+      if (
+        workspaceViewGeneration.current === viewGeneration
+        && currentProjectId.current === targetProjectId
+        && authController.isCurrent(snapshot)
+      ) {
+        setCuratingFindings(false);
+      }
+    }
+  };
+
   if (loading) {
     return <EmptyState icon={Loader2} title={t("workspace.loading")} />;
   }
@@ -3130,6 +3210,7 @@ function ProjectWorkspace({
       </section>
       {project.status === "completed" && (
         <ProjectResultsPanel
+          key={project.id}
           project={project}
           results={results}
           facts={facts}
@@ -3137,6 +3218,8 @@ function ProjectWorkspace({
           completedGoals={completedGoals}
           keyFindings={keyFindings}
           onExport={exportResultsReport}
+          onCurate={curateProjectFindings}
+          curating={curatingFindings}
           onViewFact={(factId) => {
             setSelected({ type: "fact", id: factId });
             setTab("details");

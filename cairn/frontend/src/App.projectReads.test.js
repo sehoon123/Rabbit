@@ -84,13 +84,14 @@ test("ProjectResultsPanel renders report metrics, collapsed summaries, and typed
     "Service fingerprint collected ",
     "Response behavior observed ",
   ].map((prefix) => prefix + "evidence ".repeat(35));
+  const facts = descriptions.map((description, index) => ({ id: `fact-${index}`, description }));
   const html = render({
     project: { title: "sqli-admin-password" },
     results: { total_steps: 13, total_facts: 14 },
-    facts: [],
+    facts,
     steps: [],
     completedGoals: [{ id: "goal-1", description: "Extract the database", completion_description: longSummary }],
-    keyFindings: descriptions.map((description, index) => ({ id: `fact-${index}`, description })),
+    keyFindings: facts.map((fact) => ({ ...fact, fact_id: fact.id })),
     onExport: empty,
     onViewFact: empty,
   });

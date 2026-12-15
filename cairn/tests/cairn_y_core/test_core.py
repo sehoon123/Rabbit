@@ -87,7 +87,10 @@ def test_completed_project_results_campaign_and_markdown_report(client):
     assert "## Goal: g" in report.text
     assert f"### Result\n{completion}" in report.text
     assert "## Key Findings\n- Admin credential exposed password access" in report.text
-    assert "## All Facts\n- [origin] Admin credential exposed password access" in report.text
+    assert "## Supporting Facts\n- [origin] Admin credential exposed password access" in report.text
+    full = client.get(f"/projects/{project_id}/report", params={"include_all_facts": "true"})
+    assert full.status_code == 200
+    assert "## All Facts\n- [origin] Admin credential exposed password access" in full.text
 
 
 def test_results_endpoints_reject_unknown_projects(client):
