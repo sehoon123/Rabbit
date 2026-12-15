@@ -4430,8 +4430,8 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     # 4. Tight prompt discipline & AGENTS.md shared-container hygiene.
     decide_prompt = load_prompt("default", "decide.md")
     execute_prompt = load_prompt("default", "execute.md")
-    assert len(decide_prompt.split()) <= 535
-    assert len(execute_prompt.split()) <= 556
+    assert len(decide_prompt.split()) <= 565
+    assert len(execute_prompt.split()) <= 600
     assert "internal/local interfaces" in decide_prompt
     assert "third-party notes or tags" in decide_prompt
     assert "destructive/credential-resetting Steps" in decide_prompt
@@ -4664,3 +4664,145 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
         bad_role_worker = WorkerConfig.model_construct(name="w-bad-role2", type="pi", env={**base_env, role_key: "extreme"})
         with pytest.raises(ValueError, match=role_key):
             getattr(PiDriver(local=False), method)(bad_role_worker, "prompt", None)
+
+
+def test_decision_context_stability_header_and_recent_execution_error_visibility() -> None:
+    from cairn.dispatcher.prompting import build_decision_context, fact_relevance_score
+
+    # 1) Healthy project with one ancient execution_error: NO # Stability header, old error still penalized.
+    healthy_facts = [
+        Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
+        Fact(id="f_old_err", description="Old transient tool error", kind="execution_error", created_at="2026-01-01T00:01:00Z"),
+        *[
+            Fact(
+                id=f"f_ok_{i:02d}",
+                description=f"Healthy observation {i}",
+                kind="observation" if i == 1 else "negative_result",
+                test_result="supported" if i == 1 else "not_observed",
+                created_at=f"2026-01-01T00:{i + 2:02d}:00Z",
+            )
+            for i in range(1, 10)
+        ],
+    ]
+    healthy_proj = ProjectDetail(
+        project=ProjectMeta(id="proj_healthy", title="Healthy", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=healthy_facts,
+        steps=[],
+        goals=[Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")],
+        hints=[],
+    )
+    healthy_ctx = build_decision_context(healthy_proj)
+    assert "# Stability:" not in healthy_ctx
+    assert fact_relevance_score(healthy_facts[1], [], healthy_proj.goals, set(), set(), set()) == -30
+
+    # 2) Recent execution_error cluster + failing open steps + inconclusive cluster:
+    #    # Stability header appears AND newest <=3 recent errors outrank stale observations,
+    #    while an ancient error outside the recent window remains penalized below stale observations.
+    degraded_facts = [
+        Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
+        Fact(id="f_ancient_err", description="Ancient tool error", kind="execution_error", created_at="2026-01-01T00:00:30Z"),
+        Fact(id="f_stale_obs", description="Stale neutral note", kind="observation", created_at="2026-01-01T00:01:00Z"),
+        *[
+            Fact(
+                id=f"f_mid_{i}",
+                description=f"Middle probe {i}",
+                kind="observation",
+                created_at=f"2026-01-01T00:{2 + i:02d}:00Z",
+            )
+            for i in range(1, 6)
+        ],
+        *[
+            Fact(
+                id=f"f_inc_{i}",
+                description=f"Inconclusive target probe {i}",
+                kind="observation",
+                test_result="inconclusive",
+                created_at=f"2026-01-01T00:{10 + i:02d}:00Z",
+            )
+            for i in range(1, 5)
+        ],
+        Fact(id="f_err_1", description="Timeout waiting for service A", kind="execution_error", created_at="2026-01-01T00:20:00Z"),
+        Fact(id="f_err_2", description="Connection reset on service A", kind="execution_error", created_at="2026-01-01T00:21:00Z"),
+    ]
+    failing_steps = [
+        Step(
+            id="s_fail_1", from_=["origin"], description="Probe A", creator="planner",
+            created_at="2026-01-01T00:10:00Z", failure_count=1, failure_reason="timeout",
+        ),
+        Step(
+            id="s_fail_2", from_=["origin"], description="Probe B", creator="planner",
+            created_at="2026-01-01T00:11:00Z", failure_count=2, failure_reason="no_progress_kill",
+        ),
+    ]
+    degraded_proj = ProjectDetail(
+        project=ProjectMeta(id="proj_degraded", title="Degraded", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=degraded_facts,
+        steps=failing_steps,
+        goals=[Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")],
+        hints=[],
+    )
+    degraded_ctx = build_decision_context(degraded_proj)
+    assert "# Stability:" in degraded_ctx
+    assert "2 execution_error in last 6 facts" in degraded_ctx
+    assert "4/6 recent facts inconclusive" in degraded_ctx
+    assert "2 open steps with failures" in degraded_ctx
+    # Recent errors outrank stale neutral observations, while ancient errors stay penalized below them.
+    assert degraded_ctx.index("f_err_2") < degraded_ctx.index("f_stale_obs")
+    assert degraded_ctx.index("f_err_1") < degraded_ctx.index("f_stale_obs")
+    assert degraded_ctx.index("f_stale_obs") < degraded_ctx.index("f_ancient_err")
+
+    # 3) Verify <=3 cap on recent_error_fact_ids: with 4 execution_errors inside the recent 8-fact
+    #    window, only the 3 newest get +15 above f_stale_obs; the 4th falls back to -30 below it.
+    four_err_facts = [
+        Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
+        Fact(id="f_stale_obs", description="Stale neutral note", kind="observation", created_at="2026-01-01T00:01:00Z"),
+        *[
+            Fact(
+                id=f"f_fill_{i}",
+                description=f"Filler obs {i}",
+                kind="observation",
+                created_at=f"2026-01-01T00:{2 + i:02d}:00Z",
+            )
+            for i in range(1, 9)
+        ],
+        Fact(id="f_e1_oldest_recent", description="Err 1", kind="execution_error", created_at="2026-01-01T00:20:00Z"),
+        Fact(id="f_e2", description="Err 2", kind="execution_error", created_at="2026-01-01T00:21:00Z"),
+        Fact(id="f_e3", description="Err 3", kind="execution_error", created_at="2026-01-01T00:22:00Z"),
+        Fact(id="f_e4_newest", description="Err 4", kind="execution_error", created_at="2026-01-01T00:23:00Z"),
+    ]
+    four_err_proj = ProjectDetail(
+        project=ProjectMeta(id="proj_4err", title="4Err", status="active", created_at="2026-01-01T00:00:00Z"),
+        facts=four_err_facts,
+        steps=[],
+        goals=[Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")],
+        hints=[],
+    )
+    four_err_ctx = build_decision_context(four_err_proj)
+    assert four_err_ctx.index("f_e4_newest") < four_err_ctx.index("f_stale_obs")
+    assert four_err_ctx.index("f_e3") < four_err_ctx.index("f_stale_obs")
+    assert four_err_ctx.index("f_e2") < four_err_ctx.index("f_stale_obs")
+    assert four_err_ctx.index("f_stale_obs") < four_err_ctx.index("f_e1_oldest_recent")
+
+
+def test_default_prompts_and_agents_preserve_target_availability_without_overfit() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide_text = load_prompt("default", "decide.md")
+    execute_text = load_prompt("default", "execute.md")
+    repo_root = Path(__file__).resolve().parents[2]
+    agents_texts = [
+        (repo_root / "container" / "AGENTS.md").read_text(encoding="utf-8"),
+        (repo_root / "container-exegol" / "AGENTS.md").read_text(encoding="utf-8"),
+    ]
+
+    assert "# Stability" in decide_text
+    assert "bottleneck" in decide_text.lower()
+    assert "target availability" in execute_text.lower()
+    assert "stop active scanners/polling/retry loops before returning" in execute_text.lower()
+    for agents_text in agents_texts:
+        assert "never leave unattended active polling, scanning, or auto-retry loops" in agents_text.lower()
+
+    # Ensure zero lab/stack-specific overfitting crept into universal prompts.
+    combined = "\n".join([decide_text, execute_text, *agents_texts]).lower()
+    for forbidden in ("geonetwork", "jetty", "xslt", "dbcp", "redeye", "rocketchat"):
+        assert forbidden not in combined

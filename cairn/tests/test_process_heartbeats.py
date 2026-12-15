@@ -318,3 +318,127 @@ def test_kill_tagged_tree_uses_stdout_true_skips_redundant_scan_and_omits_host_p
     with caplog.at_level(logging.WARNING, logger=process_module.__name__):
         proc2.kill()
     assert "tagged kill found no running container processes" in caplog.text
+
+
+def test_managed_process_reaps_tagged_orphans_on_normal_and_timeout_exit(caplog) -> None:
+    import logging
+
+    for exit_code, reap_exit_code, expect_log in (
+        (0, 0, True),    # Normal exit with surviving orphan -> reaped + INFO logged
+        (124, 0, True),  # Container-side timeout(1) exit 124 -> reaped + INFO logged
+        (0, 1, False),   # Normal clean exit with no orphans -> no INFO noise
+    ):
+        reap_cmds: list[list[str]] = []
+        created_tags: list[str] = []
+
+        class _ExitApi:
+            def exec_create(self, container_id, cmd, **kwargs):
+                created_tags.append(kwargs["environment"]["CAIRN_EXEC_TAG"])
+                return {"Id": f"exec-{exit_code}"}
+
+            def exec_start(self, *args, **kwargs):
+                yield (b"done\n", None)
+
+            def exec_inspect(self, exec_id):
+                return {"Running": False, "ExitCode": exit_code}
+
+        def _exec_run(cmd, **kwargs):
+            reap_cmds.append(list(cmd))
+            return SimpleNamespace(exit_code=reap_exit_code)
+
+        container = SimpleNamespace(
+            id="ctr-reap", name="ctr-reap", exec_run=_exec_run, client=SimpleNamespace(api=_ExitApi()),
+        )
+        proc = ManagedProcess(container, ["worker"], {})
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=process_module.__name__):
+            proc.start()
+            result = proc.communicate(timeout=5.0)
+
+        assert result.returncode == exit_code
+        assert len(reap_cmds) == 1
+        assert created_tags[0] in reap_cmds[0]
+        assert "is_in_tmux" in reap_cmds[0][2]
+        assert ("reaped residual container processes" in caplog.text) is expect_log
+
+    # Non-DockerException transport error during post-exit cleanup must NOT discard ProcessResult
+    # and must NOT retry a second time on the {} fallback.
+    err_calls = {"count": 0}
+
+    class _OkApi:
+        def exec_create(self, *args, **kwargs):
+            return {"Id": "exec-ok"}
+
+        def exec_start(self, *args, **kwargs):
+            yield (b'{"accepted": true}\n', None)
+
+        def exec_inspect(self, exec_id):
+            return {"Running": False, "ExitCode": 0}
+
+    def _failing_exec_run(cmd, **kwargs):
+        err_calls["count"] += 1
+        raise ConnectionError("docker socket reset")
+
+    err_container = SimpleNamespace(
+        id="ctr-err", name="ctr-err", exec_run=_failing_exec_run, client=SimpleNamespace(api=_OkApi()),
+    )
+    proc_err = ManagedProcess(err_container, ["worker"], {})
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=process_module.__name__):
+        proc_err.start()
+        res_err = proc_err.communicate(timeout=5.0)
+    assert res_err.returncode == 0
+    assert res_err.stdout == '{"accepted": true}\n'
+    assert err_calls["count"] == 1
+    assert "failed to kill tagged container exec tree" in caplog.text
+
+
+def test_local_process_reaps_residual_group_safely(monkeypatch, tmp_path) -> None:
+    # Verify POSIX residual-group reaping contract deterministically on all platforms.
+    signals_sent: list[tuple[int, int]] = []
+    alive_checks = {"count": 0}
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        signals_sent.append((pgid, sig))
+        if sig == 0:
+            alive_checks["count"] += 1
+            if alive_checks["count"] >= 3:
+                raise ProcessLookupError()
+
+    monkeypatch.setattr(local_process_module.os, "name", "posix", raising=False)
+    monkeypatch.setattr(local_process_module.os, "getpgrp", lambda: 100, raising=False)
+    monkeypatch.setattr(local_process_module.os, "killpg", _fake_killpg, raising=False)
+    monkeypatch.setattr(local_process_module.time, "sleep", lambda _s: None)
+
+    proc = LocalProcess(["true"], cwd=str(tmp_path), env={})
+    # Safety guard: refuses to signal own dispatcher process group or invalid pgid.
+    proc._pgid = 100
+    assert proc._reap_residual_group() is False
+    proc._pgid = 1
+    assert proc._reap_residual_group() is False
+    assert signals_sent == []
+
+    # Active orphan in child pgid -> probe(0), SIGTERM, exits on follow-up probe(0) without SIGKILL.
+    sigkill = getattr(local_process_module.signal, "SIGKILL", None)
+    if sigkill is None:
+        monkeypatch.setattr(local_process_module.signal, "SIGKILL", 9, raising=False)
+        sigkill = 9
+    proc._pgid = 4242
+    assert proc._reap_residual_group() is True
+    assert signals_sent[0] == (4242, 0)
+    assert signals_sent[1] == (4242, local_process_module.signal.SIGTERM)
+    assert (4242, sigkill) not in signals_sent
+
+    # Stubborn orphan ignoring SIGTERM -> escalates to SIGKILL.
+    signals_sent.clear()
+    monkeypatch.setattr(
+        local_process_module.os,
+        "killpg",
+        lambda pgid, sig: signals_sent.append((pgid, sig)),
+        raising=False,
+    )
+    ticks = iter([0.0, 0.2, 0.6])
+    monkeypatch.setattr(local_process_module.time, "monotonic", lambda: next(ticks, 1.0))
+    assert proc._reap_residual_group() is True
+    assert (4242, local_process_module.signal.SIGTERM) in signals_sent
+    assert (4242, sigkill) in signals_sent

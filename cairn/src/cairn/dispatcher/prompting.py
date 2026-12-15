@@ -42,6 +42,8 @@ EXECUTE_FINDINGS_MAX_BYTES = 12 * 1024
 EXECUTE_UNREF_CAP_FACT_MAX_BYTES = 20 * 1024
 EXECUTE_UNREF_CAP_FACT_MAX_COUNT = 8
 _RECENT_DECISION_FACT_WINDOW = 8
+_RECENT_ERROR_FACT_WINDOW = 3
+_STABILITY_RECENT_FACT_WINDOW = 6
 _PROGRESS_PLATEAU_FACT_THRESHOLD = 6
 _HTTP_METHOD_PREFIX_RE = re.compile(
     r"^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+",
@@ -129,6 +131,7 @@ def fact_relevance_score(
     goals,
     capability_fact_ids: set[str] | None = None,
     recent_fact_ids: set[str] | None = None,
+    recent_error_fact_ids: set[str] | None = None,
 ) -> int:
     """Score a fact using the explicit signals available in the project graph."""
     score = 0
@@ -144,7 +147,10 @@ def fact_relevance_score(
     if recent_fact_ids and fact.id in recent_fact_ids and fact.kind != "execution_error":
         score += 35
     if fact.kind == "execution_error":
-        score -= 30
+        if recent_error_fact_ids and fact.id in recent_error_fact_ids:
+            score += 15
+        else:
+            score -= 30
     return score
 
 
@@ -743,6 +749,27 @@ def build_decision_context(
             f"# Progress: 0 new actionable findings or capabilities in the last "
             f"{stagnant_streak} facts\n"
         )
+    recent_stability_window = non_origin_facts[-_STABILITY_RECENT_FACT_WINDOW:]
+    recent_exec_errors = sum(1 for _, f in recent_stability_window if f.kind == "execution_error")
+    recent_inconclusive = sum(
+        1 for _, f in recent_stability_window if getattr(f, "test_result", None) == "inconclusive"
+    )
+    failing_open_steps = [s for s in open_steps if (getattr(s, "failure_count", None) or 0) >= 1]
+    stability_bits: list[str] = []
+    if recent_exec_errors >= 2:
+        stability_bits.append(
+            f"{recent_exec_errors} execution_error in last {len(recent_stability_window)} facts"
+        )
+    if recent_inconclusive >= 4:
+        stability_bits.append(
+            f"{recent_inconclusive}/{len(recent_stability_window)} recent facts inconclusive"
+        )
+    if len(failing_open_steps) >= 2:
+        reasons = Counter((getattr(s, "failure_reason", None) or "failed") for s in failing_open_steps)
+        reason_summary = ", ".join(f"{reason}={count}" for reason, count in reasons.most_common(3))
+        stability_bits.append(f"{len(failing_open_steps)} open steps with failures ({reason_summary})")
+    if stability_bits:
+        header += f"# Stability: {'; '.join(stability_bits)}\n"
     if mode == "ctf":
         header += (
             "# Mode: CTF\n"
@@ -846,6 +873,14 @@ def build_decision_context(
             reverse=True,
         )[:_RECENT_DECISION_FACT_WINDOW]
     }
+    recent_error_fact_ids = {
+        fact.id
+        for _, fact in [
+            item
+            for item in reversed(non_origin_facts[-_RECENT_DECISION_FACT_WINDOW:])
+            if item[1].kind == "execution_error"
+        ][:_RECENT_ERROR_FACT_WINDOW]
+    }
     ranked_facts = sorted(
         enumerate(project.facts),
         key=lambda item: (
@@ -855,6 +890,7 @@ def build_decision_context(
                 active_goals,
                 capability_fact_ids,
                 recent_fact_ids,
+                recent_error_fact_ids,
             ),
             item[0],
         ),

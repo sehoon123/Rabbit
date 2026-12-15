@@ -115,45 +115,52 @@ class ManagedProcess:
                 cancel_reason=self._cancel_reason,
                 no_progress=self._no_progress,
             )
-        deadline = time.monotonic() + timeout if timeout is not None else None
-        while not self._done.is_set():
-            if self._cancel_reason is not None:
-                break
-            poll_seconds: float | None = (
-                WATCHDOG_POLL_INTERVAL_SECONDS if self._no_progress_seconds is not None else None
-            )
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+        try:
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            while not self._done.is_set():
+                if self._cancel_reason is not None:
+                    break
+                poll_seconds: float | None = (
+                    WATCHDOG_POLL_INTERVAL_SECONDS if self._no_progress_seconds is not None else None
+                )
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._timed_out = True
+                        self.kill()
+                        break
+                    poll_seconds = remaining if poll_seconds is None else min(poll_seconds, remaining)
+                if self._wake.wait(timeout=poll_seconds):
+                    if self._done.is_set() or self._cancel_reason is not None:
+                        break
+                if (
+                    self._no_progress_seconds is not None
+                    and not self._done.is_set()
+                    and time.monotonic() - self._last_activity_ts > self._no_progress_seconds
+                ):
                     self._timed_out = True
+                    self._no_progress = True
                     self.kill()
                     break
-                poll_seconds = remaining if poll_seconds is None else min(poll_seconds, remaining)
-            if self._wake.wait(timeout=poll_seconds):
-                if self._done.is_set() or self._cancel_reason is not None:
-                    break
-            if (
-                self._no_progress_seconds is not None
-                and not self._done.is_set()
-                and time.monotonic() - self._last_activity_ts > self._no_progress_seconds
-            ):
-                self._timed_out = True
-                self._no_progress = True
-                self.kill()
-                break
-        if self._reader.is_alive():
-            self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
-        if self._reader.is_alive():
-            self._close_stream(self._stream)
-            self._reader.join(timeout=1.0)
-        if self._reader.is_alive():
-            if self._returncode is None:
-                self._returncode = 137
-            self._done.set()
-        self._done.wait(timeout=0)
-        self._stop_heartbeat()
-        if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=1.0)
+            if self._reader.is_alive():
+                self._reader.join(timeout=EXEC_KILL_JOIN_TIMEOUT_SECONDS)
+            if self._reader.is_alive():
+                self._close_stream(self._stream)
+                self._reader.join(timeout=1.0)
+            if self._reader.is_alive():
+                if self._returncode is None:
+                    self._returncode = 137
+                self._done.set()
+            self._done.wait(timeout=0)
+        finally:
+            self._stop_heartbeat()
+            if self._heartbeat_thread is not None and self._heartbeat_thread.is_alive():
+                self._heartbeat_thread.join(timeout=1.0)
+            if self._exec_id is not None and self._kill_tagged_tree():
+                LOG.info(
+                    "reaped residual container processes after exec exit exec_id=%s tag=%s",
+                    self._exec_id, self._exec_tag,
+                )
         if self._read_error and not self._stderr:
             self._stderr.append(self._read_error)
         return ProcessResult(
@@ -292,6 +299,9 @@ class ManagedProcess:
 
     def _kill_tagged_tree(self) -> bool:
         """Kill container-namespace processes carrying CAIRN_EXEC_TAG without harming shared tmux sessions."""
+        exec_run = getattr(self._container, "exec_run", None)
+        if not callable(exec_run):
+            return False
         script = (
             'tag="$1"\n'
             'is_in_tmux() {\n'
@@ -332,7 +342,7 @@ class ManagedProcess:
         cmd = ["/bin/sh", "-c", script, "--", self._exec_tag]
         for exec_kwargs in ({"user": "0"}, {}):
             try:
-                result = self._container.exec_run(
+                result = exec_run(
                     cmd,
                     stdout=True,
                     stderr=False,
@@ -340,8 +350,8 @@ class ManagedProcess:
                 )
             except TypeError:
                 continue
-            except (APIError, DockerException) as exc:
-                if exec_kwargs:
+            except Exception as exc:
+                if exec_kwargs and isinstance(exc, (APIError, DockerException)):
                     continue
                 LOG.warning(
                     "failed to kill tagged container exec tree tag=%s container=%s error=%s",
