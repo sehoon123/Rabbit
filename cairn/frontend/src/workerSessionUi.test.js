@@ -4,10 +4,15 @@ import test from "node:test";
 
 import {
   buildWorkerSessionRows,
+  formatSessionBytes,
   formatSessionClock,
   formatSessionDuration,
+  formatToolArguments,
+  isSessionActive,
   progressDelta,
+  sessionEndpointUrl,
   sessionPhaseView,
+  sessionRawJsonlUrl,
 } from "./workerSessionUi.js";
 
 const fixtureUrl = new URL("../../tests/fixtures/worker_session.jsonl", import.meta.url);
@@ -105,4 +110,39 @@ test("phase, time, and progress helpers describe fixture snapshots", () => {
     status: "reset",
     delta: -880,
   });
+});
+
+test("execution-scoped session helpers handle Decide/Execute URLs, terminal phases, and verbatim args", () => {
+  assert.equal(
+    sessionEndpointUrl({ projectId: "proj_016", executionId: "exec-1", workerName: "w1", limit: 500 }),
+    "/api/projects/proj_016/executions/exec-1/session?limit=500",
+  );
+  assert.equal(
+    sessionEndpointUrl({ projectId: "proj_016", workerName: "w1", stepId: "s005", executionKind: "execute", limit: 500 }),
+    "/api/workers/w1/session?limit=500&project_id=proj_016&step_id=s005&kind=execute",
+  );
+  assert.equal(
+    sessionRawJsonlUrl({ projectId: "proj_016", executionId: "exec-1", download: false }),
+    "/api/projects/proj_016/executions/exec-1/session.jsonl",
+  );
+  assert.equal(
+    sessionRawJsonlUrl({ projectId: "proj_016", executionId: "exec-1", download: true }),
+    "/api/projects/proj_016/executions/exec-1/session.jsonl?download=1",
+  );
+  assert.equal(sessionRawJsonlUrl({ projectId: "proj_016", executionId: null }), null);
+
+  assert.equal(isSessionActive({ is_active: true }, "succeeded"), true);
+  assert.equal(isSessionActive({ is_active: false }, "running"), false);
+  assert.equal(isSessionActive(null, "succeeded"), false);
+  assert.equal(isSessionActive(null, "running"), true);
+
+  assert.deepEqual(sessionPhaseView({ phase: "starting" }), { label: "STARTING", tone: "thinking" });
+  assert.deepEqual(sessionPhaseView({ phase: "completed" }), { label: "COMPLETED", tone: "idle" });
+  assert.deepEqual(sessionPhaseView({ phase: "failed" }), { label: "FAILED", tone: "error" });
+  assert.deepEqual(sessionPhaseView({ phase: "cancelled" }), { label: "CANCELLED", tone: "muted" });
+
+  assert.equal(formatSessionBytes(512), "512 B");
+  assert.equal(formatSessionBytes(2048), "2.0 KB");
+  assert.equal(formatToolArguments({ command: "id && whoami" }), "id && whoami");
+  assert.match(formatToolArguments({ path: "/etc/passwd", offset: 1 }), /"path": "\/etc\/passwd"/);
 });

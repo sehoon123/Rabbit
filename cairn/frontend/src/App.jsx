@@ -100,10 +100,15 @@ import { buildFactGraph, fitFactGraph } from "./graphModel";
 import { findingText, findingType } from "./resultsPresentation.js";
 import {
   buildWorkerSessionRows,
+  formatSessionBytes,
   formatSessionClock,
   formatSessionDuration,
+  formatToolArguments,
+  isSessionActive,
   progressDelta,
+  sessionEndpointUrl,
   sessionPhaseView,
+  sessionRawJsonlUrl,
 } from "./workerSessionUi.js";
 import {
   INITIAL_PROJECT_DETAIL_REQUEST_STATE,
@@ -2932,7 +2937,19 @@ function ProjectWorkspace({
             <button
               className="decide-progress-badge"
               type="button"
-              onClick={() => setSessionViewer({ worker: project.decide.worker, stepId: null })}
+              onClick={() => {
+                const activeDecide = executionTraces.find(
+                  (item) => item.execution_kind === "decide" && (item.status === "claimed" || item.status === "running"),
+                );
+                setSessionViewer({
+                  projectId: project.id,
+                  executionId: activeDecide?.execution_id || null,
+                  executionKind: "decide",
+                  worker: project.decide.worker,
+                  stepId: null,
+                  status: activeDecide?.status || "running",
+                });
+              }}
             >
               <span aria-hidden="true">🧠</span>
               {t("workspace.decideInProgress")}
@@ -3071,7 +3088,13 @@ function ProjectWorkspace({
           executionTraces={executionTraces}
           executionTraceError={executionTraceError}
           onRefresh={load}
-          onViewWorkerSession={(worker, stepId) => setSessionViewer({ worker, stepId })}
+          onViewWorkerSession={(target, legacyStepId) => {
+            if (target && typeof target === "object") {
+              setSessionViewer({ projectId: project.id, ...target });
+            } else {
+              setSessionViewer({ projectId: project.id, worker: target, stepId: legacyStepId || null });
+            }
+          }}
           runAction={runAction}
         />
       </section>
@@ -3148,8 +3171,12 @@ function ProjectWorkspace({
       )}
       {sessionViewer && (
         <WorkerSessionModal
-          workerName={sessionViewer.worker}
-          stepId={sessionViewer.stepId}
+          projectId={sessionViewer.projectId || project.id}
+          executionId={sessionViewer.executionId || null}
+          executionKind={sessionViewer.executionKind || null}
+          workerName={sessionViewer.worker || null}
+          stepId={sessionViewer.stepId || null}
+          initialStatus={sessionViewer.status || null}
           onClose={() => setSessionViewer(null)}
         />
       )}
@@ -3940,7 +3967,7 @@ function traceValueText(value) {
   return JSON.stringify(value, null, 2);
 }
 
-function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
+function ExecutionTraceHistory({ projectId, traces, loadError = null, title, onViewSession = null }) {
   const { t, formatDateTime } = useI18n();
   const [openExecutionId, setOpenExecutionId] = useState(null);
   const [documents, setDocuments] = useState({});
@@ -3991,22 +4018,37 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title }) {
             const document = documents[trace.execution_id];
             return (
               <article className="execution-trace-item" key={trace.execution_id}>
-                <button
-                  className="execution-trace-toggle"
-                  type="button"
-                  onClick={() => toggleTrace(trace.execution_id)}
-                  aria-expanded={isOpen}
-                >
-                  <div>
-                    <strong>{traceKindLabel(t, trace.execution_kind)}</strong>
-                    <code>{trace.execution_id}</code>
-                  </div>
-                  <div className="execution-trace-summary-meta">
-                    <span>{traceStatusLabel(t, trace.status)}</span>
-                    <span>{trace.worker}</span>
-                    <span>{formatDateTime(trace.trace_created_at)}</span>
-                  </div>
-                </button>
+                <div className="execution-trace-row">
+                  <button
+                    className="execution-trace-toggle"
+                    type="button"
+                    onClick={() => toggleTrace(trace.execution_id)}
+                    aria-expanded={isOpen}
+                  >
+                    <div>
+                      <strong>
+                        {traceKindLabel(t, trace.execution_kind)}
+                        {trace.step_id ? ` · ${trace.step_id}` : ""}
+                      </strong>
+                      <code>{trace.execution_id}</code>
+                    </div>
+                    <div className="execution-trace-summary-meta">
+                      <span>{traceStatusLabel(t, trace.status)}</span>
+                      <span>{trace.worker}</span>
+                      <span>{formatDateTime(trace.trace_created_at)}</span>
+                    </div>
+                  </button>
+                  {onViewSession && (
+                    <button
+                      className="ghost-button compact execution-trace-session-btn"
+                      type="button"
+                      onClick={() => onViewSession(trace)}
+                    >
+                      <Terminal size={13} />
+                      {t("trace.viewSession")}
+                    </button>
+                  )}
+                </div>
                 {isOpen && (
                   <div className="execution-trace-document">
                     {loadingId === trace.execution_id && (
@@ -4095,6 +4137,20 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
   const stepTraces = step
     ? executionTraces.filter((trace) => trace.step_id === step.id)
     : [];
+  const activeStepTrace = stepTraces.find(
+    (trace) => trace.status === "claimed" || trace.status === "running",
+  ) || null;
+  const latestStepTrace = stepTraces[0] || null;
+  const openTraceSession = (trace) => {
+    onViewWorkerSession({
+      projectId: detail.project.id,
+      executionId: trace.execution_id,
+      executionKind: trace.execution_kind,
+      worker: trace.worker,
+      stepId: trace.step_id || null,
+      status: trace.status || null,
+    });
+  };
   const selectedFactKind = fact ? factKindMeta(t, fact.kind) : null;
   const selectedTestResult = fact?.test_result ? testResultMeta(t, fact.test_result) : null;
   const tabs = [
@@ -4176,6 +4232,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   traces={executionTraces}
                   loadError={executionTraceError}
                   title={t("trace.savedHistory")}
+                  onViewSession={openTraceSession}
                 />
               </>
             )}
@@ -4202,6 +4259,21 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                 {fact.producer_execution_id && (
                   <div className="detail-meta">
                     <span>{t("inspector.producerExecutionId")}: {fact.producer_execution_id}</span>
+                    <button
+                      className="primary-outline compact live-session-btn"
+                      type="button"
+                      onClick={() => onViewWorkerSession({
+                        projectId: detail.project.id,
+                        executionId: fact.producer_execution_id,
+                        executionKind: factTraces[0]?.execution_kind || "execute",
+                        worker: factTraces[0]?.worker || null,
+                        stepId: fact.producer_step_id || null,
+                        status: factTraces[0]?.status || "succeeded",
+                      })}
+                    >
+                      <Terminal size={14} />
+                      {t("inspector.viewSession")}
+                    </button>
                   </div>
                 )}
                 {fact.producer_execution_id && (
@@ -4210,6 +4282,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                     traces={factTraces}
                     loadError={executionTraceError}
                     title={t("trace.factHistory")}
+                    onViewSession={openTraceSession}
                   />
                 )}
               </div>
@@ -4217,16 +4290,32 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
             {step && (
               <div className="detail-card">
                 <span>{t("inspector.step")}</span>
-                {stepStatus === "in_progress" && step.worker && (
+                {stepStatus === "in_progress" && step.worker ? (
                   <button
                     className="primary-button compact live-session-btn"
                     type="button"
-                    onClick={() => onViewWorkerSession(step.worker, step.id)}
+                    onClick={() => onViewWorkerSession({
+                      projectId: detail.project.id,
+                      executionId: activeStepTrace?.execution_id || null,
+                      executionKind: "execute",
+                      worker: step.worker,
+                      stepId: step.id,
+                      status: activeStepTrace?.status || "running",
+                    })}
                   >
                     <span aria-hidden="true">🔴</span>
                     {t("inspector.liveSession")}
                   </button>
-                )}
+                ) : latestStepTrace ? (
+                  <button
+                    className="primary-outline compact live-session-btn"
+                    type="button"
+                    onClick={() => openTraceSession(latestStepTrace)}
+                  >
+                    <Terminal size={14} />
+                    {t("inspector.viewSession")}
+                  </button>
+                ) : null}
                 <div className="fact-heading">
                   <h3>{step.id}</h3>
                   {stepStatus && <Badge tone={stepStatusTone}>{stepStatusLabel(t, stepStatus)}</Badge>}
@@ -4258,6 +4347,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   traces={stepTraces}
                   loadError={executionTraceError}
                   title={t("trace.stepHistory")}
+                  onViewSession={openTraceSession}
                 />
               </div>
             )}
@@ -4321,6 +4411,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
               traces={executionTraces}
               loadError={executionTraceError}
               title={t("trace.toolHistory")}
+              onViewSession={openTraceSession}
             />
             {steps.map((item) => (
               <InspectorListItem
@@ -7056,10 +7147,27 @@ function WorkersPage({ runAction, setToast, confirmAction }) {
   );
 }
 
-function WorkerSessionModal({ workerName, stepId, onClose }) {
+function WorkerSessionModal({
+  projectId = null,
+  executionId = null,
+  executionKind = null,
+  workerName = null,
+  stepId = null,
+  initialStatus = null,
+  onClose,
+}) {
+  const { t } = useI18n();
   const [session, setSession] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [paused, setPaused] = useState(false);
+  const [viewMode, setViewMode] = useState("structured");
+  const [rawJsonl, setRawJsonl] = useState(null);
+  const [rawLoading, setRawLoading] = useState(false);
+  const [rawError, setRawError] = useState("");
+  const [expandAll, setExpandAll] = useState(false);
+  const [expandedItems, setExpandedItems] = useState({});
+  const [copiedKey, setCopiedKey] = useState(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [checkedAt, setCheckedAt] = useState(null);
   const [snapshotAt, setSnapshotAt] = useState(Date.now());
   const [now, setNow] = useState(Date.now());
@@ -7070,24 +7178,71 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
   const followingRef = useRef(true);
   const eventIdsRef = useRef(new Set());
   const progressRef = useRef(null);
+  const sessionRef = useRef(null);
+  const lastFetchKeyRef = useRef(null);
+
+  const resolvedProjectId = session?.project_id || projectId;
+  const resolvedExecutionId = session?.execution_id || executionId;
+  const resolvedKind = session?.execution_kind || executionKind;
+  const resolvedWorker = session?.worker || workerName;
+  const resolvedStepId = session?.step_id || stepId;
+  const activePolling = isSessionActive(session, initialStatus);
+  const endpointUrl = useMemo(
+    () => sessionEndpointUrl({ projectId, executionId, workerName, stepId, executionKind, limit: 500 }),
+    [projectId, executionId, workerName, stepId, executionKind],
+  );
+  const rawUrl = useMemo(
+    () => sessionRawJsonlUrl({ projectId: resolvedProjectId, executionId: resolvedExecutionId, download: false }),
+    [resolvedProjectId, resolvedExecutionId],
+  );
+  const downloadUrl = useMemo(
+    () => sessionRawJsonlUrl({ projectId: resolvedProjectId, executionId: resolvedExecutionId, download: true }),
+    [resolvedProjectId, resolvedExecutionId],
+  );
+
+  useEffect(() => {
+    setSession(null);
+    sessionRef.current = null;
+    lastFetchKeyRef.current = null;
+    setLoadError("");
+    setPaused(false);
+    setCheckedAt(null);
+    setFollowing(true);
+    followingRef.current = true;
+    setRawJsonl(null);
+    setRawError("");
+    setViewMode("structured");
+    setExpandAll(false);
+    setExpandedItems({});
+    setNewEventCount(0);
+    setProgressChange(null);
+    eventIdsRef.current = new Set();
+    progressRef.current = null;
+  }, [endpointUrl]);
 
   useEffect(() => {
     followingRef.current = following;
   }, [following]);
 
   useEffect(() => {
+    if (!activePolling) return undefined;
     const tick = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(tick);
-  }, []);
+  }, [activePolling]);
 
   useEffect(() => {
-    if (paused) return undefined;
+    const fetchKey = `${endpointUrl}::${reloadNonce}`;
+    if (paused && lastFetchKeyRef.current === fetchKey) {
+      return undefined;
+    }
+    lastFetchKeyRef.current = fetchKey;
+
     let active = true;
     let timer = null;
 
     const loadSession = async () => {
       try {
-        const data = await apiRequest(`/api/workers/${encodeURIComponent(workerName)}/session`);
+        const data = await apiRequest(endpointUrl);
         if (!active) return;
         const incomingIds = new Set((data.events || []).map((event) => event.id));
         const additions = [...incomingIds].filter((id) => !eventIdsRef.current.has(id)).length;
@@ -7099,14 +7254,24 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
           setProgressChange(progressDelta(progressRef.current, data.progress));
           progressRef.current = data.progress;
         }
+        sessionRef.current = data;
         setSession(data);
         setLoadError("");
-        setCheckedAt(Date.now());
-        setSnapshotAt(Date.now());
+        const fetchedAt = Date.now();
+        setCheckedAt(fetchedAt);
+        setSnapshotAt(fetchedAt);
+        setNow(fetchedAt);
+        if (active && !paused && isSessionActive(data, initialStatus)) {
+          timer = window.setTimeout(loadSession, 2500);
+        }
       } catch (error) {
-        if (active) setLoadError(error.message || "Unable to refresh session");
-      } finally {
-        if (active) timer = window.setTimeout(loadSession, 5000);
+        if (!active) return;
+        setLoadError(error.message || "Unable to refresh session");
+        const status = error?.status;
+        const fatal = status === 401 || status === 403 || status === 404;
+        if (!paused && !fatal && isSessionActive(sessionRef.current, initialStatus)) {
+          timer = window.setTimeout(loadSession, 4000);
+        }
       }
     };
 
@@ -7115,28 +7280,84 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
       active = false;
       if (timer) window.clearTimeout(timer);
     };
-  }, [paused, workerName]);
+  }, [endpointUrl, paused, initialStatus, reloadNonce]);
+
+  useEffect(() => {
+    if (viewMode !== "raw" || !rawUrl || session?.has_session_file === false) return undefined;
+    let active = true;
+    setRawLoading(true);
+    setRawError("");
+    apiRequest(rawUrl)
+      .then((text) => {
+        if (active) setRawJsonl(typeof text === "string" ? text : JSON.stringify(text, null, 2));
+      })
+      .catch((error) => {
+        if (active) setRawError(error.message || "Unable to load raw JSONL");
+      })
+      .finally(() => {
+        if (active) setRawLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [viewMode, rawUrl, reloadNonce, session?.has_session_file]);
 
   const events = session?.events || [];
   const rows = useMemo(() => buildWorkerSessionRows(events), [events]);
   const lastEventId = events.at(-1)?.id;
 
   useLayoutEffect(() => {
+    if (viewMode !== "structured") return;
     const list = listRef.current;
     if (!list || !followingRef.current) return;
     list.scrollTop = list.scrollHeight;
     setNewEventCount(0);
-  }, [lastEventId]);
+  }, [lastEventId, viewMode]);
 
-  const phaseAge = (session?.phase_age_seconds || 0) + Math.floor((now - snapshotAt) / 1000);
+  const deltaSeconds = activePolling ? Math.max(0, Math.floor((now - snapshotAt) / 1000)) : 0;
+  const phaseAge = (session?.phase_age_seconds || 0) + deltaSeconds;
   const elapsed = session?.elapsed_seconds == null
     ? null
-    : session.elapsed_seconds + Math.floor((now - snapshotAt) / 1000);
+    : session.elapsed_seconds + deltaSeconds;
   const phase = sessionPhaseView(session, phaseAge);
   const progress = session?.progress;
   const action = session?.current_action;
-  const initialError = !session && (loadError || session?.error);
-  const refreshError = session && (loadError || session?.error);
+  const initialError = !session && loadError;
+  const refreshError = session && loadError;
+  const missingSessionFile = Boolean(session && session.has_session_file === false && !activePolling);
+  const waitingForSession = Boolean(session && session.has_session_file === false && activePolling);
+  const sizeLabel = formatSessionBytes(session?.session_bytes);
+
+  const isExpanded = (key) => (
+    Object.hasOwn(expandedItems, key) ? Boolean(expandedItems[key]) : expandAll
+  );
+  const toggleExpanded = (key) => {
+    setExpandedItems((current) => {
+      const currentVal = Object.hasOwn(current, key) ? Boolean(current[key]) : expandAll;
+      return { ...current, [key]: !currentVal };
+    });
+  };
+
+  const copyVerbatim = async (key, text) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((current) => (current === key ? null : current));
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable outside secure contexts.
+    }
+  };
+
+  const handleDownloadJsonl = () => {
+    if (!downloadUrl) return;
+    const fallbackName = `${resolvedProjectId || "session"}-${resolvedExecutionId || "raw"}.jsonl`;
+    downloadFromApi(downloadUrl, fallbackName).catch((error) => {
+      setLoadError(error.message || "Unable to download JSONL");
+    });
+  };
 
   const handleScroll = () => {
     const list = listRef.current;
@@ -7155,7 +7376,11 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
     if (list) list.scrollTop = list.scrollHeight;
   };
 
-  const renderResult = (result) => {
+  const titleLabel = resolvedKind
+    ? `${resolvedKind === "decide" ? "Decide" : "Execute"}${resolvedStepId ? ` · ${resolvedStepId}` : ""}${resolvedWorker ? ` · ${resolvedWorker}` : ""}`
+    : `${resolvedWorker || "Worker"} · Latest worker session`;
+
+  const renderResult = (result, keyPrefix) => {
     if (!result) return <span className="ws-tool-pending">Awaiting result</span>;
     const duration = result.durationMs == null ? null : `${(result.durationMs / 1000).toFixed(1)}s`;
     const errorLabels = {
@@ -7165,17 +7390,50 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
       bug: "actionable command error",
       nonzero_exit: "command exited non-zero",
     };
+    const fullOutput = typeof result.full_text === "string" ? result.full_text : (result.tail || "");
+    const hasMore = Boolean(result.truncated || (fullOutput && fullOutput !== result.tail));
+    const outputKey = `${keyPrefix}-out`;
+    const expanded = isExpanded(outputKey);
+    const displayed = expanded && fullOutput ? fullOutput : (result.tail || fullOutput);
     return (
       <div className={cn("ws-result-summary", result.error_class && `error-${result.error_class}`)}>
-        <span>{duration || "result"}</span>
-        {result.error_class && result.error_class !== "none" && (
-          <strong>{errorLabels[result.error_class] || result.error_class}</strong>
+        <div className="ws-result-meta">
+          <span>{duration || "result"}</span>
+          {result.error_class && result.error_class !== "none" && (
+            <strong>{errorLabels[result.error_class] || result.error_class}</strong>
+          )}
+          {result.progress && (
+            <span>{result.progress.done.toLocaleString()} / {result.progress.total.toLocaleString()} · {result.progress.rate_per_s.toLocaleString()}/s</span>
+          )}
+          {hasMore && (
+            <button
+              className="ws-inline-toggle"
+              type="button"
+              onClick={() => toggleExpanded(outputKey)}
+            >
+              {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              {expanded ? t("session.hideFullOutput") : t("session.showFullOutput")}
+              {" "}({(result.line_count || 0).toLocaleString()}L · {(result.total_chars || fullOutput.length).toLocaleString()}c)
+            </button>
+          )}
+          {fullOutput && (
+            <button
+              className="ws-copy-btn"
+              type="button"
+              onClick={() => copyVerbatim(outputKey, fullOutput)}
+            >
+              {copiedKey === outputKey ? <Check size={12} /> : <Copy size={12} />}
+              {copiedKey === outputKey ? t("session.copied") : t("session.copy")}
+            </button>
+          )}
+        </div>
+        {displayed && <pre className={cn(expanded && "ws-full-pre")}>{displayed}</pre>}
+        {!expanded && result.truncated && (
+          <small>··· {Math.max(0, result.total_chars - (result.tail || "").length).toLocaleString()} chars hidden ···</small>
         )}
-        {result.progress && (
-          <span>{result.progress.done.toLocaleString()} / {result.progress.total.toLocaleString()} · {result.progress.rate_per_s.toLocaleString()}/s</span>
+        {expanded && result.full_text_truncated && (
+          <small>{t("session.rawTruncatedHint")}</small>
         )}
-        {result.tail && <pre>{result.tail}</pre>}
-        {result.truncated && <small>··· {Math.max(0, result.total_chars - result.tail.length).toLocaleString()} chars above ···</small>}
       </div>
     );
   };
@@ -7191,16 +7449,19 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
       >
         <header className="ws-header">
           <div>
-            <h3 id="worker-session-title">{workerName} · Latest worker session</h3>
-            <small title={session?.session_file || ""}>
-              {session?.model || "Pi worker"}
+            <h3 id="worker-session-title">{titleLabel}</h3>
+            <small title={session?.session_file || resolvedExecutionId || ""}>
+              {session?.model || "Pi"}
               {session?.thinking_level ? ` · thinking: ${session.thinking_level}` : ""}
-              {elapsed !== null ? ` · ${formatSessionDuration(elapsed)} elapsed` : ""}
-              {stepId ? ` · opened from ${stepId}` : ""}
+              {elapsed !== null ? ` · ${formatSessionDuration(elapsed)}` : ""}
+              {session?.counters ? ` · ${session.counters.thinking_blocks} thinking · ${session.counters.tool_calls} tools` : ""}
+              {session?.counters?.tool_errors ? ` · ${session.counters.tool_errors} err` : ""}
+              {sizeLabel ? ` · ${sizeLabel}` : ""}
+              {resolvedExecutionId ? ` · ${resolvedExecutionId.slice(0, 8)}` : ""}
             </small>
           </div>
           <button className="ghost-button compact" type="button" onClick={onClose}>
-            <X size={16} /> Close
+            <X size={16} /> {t("common.close")}
           </button>
         </header>
 
@@ -7210,8 +7471,18 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
               <span className="ws-phase-dot" aria-hidden="true" />
               <strong>{phase.label}</strong>
               {action?.tool && <b>{action.tool}</b>}
-              <code>{action?.summary || (session.phase === "idle" ? "Session is idle" : "Generating the next response")}</code>
-              <span className="ws-action-age"><Clock size={13} /> {formatSessionDuration(phaseAge)}</span>
+              <code>
+                {action?.summary || (
+                  !activePolling
+                    ? t("session.completedStatic")
+                    : session.phase === "idle"
+                      ? "Session is idle"
+                      : "Generating the next response"
+                )}
+              </code>
+              {activePolling && (
+                <span className="ws-action-age"><Clock size={13} /> {formatSessionDuration(phaseAge)}</span>
+              )}
             </div>
             {progress && (
               <div className="ws-progress" aria-label={`${progress.percent}% complete`}>
@@ -7231,26 +7502,112 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
         )}
 
         <div className="ws-toolbar">
-          <div role="status">
-            {refreshError ? `Refresh failed · data as of ${formatSessionClock(new Date(checkedAt).toISOString())}` : null}
-            {!refreshError && session?.warning ? session.warning : null}
+          <div className="ws-toolbar-group">
+            {rawUrl && (
+              <div className="ws-view-tabs" role="tablist">
+                <button
+                  className={cn("ws-tab-btn", viewMode === "structured" && "active")}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "structured"}
+                  onClick={() => setViewMode("structured")}
+                >
+                  {t("session.timeline")}
+                </button>
+                <button
+                  className={cn("ws-tab-btn", viewMode === "raw" && "active")}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === "raw"}
+                  disabled={session?.has_session_file === false}
+                  onClick={() => setViewMode("raw")}
+                >
+                  {t("session.rawJsonl")}
+                </button>
+              </div>
+            )}
+            {viewMode === "structured" && rows.length > 0 && (
+              <button
+                className="ws-pause"
+                type="button"
+                onClick={() => {
+                  setExpandAll((value) => !value);
+                  setExpandedItems({});
+                }}
+              >
+                {expandAll ? t("session.collapseAll") : t("session.expandAll")}
+              </button>
+            )}
+            <div role="status" className="ws-toolbar-status">
+              {refreshError && checkedAt ? `Refresh failed · ${formatSessionClock(new Date(checkedAt).toISOString())}` : null}
+              {!refreshError && session?.warning ? session.warning : null}
+            </div>
           </div>
-          <button className="ws-pause" type="button" onClick={() => setPaused((value) => !value)}>
-            {paused ? <Play size={13} /> : <Pause size={13} />}
-            {paused ? "Resume updates" : "Pause updates"}
-          </button>
+          <div className="ws-toolbar-group">
+            {downloadUrl && session?.has_session_file !== false && (
+              <button className="ws-pause" type="button" onClick={handleDownloadJsonl}>
+                <Download size={13} />
+                {t("session.downloadJsonl")}
+              </button>
+            )}
+            <button
+              className="ws-pause"
+              type="button"
+              onClick={() => setReloadNonce((n) => n + 1)}
+            >
+              <RefreshCw size={13} />
+              {t("session.refresh")}
+            </button>
+            {activePolling && (
+              <button className="ws-pause" type="button" onClick={() => setPaused((value) => !value)}>
+                {paused ? <Play size={13} /> : <Pause size={13} />}
+                {paused ? t("session.resumeUpdates") : t("session.pauseUpdates")}
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="session-events" ref={listRef} onScroll={handleScroll}>
-          {!session && !initialError ? (
+          {viewMode === "raw" ? (
+            rawLoading && rawJsonl === null ? (
+              <div className="worker-session-state"><Loader2 className="spin" size={18} /> {t("session.loadingRaw")}</div>
+            ) : rawError ? (
+              <div className="worker-session-state error">{rawError}</div>
+            ) : (
+              <div className="ws-raw-wrap">
+                <div className="ws-raw-meta">
+                  <span>{session?.session_file || "session.jsonl"} · {(rawJsonl || "").split("\n").filter(Boolean).length.toLocaleString()} lines</span>
+                  <button
+                    className="ws-copy-btn"
+                    type="button"
+                    onClick={() => copyVerbatim("raw-jsonl", rawJsonl || "")}
+                  >
+                    {copiedKey === "raw-jsonl" ? <Check size={12} /> : <Copy size={12} />}
+                    {copiedKey === "raw-jsonl" ? t("session.copied") : t("session.copy")}
+                  </button>
+                </div>
+                <pre className="ws-raw-jsonl">{rawJsonl || ""}</pre>
+              </div>
+            )
+          ) : !session && !initialError ? (
             <div className="worker-session-state"><Loader2 className="spin" size={18} /> Loading session…</div>
           ) : initialError ? (
             <div className="worker-session-state error">{initialError}</div>
+          ) : waitingForSession ? (
+            <div className="worker-session-state"><Loader2 className="spin" size={16} /> {t("session.waitingForEvents")}</div>
+          ) : missingSessionFile ? (
+            <div className="worker-session-state">{t("session.noSessionFile")}</div>
+          ) : session?.error && rows.length === 0 ? (
+            <div className="worker-session-state">{session.error}</div>
           ) : rows.length === 0 ? (
             <div className="worker-session-state">No session events.</div>
           ) : rows.map((row) => {
             const timestamp = row.latestTimestamp || row.timestamp;
             if (row.kind === "tool_pair") {
+              const argsText = formatToolArguments(row.call?.arguments);
+              const showArgsToggle = Boolean(argsText && (argsText.includes("\n") || argsText.length > (row.command || "").length + 4));
+              const argsKey = `${row.id}-args`;
+              const argsOpen = isExpanded(argsKey);
               return (
                 <article key={row.id} className="session-event ws-tool-pair">
                   <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
@@ -7259,20 +7616,45 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
                     <div className="ws-tool-command">
                       <strong>{row.call.toolName}</strong><code>{row.command || "(no arguments)"}</code>
                       {row.count > 1 && <span>×{row.count} · latest {formatSessionClock(row.latestTimestamp)}</span>}
+                      {showArgsToggle && (
+                        <button
+                          className="ws-inline-toggle"
+                          type="button"
+                          onClick={() => toggleExpanded(argsKey)}
+                        >
+                          {argsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          {argsOpen ? t("session.hideFullArgs") : t("session.showFullArgs")}
+                        </button>
+                      )}
                     </div>
-                    <div className="ws-result-line"><CornerDownRight size={13} />{renderResult(row.result)}</div>
+                    {argsOpen && (
+                      <pre className="ws-args-pre">{argsText}</pre>
+                    )}
+                    <div className="ws-result-line"><CornerDownRight size={13} />{renderResult(row.result, row.id)}</div>
                   </div>
                 </article>
               );
             }
             if (row.kind === "task_prompt") {
+              const promptBody = row.full_text || row.text || "";
+              const promptOpen = isExpanded(row.id);
               return (
                 <article key={row.id} className="session-event task-prompt">
                   <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
                   <span className="ws-kind-icon"><FileText size={14} /></span>
-                  <details className="ws-event-body">
-                    <summary>task prompt · {(row.total_chars / 1000).toFixed(1)} KB</summary>
-                    <div className="ws-prose">{row.text}</div>
+                  <details
+                    className="ws-event-body"
+                    open={promptOpen}
+                    onToggle={(event) => {
+                      const nextOpen = event.currentTarget.open;
+                      if (nextOpen !== promptOpen) {
+                        setExpandedItems((current) => ({ ...current, [row.id]: nextOpen }));
+                      }
+                    }}
+                  >
+                    <summary>task prompt · {((row.total_chars || promptBody.length) / 1000).toFixed(1)} KB</summary>
+                    <div className="ws-prose">{promptBody}</div>
+                    {row.full_text_truncated && <small>{t("session.rawTruncatedHint")}</small>}
                   </details>
                 </article>
               );
@@ -7282,23 +7664,83 @@ function WorkerSessionModal({ workerName, stepId, onClose }) {
                 <article key={row.id} className={cn("session-event", row.kind)}>
                   <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
                   <span className="ws-kind-icon">{row.kind === "error" ? <AlertTriangle size={14} /> : <CornerDownRight size={14} />}</span>
-                  <div className="ws-event-body">{renderResult(row)}</div>
+                  <div className="ws-event-body">{renderResult(row, row.id)}</div>
                 </article>
               );
             }
             const isThinking = row.kind === "thinking";
+            const fullBody = typeof row.full_text === "string" && row.full_text.length > 0 ? row.full_text : (row.text || "");
+            const expandable = Boolean(row.truncated && fullBody.length > (row.text || "").length);
+            const expanded = isExpanded(row.id);
+            let displayBody = row.kind === "session_start"
+              ? `Session started in ${row.cwd || "unknown directory"}`
+              : (expanded ? fullBody : (row.text || fullBody));
+            if (row.kind === "final_answer") {
+              try {
+                displayBody = JSON.stringify(JSON.parse(fullBody), null, 2);
+              } catch {
+                displayBody = fullBody;
+              }
+            }
             return (
               <article key={row.id} className={cn("session-event", row.kind)}>
                 <time dateTime={timestamp || undefined}>{formatSessionClock(timestamp)}</time>
                 <span className="ws-kind-icon">{isThinking ? <Brain size={14} /> : <Bot size={14} />}</span>
                 <div className="ws-event-body ws-prose">
-                  {row.kind === "session_start" ? `Session started in ${row.cwd || "unknown directory"}` : row.text}
-                  {row.truncated && <small>… {row.total_chars.toLocaleString()} chars total</small>}
+                  {row.kind === "final_answer" ? (
+                    <>
+                      <div className="ws-result-meta">
+                        <strong>Final Output</strong>
+                        <button
+                          className="ws-copy-btn"
+                          type="button"
+                          onClick={() => copyVerbatim(row.id, fullBody)}
+                        >
+                          {copiedKey === row.id ? <Check size={12} /> : <Copy size={12} />}
+                          {copiedKey === row.id ? t("session.copied") : t("session.copy")}
+                        </button>
+                      </div>
+                      <pre className="ws-full-pre">{displayBody}</pre>
+                      {row.full_text_truncated && (
+                        <small>{t("session.rawTruncatedHint")}</small>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {displayBody}
+                      {expandable && (
+                        <div className="ws-inline-actions">
+                          <button
+                            className="ws-inline-toggle"
+                            type="button"
+                            onClick={() => toggleExpanded(row.id)}
+                          >
+                            {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                            {isThinking
+                              ? (expanded ? t("session.hideFullThinking") : t("session.showFullThinking"))
+                              : (expanded ? t("session.hideFullText") : t("session.showFullText"))}
+                            {" "}({(row.total_chars || fullBody.length).toLocaleString()} chars)
+                          </button>
+                          <button
+                            className="ws-copy-btn"
+                            type="button"
+                            onClick={() => copyVerbatim(row.id, fullBody)}
+                          >
+                            {copiedKey === row.id ? <Check size={12} /> : <Copy size={12} />}
+                            {copiedKey === row.id ? t("session.copied") : t("session.copy")}
+                          </button>
+                        </div>
+                      )}
+                      {expanded && row.full_text_truncated && (
+                        <small>{t("session.rawTruncatedHint")}</small>
+                      )}
+                    </>
+                  )}
                 </div>
               </article>
             );
           })}
-          {!following && (
+          {viewMode === "structured" && !following && (
             <button className="ws-jump-latest" type="button" onClick={jumpToLatest}>
               {newEventCount || ""} new events ↓
             </button>

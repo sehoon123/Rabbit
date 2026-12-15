@@ -15,6 +15,7 @@ from cairn.dispatcher.output_parser import (
 from cairn.dispatcher.prompting import load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
 from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
+from cairn.dispatcher.workers.base import invoke_driver_build
 from cairn.dispatcher.workers.registry import get_driver
 
 
@@ -294,6 +295,7 @@ def _run_pi_finalize_step(
     project_id: str,
     step_id: str,
     *,
+    execution_id: str | None = None,
     timeout_seconds: int,
     log_label: str,
     narrative_prefix: str | None = None,
@@ -311,7 +313,17 @@ def _run_pi_finalize_step(
         return None
     try:
         build_fn = getattr(driver, "build_finalize", driver.build_decide)
-        fin_cmd = build_fn(worker, prompt, session_id)
+        mount_fn = getattr(manager, "sessions_mount_path", None)
+        session_root = mount_fn() if callable(mount_fn) else None
+        fin_cmd = invoke_driver_build(
+            build_fn,
+            worker,
+            prompt,
+            session_id,
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
+        )
         for file_path, file_content in (getattr(fin_cmd, "files", None) or {}).items():
             manager.write_text_file(container, file_path, file_content)
         fin_env = {**env, **(getattr(fin_cmd, "env", None) or {})}
@@ -376,6 +388,8 @@ def _parse_or_recover_execute_answer(
     cancellation,
     project_id: str,
     step_id: str,
+    *,
+    execution_id: str | None = None,
 ) -> tuple[str, dict | None]:
     initial_exc: Exception | None = None
     try:
@@ -422,7 +436,8 @@ def _parse_or_recover_execute_answer(
     repaired = _run_pi_finalize_step(
         driver, manager, container, worker, env, watch_dir,
         command, result, repair_prompt, heartbeat, cancellation,
-        project_id, step_id, timeout_seconds=60, log_label="session format repair",
+        project_id, step_id, execution_id=execution_id,
+        timeout_seconds=60, log_label="session format repair",
     )
     if repaired is not None:
         return repaired
@@ -522,6 +537,7 @@ def _salvage_timed_out_execute(
     project_id: str,
     step_id: str,
     *,
+    execution_id: str | None = None,
     reason: str = "timeout",
 ) -> tuple[str, dict | None] | None:
     """Salvage confirmed work when a long-running Execute worker is interrupted.
@@ -573,6 +589,7 @@ def _salvage_timed_out_execute(
         driver, manager, container, worker, env, watch_dir,
         command, result, wrapup_prompt, heartbeat, cancellation,
         project_id, step_id,
+        execution_id=execution_id,
         timeout_seconds=90,
         log_label=f"{reason} session wrap-up",
         narrative_prefix=narrative_prefix,
@@ -618,7 +635,17 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         })
         LOG.info("cost component=prompt size=%d duration_ms=0", len(prompt.encode("utf-8")))
         driver = get_driver(worker.type, config.runtime.execution)
-        command = driver.build_execute(worker, prompt, driver.prepare_session())
+        mount_fn = getattr(manager, "sessions_mount_path", None)
+        session_root = mount_fn() if callable(mount_fn) else None
+        command = invoke_driver_build(
+            driver.build_execute,
+            worker,
+            prompt,
+            driver.prepare_session(),
+            project_id=project.project.id,
+            execution_id=identity.execution_id,
+            session_root=session_root,
+        )
         container = manager.ensure_running(project.project.id)
         for file_path, file_content in (getattr(command, "files", None) or {}).items():
             manager.write_text_file(container, file_path, file_content)
@@ -717,6 +744,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         driver, manager, container, worker, env, watch_dir,
                         command, result, heartbeat, cancellation,
                         project.project.id, step.id,
+                        execution_id=identity.execution_id,
                         reason=salvage_reason,
                     )
                     if salvaged_timeout is not None and salvaged_timeout[0] == "cancelled":
@@ -751,6 +779,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                                 driver, manager, container, worker, env, watch_dir,
                                 command, result, heartbeat, cancellation,
                                 project.project.id, step.id,
+                                execution_id=identity.execution_id,
                                 reason="provider_error",
                             )
                         if salvaged_error is not None:
@@ -770,6 +799,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                             driver, manager, container, worker, env, watch_dir,
                             command, result, answer, heartbeat, cancellation,
                             project.project.id, step.id,
+                            execution_id=identity.execution_id,
                         )
                 if kind == "cancelled" or (cancellation is not None and cancellation.is_cancelled):
                     failure_reason = None

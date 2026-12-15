@@ -8,6 +8,7 @@ from cairn.dispatcher.contracts import parse_json_output, validate_decide_payloa
 from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
+from cairn.dispatcher.workers.base import invoke_driver_build
 from cairn.dispatcher.workers.registry import get_driver
 
 
@@ -272,7 +273,17 @@ def run_decide_task(
             "max_steps": str(config.tasks.decide.max_steps),
         })
         driver = get_driver(worker.type, config.runtime.execution)
-        command = driver.build_decide(worker, prompt, driver.prepare_session())
+        mount_fn = getattr(manager, "sessions_mount_path", None)
+        session_root = mount_fn() if callable(mount_fn) else None
+        command = invoke_driver_build(
+            driver.build_decide,
+            worker,
+            prompt,
+            driver.prepare_session(),
+            project_id=project.project.id,
+            execution_id=identity.execution_id,
+            session_root=session_root,
+        )
 
         def heartbeat() -> None:
             response = client.heartbeat_decide(project.project.id, identity)

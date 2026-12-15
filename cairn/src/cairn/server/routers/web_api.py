@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
@@ -222,7 +222,7 @@ def get_scheduler_state():
 # ── Workers ─────────────────────────────────────────────────────────
 
 def _default_pi_session_root() -> Path:
-    configured = os.environ.get("CAIRN_PI_SESSION_ROOT")
+    configured = (os.environ.get("CAIRN_PI_SESSION_ROOT") or "").strip()
     if configured:
         return Path(configured).expanduser()
     if os.name != "posix":
@@ -230,7 +230,16 @@ def _default_pi_session_root() -> Path:
     return Path("/tmp/rabbit-pi")
 
 
-PI_SESSION_ROOT = _default_pi_session_root()
+_INITIAL_PI_SESSION_ROOT = _default_pi_session_root()
+PI_SESSION_ROOT = _INITIAL_PI_SESSION_ROOT
+_MAX_FULL_EVENT_CHARS = 200_000
+_ACTIVE_EXECUTION_STATUSES = frozenset({"claimed", "running"})
+
+
+def _pi_session_root() -> Path:
+    if PI_SESSION_ROOT != _INITIAL_PI_SESSION_ROOT:
+        return PI_SESSION_ROOT
+    return _default_pi_session_root()
 
 PROGRESS_RE = re.compile(
     r"^\[(?P<mark>[.*+!])\]\s+(?P<done>\d+)/(?P<total>\d+)\s+(?P<rate>[\d.]+)/s"
@@ -331,31 +340,132 @@ def _event_base(line_number: int, content_index: int, data: dict, message: dict 
     }
 
 
-@router.get("/workers")
-def list_workers():
-    return _dispatch_workers()
+def _is_safe_session_segment(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in {"", ".", ".."}
+        and _WORKER_NAME_RE.fullmatch(value) is not None
+        and Path(value).name == value
+    )
 
 
-@router.get("/workers/{worker_name}/session")
-def worker_session(worker_name: str, limit: int = 60):
-    """Return classified events and current state from the latest Pi session."""
-    if (
-        worker_name in {"", ".", ".."}
-        or not _WORKER_NAME_RE.fullmatch(worker_name)
-        or Path(worker_name).name != worker_name
-    ):
-        return {"events": [], "error": "no session directory"}
-    session_dir = PI_SESSION_ROOT / worker_name / "sessions"
+def _resolve_session_dir(relative_parts: tuple[str, ...]) -> tuple[Path, Path] | None:
+    if not relative_parts or not all(_is_safe_session_segment(part) for part in relative_parts):
+        return None
+    session_root = _pi_session_root()
+    session_dir = session_root.joinpath(*relative_parts)
     try:
-        root_resolved = PI_SESSION_ROOT.resolve()
+        root_resolved = session_root.resolve()
         session_dir_resolved = session_dir.resolve()
-        if not session_dir_resolved.is_relative_to(root_resolved):
-            return {"events": [], "error": "no session directory"}
+        if (
+            session_dir_resolved == root_resolved
+            or not session_dir_resolved.is_relative_to(root_resolved)
+        ):
+            return None
     except OSError:
-        return {"events": [], "error": "no session directory"}
+        return None
     if not session_dir.is_dir():
-        return {"events": [], "error": "no session directory"}
+        return None
+    return session_dir, session_dir_resolved
 
+
+def _latest_session_file(session_dir: Path, session_dir_resolved: Path) -> Path | None:
+    candidates: list[tuple[int, str, Path]] = []
+    try:
+        for file in session_dir.glob("*.jsonl"):
+            try:
+                if file.is_symlink():
+                    continue
+                resolved = file.resolve()
+                if not resolved.is_relative_to(session_dir_resolved) or not resolved.is_file():
+                    continue
+                stat = resolved.stat()
+            except OSError:
+                continue
+            candidates.append((stat.st_mtime_ns, file.name, resolved))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[-1][2]
+
+
+def _execution_session_response_without_file(execution: dict) -> dict:
+    now = datetime.now(timezone.utc)
+    exec_status = str(execution.get("status") or "unknown")
+    is_active = exec_status in _ACTIVE_EXECUTION_STATUSES
+    started_at = execution.get("started_at") or execution.get("created_at")
+    finished_at = execution.get("finished_at")
+    start_dt = _iso_datetime(started_at)
+    end_dt = now if is_active else (_iso_datetime(finished_at) or now)
+    elapsed_seconds = (
+        max(0, int((end_dt - start_dt).total_seconds()))
+        if start_dt is not None and (is_active or finished_at)
+        else None
+    )
+    phase = (
+        "starting"
+        if is_active
+        else ("completed" if exec_status == "succeeded" else exec_status)
+    )
+    return {
+        "worker": execution.get("worker"),
+        "project_id": execution.get("project_id"),
+        "execution_id": execution.get("id"),
+        "execution_kind": execution.get("kind"),
+        "step_id": execution.get("step_id"),
+        "execution_status": exec_status,
+        "is_active": is_active,
+        "has_session_file": False,
+        "session_file": None,
+        "session_id": None,
+        "session_bytes": 0,
+        "session_started_at": started_at,
+        "started_at": execution.get("started_at"),
+        "finished_at": finished_at,
+        "cwd": "",
+        "model": None,
+        "thinking_level": None,
+        "elapsed_seconds": elapsed_seconds,
+        "phase": phase,
+        "phase_since": started_at if is_active else (finished_at or started_at),
+        "phase_age_seconds": _age_seconds(started_at, now) if is_active else 0,
+        "stalled": False,
+        "last_event_at": None,
+        "last_event_age_seconds": None,
+        "file_mtime_age_seconds": None,
+        "current_action": (
+            {
+                "kind": "starting",
+                "summary": "Waiting for Pi session output",
+                "started_at": started_at,
+            }
+            if is_active
+            else None
+        ),
+        "progress": None,
+        "events": [],
+        "total_events": 0,
+        "counters": {
+            "messages": 0,
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "thinking_blocks": 0,
+        },
+        "error": None if is_active else "no session file",
+        "server_now": now.isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _parse_pi_session_file(
+    latest: Path,
+    *,
+    worker_name: str,
+    limit: int = 60,
+    max_limit: int = 200,
+    execution_meta: dict | None = None,
+) -> dict:
     events: list[dict] = []
     pending_calls: dict[str, dict] = {}
     latest_progress: dict | None = None
@@ -374,13 +484,6 @@ def worker_session(worker_name: str, limit: int = 60):
     last_record_timestamp = None
 
     try:
-        files = sorted(session_dir.glob("*.jsonl"), key=lambda file: file.stat().st_mtime)
-        if not files:
-            return {"events": [], "error": "no sessions"}
-
-        latest = files[-1]
-        if not latest.resolve().is_relative_to(session_dir_resolved):
-            return {"events": [], "error": "no sessions"}
         with latest.open(encoding="utf-8", errors="replace") as session_file:
             lines = session_file.readlines()
         for line_number, line in enumerate(lines, start=1):
@@ -447,6 +550,8 @@ def worker_session(worker_name: str, limit: int = 60):
                         "kind": "thinking",
                         "role": role,
                         "text": full_text[:400],
+                        "full_text": full_text[:_MAX_FULL_EVENT_CHARS],
+                        "full_text_truncated": len(full_text) > _MAX_FULL_EVENT_CHARS,
                         "total_chars": len(full_text),
                         "truncated": len(full_text) > 400,
                     }
@@ -514,6 +619,8 @@ def worker_session(worker_name: str, limit: int = 60):
                         "durationMs": result_message.get("durationMs", base.get("durationMs")),
                         "error_class": error_class,
                         **summary,
+                        "full_text": text[:_MAX_FULL_EVENT_CHARS],
+                        "full_text_truncated": len(text) > _MAX_FULL_EVENT_CHARS,
                     }
                     events.append(event)
                     if error_class != "none":
@@ -538,10 +645,10 @@ def worker_session(worker_name: str, limit: int = 60):
                         pass
                     if role == "user" and len(full_text) > 1000:
                         kind = "task_prompt"
-                        text = full_text
+                        text = full_text[:_MAX_FULL_EVENT_CHARS]
                     elif role == "assistant" and (len(full_text) >= 1500 or is_json):
                         kind = "final_answer"
-                        text = full_text
+                        text = full_text[:_MAX_FULL_EVENT_CHARS]
                     else:
                         kind = "assistant_text"
                         text = full_text[:800]
@@ -550,65 +657,92 @@ def worker_session(worker_name: str, limit: int = 60):
                         "kind": kind,
                         "role": role,
                         "text": text,
+                        "full_text_truncated": len(full_text) > _MAX_FULL_EVENT_CHARS,
                         "total_chars": len(full_text),
                         "truncated": len(text) < len(full_text),
                     }
+                    if kind == "assistant_text":
+                        event["full_text"] = full_text[:_MAX_FULL_EVENT_CHARS]
                     events.append(event)
                     if role == "assistant":
                         latest_assistant_text = event
 
-        file_mtime = datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
+        stat_info = latest.stat()
+        file_mtime = datetime.fromtimestamp(stat_info.st_mtime, timezone.utc)
+        session_bytes = stat_info.st_size
     except OSError as exc:
         return {"events": [], "error": str(exc)}
 
     now = datetime.now(timezone.utc)
     file_mtime_age = max(0, int((now - file_mtime).total_seconds()))
+    exec_status = str(execution_meta.get("status")) if execution_meta and execution_meta.get("status") else None
+    is_active = exec_status in _ACTIVE_EXECUTION_STATUSES if exec_status is not None else None
+
     pending_call = max(
         pending_calls.values(),
         key=lambda event: event["id"].split(":")[0].zfill(12) + event["id"].split(":")[-1].zfill(6),
         default=None,
     )
-    if pending_call:
-        phase = "tool_running"
-        phase_since = pending_call.get("timestamp")
-    elif last_message_role in {"toolResult", "user"}:
-        phase = "thinking"
-        phase_since = last_record_timestamp
+    if is_active is False:
+        phase = "completed" if exec_status == "succeeded" else (exec_status or "idle")
+        phase_since = (execution_meta or {}).get("finished_at") or last_record_timestamp
+        phase_age_seconds = 0
+        stalled = False
+        current_action = None
     else:
-        phase = "idle"
-        phase_since = (latest_assistant_text or {}).get("timestamp") or last_record_timestamp
-
-    current_action = None
-    if pending_call:
-        sleep_match = _SLEEP_RE.search(pending_call.get("command", ""))
-        expected_seconds = min(float(sleep_match.group(1)) + 2, 46) if sleep_match else None
-        current_action = {
-            "kind": "tool",
-            "tool": pending_call.get("toolName"),
-            "toolCallId": pending_call.get("toolCallId"),
-            "command": pending_call.get("command"),
-            "summary": pending_call.get("command"),
-            "started_at": pending_call.get("timestamp"),
-            "expected_seconds": expected_seconds,
-        }
-    elif phase == "thinking":
-        current_action = {
-            "kind": "generation",
-            "summary": (latest_thinking or {}).get("text", "Generating the next response"),
-            "started_at": phase_since,
-        }
+        if pending_call:
+            phase = "tool_running"
+            phase_since = pending_call.get("timestamp")
+        elif last_message_role in {"toolResult", "user"}:
+            phase = "thinking"
+            phase_since = last_record_timestamp
+        else:
+            phase = "idle"
+            phase_since = (latest_assistant_text or {}).get("timestamp") or last_record_timestamp
+        phase_age_seconds = _age_seconds(phase_since, now)
+        stalled = phase in {"tool_running", "thinking"} and file_mtime_age > 120
+        current_action = None
+        if pending_call:
+            sleep_match = _SLEEP_RE.search(pending_call.get("command", ""))
+            expected_seconds = min(float(sleep_match.group(1)) + 2, 46) if sleep_match else None
+            current_action = {
+                "kind": "tool",
+                "tool": pending_call.get("toolName"),
+                "toolCallId": pending_call.get("toolCallId"),
+                "command": pending_call.get("command"),
+                "summary": pending_call.get("command"),
+                "started_at": pending_call.get("timestamp"),
+                "expected_seconds": expected_seconds,
+            }
+        elif phase == "thinking":
+            current_action = {
+                "kind": "generation",
+                "summary": (latest_thinking or {}).get("text", "Generating the next response"),
+                "started_at": phase_since,
+            }
 
     last_event_at = last_record_timestamp
     elapsed_seconds = None
-    start_dt = _iso_datetime(started_at)
+    start_dt = (
+        _iso_datetime(started_at)
+        or _iso_datetime((execution_meta or {}).get("started_at"))
+        or _iso_datetime((execution_meta or {}).get("created_at"))
+    )
     if start_dt is not None:
-        elapsed_seconds = max(0, int((now - start_dt).total_seconds()))
+        end_dt = (
+            (_iso_datetime((execution_meta or {}).get("finished_at")) or file_mtime)
+            if is_active is False
+            else now
+        )
+        elapsed_seconds = max(0, int((end_dt - start_dt).total_seconds()))
 
-    limit = min(max(limit, 1), 200)
+    clamped_limit = min(max(limit, 1), max_limit)
     result = {
         "worker": worker_name,
         "session_file": latest.name,
         "session_id": latest.stem,
+        "session_bytes": session_bytes,
+        "has_session_file": True,
         "session_started_at": started_at,
         "cwd": cwd,
         "model": model,
@@ -616,14 +750,14 @@ def worker_session(worker_name: str, limit: int = 60):
         "elapsed_seconds": elapsed_seconds,
         "phase": phase,
         "phase_since": phase_since,
-        "phase_age_seconds": _age_seconds(phase_since, now),
-        "stalled": phase in {"tool_running", "thinking"} and file_mtime_age > 120,
+        "phase_age_seconds": phase_age_seconds,
+        "stalled": stalled,
         "last_event_at": last_event_at,
         "last_event_age_seconds": _age_seconds(last_event_at, now),
         "file_mtime_age_seconds": file_mtime_age,
         "current_action": current_action,
         "progress": latest_progress,
-        "events": events[-limit:],
+        "events": events[-clamped_limit:],
         "total_events": len(events),
         "counters": {
             "messages": message_count,
@@ -633,9 +767,199 @@ def worker_session(worker_name: str, limit: int = 60):
         },
         "server_now": now.isoformat().replace("+00:00", "Z"),
     }
+    if execution_meta is not None:
+        result.update({
+            "project_id": execution_meta.get("project_id"),
+            "execution_id": execution_meta.get("id"),
+            "execution_kind": execution_meta.get("kind"),
+            "step_id": execution_meta.get("step_id"),
+            "execution_status": exec_status,
+            "is_active": bool(is_active),
+            "started_at": execution_meta.get("started_at"),
+            "finished_at": execution_meta.get("finished_at"),
+        })
     if parse_warning:
         result["warning"] = parse_warning
     return result
+
+
+def _lookup_execution_row(project_id: str, execution_id: str) -> dict:
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, project_id, step_id, kind, status, worker, created_at, started_at, finished_at "
+            "FROM executions WHERE project_id=? AND id=?",
+            (project_id, execution_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Execution not found")
+    return dict(row)
+
+
+def _lookup_latest_worker_execution(
+    worker_name: str,
+    *,
+    project_id: str | None = None,
+    step_id: str | None = None,
+    kind: str | None = None,
+) -> dict | None:
+    try:
+        now = utcnow()
+        clauses = ["worker=?"]
+        params: list[object] = [worker_name]
+        if project_id:
+            clauses.append("project_id=?")
+            params.append(project_id)
+        if step_id:
+            clauses.append("step_id=?")
+            params.append(step_id)
+        if kind:
+            clauses.append("kind=?")
+            params.append(kind)
+        query = (
+            "SELECT id, project_id, step_id, kind, status, worker, created_at, started_at, "
+            "finished_at, lease_expires_at "
+            f"FROM executions WHERE {' AND '.join(clauses)} "
+            "ORDER BY CASE WHEN status IN ('claimed','running') "
+            "AND (lease_expires_at IS NULL OR lease_expires_at > ?) THEN 0 ELSE 1 END, "
+            "COALESCE(started_at, created_at) DESC, rowid DESC LIMIT 1"
+        )
+        with db.get_conn() as conn:
+            row = conn.execute(query, [*params, now]).fetchone()
+        return dict(row) if row is not None else None
+    except Exception:
+        return None
+
+
+def _stream_file_chunks(stream, chunk_size: int = 65536):
+    try:
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        stream.close()
+
+
+@router.get("/projects/{project_id}/executions/{execution_id}/session")
+def execution_session(project_id: str, execution_id: str, limit: int = 500):
+    """Return structured verbatim Pi session events for a specific Decide or Execute run."""
+    execution = _lookup_execution_row(project_id, execution_id)
+    resolved = _resolve_session_dir((project_id, execution_id))
+    if resolved is None:
+        return _execution_session_response_without_file(execution)
+    latest = _latest_session_file(*resolved)
+    if latest is None:
+        return _execution_session_response_without_file(execution)
+    return _parse_pi_session_file(
+        latest,
+        worker_name=str(execution["worker"]),
+        limit=limit,
+        max_limit=2000,
+        execution_meta=execution,
+    )
+
+
+@router.get("/projects/{project_id}/executions/{execution_id}/session.jsonl")
+def execution_session_jsonl(project_id: str, execution_id: str, download: bool = False):
+    """Stream the raw verbatim Pi JSONL file for a specific Decide or Execute run."""
+    _lookup_execution_row(project_id, execution_id)
+    resolved = _resolve_session_dir((project_id, execution_id))
+    if resolved is None:
+        raise HTTPException(404, "Session file not found")
+    latest = _latest_session_file(*resolved)
+    if latest is None:
+        raise HTTPException(404, "Session file not found")
+    try:
+        stream = latest.open("rb")
+    except OSError as exc:
+        raise HTTPException(404, "Session file not found") from exc
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if download:
+        filename = f"{project_id}-{execution_id}.jsonl"
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return StreamingResponse(
+        _stream_file_chunks(stream),
+        media_type="application/x-ndjson; charset=utf-8",
+        headers=headers,
+    )
+
+
+@router.get("/workers")
+def list_workers():
+    return _dispatch_workers()
+
+
+@router.get("/workers/{worker_name}/session")
+def worker_session(
+    worker_name: str,
+    limit: int = 60,
+    project_id: str | None = None,
+    step_id: str | None = None,
+    kind: str | None = None,
+):
+    """Return classified events and current state from the latest Pi session."""
+    if not _is_safe_session_segment(worker_name):
+        return {"events": [], "error": "no session directory"}
+
+    scoped = bool(project_id or step_id or kind)
+    execution = _lookup_latest_worker_execution(
+        worker_name,
+        project_id=project_id,
+        step_id=step_id,
+        kind=kind,
+    )
+    if execution is not None:
+        resolved_exec = _resolve_session_dir((str(execution["project_id"]), str(execution["id"])))
+        if resolved_exec is not None:
+            latest_exec = _latest_session_file(*resolved_exec)
+            if latest_exec is not None:
+                return _parse_pi_session_file(
+                    latest_exec,
+                    worker_name=worker_name,
+                    limit=limit,
+                    max_limit=2000,
+                    execution_meta=execution,
+                )
+        if scoped:
+            return _execution_session_response_without_file(execution)
+    elif scoped:
+        return {"events": [], "error": "no session directory", "is_active": False}
+
+    resolved_legacy = _resolve_session_dir((worker_name, "sessions"))
+    if resolved_legacy is None:
+        if execution is not None:
+            return _execution_session_response_without_file(execution)
+        return {"events": [], "error": "no session directory"}
+
+    latest = _latest_session_file(*resolved_legacy)
+    if latest is None:
+        if execution is not None:
+            return _execution_session_response_without_file(execution)
+        return {"events": [], "error": "no sessions"}
+
+    if execution is not None and execution.get("status") in _ACTIVE_EXECUTION_STATUSES:
+        exec_started = _iso_datetime(execution.get("started_at") or execution.get("created_at"))
+        try:
+            legacy_mtime = datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
+        except OSError:
+            legacy_mtime = None
+        if (
+            exec_started is not None
+            and legacy_mtime is not None
+            and (exec_started - legacy_mtime).total_seconds() > 2.0
+        ):
+            return _execution_session_response_without_file(execution)
+
+    return _parse_pi_session_file(
+        latest,
+        worker_name=worker_name,
+        limit=limit,
+        max_limit=200,
+    )
 
 
 @router.get("/workers/observability")

@@ -17,11 +17,13 @@ services:
       - ./datas/cairn/:/root/.local/share/cairn/
       - ./${CAIRN_DISPATCH_CONFIG:-dispatch.local.yaml}:/cairn/dispatch.yaml
       - ./.rabbit:/cairn/.rabbit
+      - rabbit-pentest-sessions:/cairn/sessions:ro
     env_file:
       - .env
     environment:
       CAIRN_REPORT_COMPOSER_CONFIG_PATH: "/cairn/dispatch.yaml"
       CAIRN_PROJECT_CONTEXT_ROOT: "/cairn/.rabbit/context"
+      CAIRN_PI_SESSION_ROOT: "/cairn/sessions"
       CAIRN_ALLOW_REGISTRATION: "1"
       CAIRN_ENABLE_API_DOCS: "0"
       CAIRN_DB_JOURNAL_MODE: "${CAIRN_DB_JOURNAL_MODE:-TRUNCATE}"
@@ -47,11 +49,14 @@ services:
       - ./.rabbit:/cairn/.rabbit:ro
       - ./datas/runtime/:/cairn/.runtime/
       - rabbit-pentest-artifacts:/audit-data
+      - rabbit-pentest-sessions:/cairn/sessions
     env_file:
       - .env
     environment:
       CAIRN_PROJECT_CONTEXT_ROOT: "/cairn/.rabbit/context"
       CAIRN_RUNTIME_ROOT: "/cairn/.runtime"
+      CAIRN_PI_SESSION_ROOT: "/cairn/sessions"
+      CAIRN_PI_SESSION_VOLUME: "rabbit-pentest-sessions"
     depends_on:
       pentest-server:
         condition: service_healthy
@@ -61,3 +66,5 @@ services:
 volumes:
   rabbit-pentest-artifacts:
     name: rabbit-pentest-artifacts
+  rabbit-pentest-sessions:
+    name: rabbit-pentest-sessions

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
@@ -9,6 +10,8 @@ from typing import Any
 
 from cairn.dispatcher.config import PI_THINKING_LEVELS, WorkerConfig, _ENV_PLACEHOLDER_RE
 from cairn.dispatcher.workers.base import DriverResult, WorkerDriver
+
+_SAFE_SESSION_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class PiDriver(WorkerDriver):
@@ -59,12 +62,37 @@ class PiDriver(WorkerDriver):
             for k in ("PI_MODEL", "PI_BASE_URL", "PI_API_KEY", "PI_PROVIDER_API")
         )
 
-    def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
-        watch_dir = self._session_dir(worker, local=True) if self.local else None
+    def build_execute(
+        self,
+        worker: WorkerConfig,
+        prompt: str,
+        session: str | None,
+        *,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
+    ) -> DriverResult:
+        watch_dir = (
+            self._session_dir(
+                worker,
+                local=True,
+                project_id=project_id,
+                execution_id=execution_id,
+                session_root=session_root,
+            )
+            if self.local
+            else None
+        )
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
                 argv=self._custom_local_argv(
-                    worker, session, tools="read,write,edit,bash,grep,find,ls", task_type="execute"
+                    worker,
+                    session,
+                    tools="read,write,edit,bash,grep,find,ls",
+                    task_type="execute",
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    session_root=session_root,
                 ),
                 session=session,
                 watch_dir=watch_dir,
@@ -74,21 +102,61 @@ class PiDriver(WorkerDriver):
         if self.local:
             return DriverResult(
                 argv=self._local_argv(
-                    worker, session, tools="read,write,edit,bash,grep,find,ls", task_type="execute"
+                    worker,
+                    session,
+                    tools="read,write,edit,bash,grep,find,ls",
+                    task_type="execute",
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    session_root=session_root,
                 ),
                 session=session,
                 watch_dir=watch_dir,
                 stdin_text=prompt,
             )
         return self._container_invocation(
-            worker, prompt, session, tools="read,write,edit,bash,grep,find,ls", task_type="execute"
+            worker,
+            prompt,
+            session,
+            tools="read,write,edit,bash,grep,find,ls",
+            task_type="execute",
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
         )
 
-    def build_decide(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
-        watch_dir = self._session_dir(worker, local=True) if self.local else None
+    def build_decide(
+        self,
+        worker: WorkerConfig,
+        prompt: str,
+        session: str | None,
+        *,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
+    ) -> DriverResult:
+        watch_dir = (
+            self._session_dir(
+                worker,
+                local=True,
+                project_id=project_id,
+                execution_id=execution_id,
+                session_root=session_root,
+            )
+            if self.local
+            else None
+        )
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, session, tools="read", task_type="decide"),
+                argv=self._custom_local_argv(
+                    worker,
+                    session,
+                    tools="read",
+                    task_type="decide",
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    session_root=session_root,
+                ),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
@@ -96,19 +164,63 @@ class PiDriver(WorkerDriver):
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, session, tools="read", task_type="decide"),
+                argv=self._local_argv(
+                    worker,
+                    session,
+                    tools="read",
+                    task_type="decide",
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    session_root=session_root,
+                ),
                 session=session,
                 watch_dir=watch_dir,
                 stdin_text=prompt,
             )
-        return self._container_invocation(worker, prompt, session, tools="read", task_type="decide")
+        return self._container_invocation(
+            worker,
+            prompt,
+            session,
+            tools="read",
+            task_type="decide",
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
+        )
 
-    def build_finalize(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
+    def build_finalize(
+        self,
+        worker: WorkerConfig,
+        prompt: str,
+        session: str | None,
+        *,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
+    ) -> DriverResult:
         """Tool-free synthesis/repair run (`--no-tools`) on an existing session."""
-        watch_dir = self._session_dir(worker, local=True) if self.local else None
+        watch_dir = (
+            self._session_dir(
+                worker,
+                local=True,
+                project_id=project_id,
+                execution_id=execution_id,
+                session_root=session_root,
+            )
+            if self.local
+            else None
+        )
         if self.local and self._has_custom_provider(worker):
             return DriverResult(
-                argv=self._custom_local_argv(worker, session, tools=None, task_type="execute"),
+                argv=self._custom_local_argv(
+                    worker,
+                    session,
+                    tools=None,
+                    task_type="execute",
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    session_root=session_root,
+                ),
                 session=session,
                 watch_dir=watch_dir,
                 env={"PI_CODING_AGENT_DIR": self._agent_dir(worker, local=True)},
@@ -116,20 +228,51 @@ class PiDriver(WorkerDriver):
             )
         if self.local:
             return DriverResult(
-                argv=self._local_argv(worker, session, tools=None, task_type="execute"),
+                argv=self._local_argv(
+                    worker,
+                    session,
+                    tools=None,
+                    task_type="execute",
+                    project_id=project_id,
+                    execution_id=execution_id,
+                    session_root=session_root,
+                ),
                 session=session,
                 watch_dir=watch_dir,
                 stdin_text=prompt,
             )
-        return self._container_invocation(worker, prompt, session, tools=None, task_type="execute")
+        return self._container_invocation(
+            worker,
+            prompt,
+            session,
+            tools=None,
+            task_type="execute",
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
+        )
 
     def _custom_local_argv(
-        self, worker: WorkerConfig, session: str | None, *, tools: str | None, task_type: str | None = None
+        self,
+        worker: WorkerConfig,
+        session: str | None,
+        *,
+        tools: str | None,
+        task_type: str | None = None,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
     ) -> list[str]:
         """Local mode with custom provider: write models.json, run pi with --provider cairn."""
         env = worker.env
         agent_dir = self._agent_dir(worker, local=True)
-        session_dir = self._session_dir(worker, local=True)
+        session_dir = self._session_dir(
+            worker,
+            local=True,
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
+        )
         self._ensure_private_directory(agent_dir)
         self._ensure_private_directory(session_dir)
 
@@ -162,10 +305,24 @@ class PiDriver(WorkerDriver):
         return argv
 
     def _local_argv(
-        self, worker: WorkerConfig, session: str | None, *, tools: str | None, task_type: str | None = None
+        self,
+        worker: WorkerConfig,
+        session: str | None,
+        *,
+        tools: str | None,
+        task_type: str | None = None,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
     ) -> list[str]:
         """Local mode without custom provider: use pi's own host configuration."""
-        session_dir = self._session_dir(worker, local=True)
+        session_dir = self._session_dir(
+            worker,
+            local=True,
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
+        )
         self._ensure_private_directory(session_dir)
         is_execute = bool(tools) and "bash" in tools.split(",")
         tool_flags = ["--tools", tools] if tools else ["--no-tools"]
@@ -197,13 +354,25 @@ class PiDriver(WorkerDriver):
         *,
         tools: str | None,
         task_type: str | None = None,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
     ) -> DriverResult:
         """Container mode: stage models.json and prompt as private files to avoid argv E2BIG."""
         agent_dir = PurePosixPath(self._agent_dir(worker, local=False))
         models_path = str(agent_dir / "models.json")
         prompt_path = str(agent_dir / f"prompt-{uuid.uuid4().hex}.txt")
         return DriverResult(
-            argv=self._container_argv(worker, prompt_path, session, tools=tools, task_type=task_type),
+            argv=self._container_argv(
+                worker,
+                prompt_path,
+                session,
+                tools=tools,
+                task_type=task_type,
+                project_id=project_id,
+                execution_id=execution_id,
+                session_root=session_root,
+            ),
             session=session,
             files={
                 models_path: self._models_json(worker),
@@ -219,14 +388,23 @@ class PiDriver(WorkerDriver):
         *,
         tools: str | None,
         task_type: str | None = None,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
     ) -> list[str]:
         """Container mode: launch pi with agent dir and stdin-redirected staged prompt file."""
         env = worker.env
+        session_dir = self._session_dir(
+            worker,
+            local=False,
+            project_id=project_id,
+            execution_id=execution_id,
+            session_root=session_root,
+        )
         argv = [
             "--provider", "cairn",
             "--model", env["PI_MODEL"],
             "--mode", "json",
-            "--session-dir", self._session_dir(worker, local=False),
         ]
         thinking = self._thinking_level(worker, task_type=task_type)
         if thinking:
@@ -234,7 +412,7 @@ class PiDriver(WorkerDriver):
         if session:
             argv.extend(["--session", session])
         argv.append("-p")
-        return self._wrap_with_models(worker, prompt_path, argv, tools=tools)
+        return self._wrap_with_models(worker, prompt_path, session_dir, argv, tools=tools)
 
     def extract_session(self, session: str | None, stdout: str, stderr: str) -> str | None:
         if session:
@@ -292,32 +470,48 @@ class PiDriver(WorkerDriver):
             raise ValueError(f"Pi response was aborted (stopReason={stop_reason})")
         return response
 
-    def _wrap_with_models(self, worker: WorkerConfig, prompt_path: str, pi_argv: list[str], *, tools: str | None) -> list[str]:
+    def _wrap_with_models(
+        self,
+        worker: WorkerConfig,
+        prompt_path: str,
+        session_dir: str,
+        pi_argv: list[str],
+        *,
+        tools: str | None,
+    ) -> list[str]:
         is_execute = bool(tools) and "bash" in tools.split(",")
         tool_flags = ["--tools", tools] if tools else ["--no-tools"]
         if is_execute:
             script = (
                 'agent_dir="$1"\n'
                 'prompt_file="$2"\n'
-                "shift 2\n"
+                'session_dir="$3"\n'
+                "shift 3\n"
                 'mkdir -p "$agent_dir" "$agent_dir/sessions"\n'
+                'if ! mkdir -p "$session_dir" 2>/dev/null || [ ! -w "$session_dir" ]; then\n'
+                '  session_dir="$agent_dir/sessions"\n'
+                "fi\n"
                 'exec 0<"$prompt_file"\n'
                 'rm -f "$prompt_file"\n'
                 'if [ -f /opt/cairn/pi_tool_timeout.mjs ]; then\n'
-                '  exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_tool_timeout.mjs "$@"\n'
+                '  exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_tool_timeout.mjs --session-dir "$session_dir" "$@"\n'
                 'fi\n'
-                'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
+                'exec env PI_CODING_AGENT_DIR="$agent_dir" pi --session-dir "$session_dir" "$@"\n'
             )
             argv = ["--no-extensions", "--no-prompt-templates", "--no-themes", *tool_flags]
         else:
             script = (
                 'agent_dir="$1"\n'
                 'prompt_file="$2"\n'
-                "shift 2\n"
+                'session_dir="$3"\n'
+                "shift 3\n"
                 'mkdir -p "$agent_dir" "$agent_dir/sessions"\n'
+                'if ! mkdir -p "$session_dir" 2>/dev/null || [ ! -w "$session_dir" ]; then\n'
+                '  session_dir="$agent_dir/sessions"\n'
+                "fi\n"
                 'exec 0<"$prompt_file"\n'
                 'rm -f "$prompt_file"\n'
-                'exec env PI_CODING_AGENT_DIR="$agent_dir" pi "$@"\n'
+                'exec env PI_CODING_AGENT_DIR="$agent_dir" pi --session-dir "$session_dir" "$@"\n'
             )
             argv = [
                 "--no-extensions", "--no-skills", "--no-prompt-templates",
@@ -327,6 +521,7 @@ class PiDriver(WorkerDriver):
             "/bin/sh", "-lc", script, "--",
             self._agent_dir(worker, local=False),
             prompt_path,
+            session_dir,
             *argv, *pi_argv,
         ]
 
@@ -359,7 +554,68 @@ class PiDriver(WorkerDriver):
         return str(PurePosixPath("/tmp/rabbit-pi") / worker.name)
 
     @staticmethod
-    def _session_dir(worker: WorkerConfig, *, local: bool = False) -> str:
+    def _is_safe_session_segment(value: str | None) -> bool:
+        return bool(
+            isinstance(value, str)
+            and value not in {"", ".", ".."}
+            and _SAFE_SESSION_SEGMENT_RE.fullmatch(value)
+        )
+
+    @staticmethod
+    def _normalize_container_root(raw: str | None) -> str | None:
+        if not raw:
+            return None
+        normalized = raw.replace("\\", "/").strip().rstrip("/")
+        if (
+            not normalized
+            or not normalized.startswith("/")
+            or normalized == "/"
+            or ".." in PurePosixPath(normalized).parts
+        ):
+            return None
+        return normalized
+
+    @staticmethod
+    def _shared_session_root(*, local: bool, session_root: str | None = None) -> str | None:
+        if local:
+            explicit = (session_root or "").strip()
+            if explicit:
+                return os.path.expanduser(explicit)
+            configured = (os.environ.get("CAIRN_PI_SESSION_ROOT") or "").strip()
+            if configured:
+                return os.path.expanduser(configured)
+            if os.name != "posix":
+                return os.path.join(tempfile.gettempdir(), "rabbit-pi")
+            return "/tmp/rabbit-pi"
+        explicit_norm = PiDriver._normalize_container_root(session_root)
+        if explicit_norm:
+            return explicit_norm
+        configured_norm = PiDriver._normalize_container_root(os.environ.get("CAIRN_PI_SESSION_ROOT"))
+        if configured_norm:
+            return configured_norm
+        if (os.environ.get("CAIRN_PI_SESSION_VOLUME") or "").strip():
+            return "/cairn/sessions"
+        return None
+
+    @staticmethod
+    def _session_dir(
+        worker: WorkerConfig,
+        *,
+        local: bool = False,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
+    ) -> str:
+        if (
+            PiDriver._is_safe_session_segment(project_id)
+            and PiDriver._is_safe_session_segment(execution_id)
+        ):
+            shared_root = PiDriver._shared_session_root(local=local, session_root=session_root)
+            if shared_root:
+                assert project_id is not None and execution_id is not None
+                if local:
+                    return os.path.join(shared_root, project_id, execution_id)
+                return str(PurePosixPath(shared_root) / project_id / execution_id)
         base = PiDriver._agent_dir(worker, local=local)
         if local:
             return os.path.join(base, "sessions")

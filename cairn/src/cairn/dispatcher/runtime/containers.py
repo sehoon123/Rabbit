@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 from collections.abc import Callable
 from pathlib import PurePosixPath
 import tarfile
@@ -65,17 +66,25 @@ class ContainerManager:
             self._start_existing(name)
             return name
         LOG.info("creating container project=%s container=%s image=%s", project_id, name, self._config.image)
+        sessions_mount = self._sessions_volume_mount()
+        run_kwargs: dict[str, object] = {
+            "detach": True,
+            "init": True,
+            "name": name,
+            "network_mode": self._config.network_mode,
+            "cap_add": self._config.cap_add or None,
+            "extra_hosts": self._config.extra_hosts or None,
+        }
+        if sessions_mount is not None:
+            run_kwargs["volumes"] = sessions_mount[0]
         try:
-            self._client.containers.run(
+            container = self._client.containers.run(
                 self._config.image,
                 ["sleep", "infinity"],
-                detach=True,
-                init=True,
-                name=name,
-                network_mode=self._config.network_mode,
-                cap_add=self._config.cap_add or None,
-                extra_hosts=self._config.extra_hosts or None,
+                **run_kwargs,
             )
+            if sessions_mount is not None:
+                self._ensure_sessions_mount_writable(container, sessions_mount[1])
             LOG.info("created container project=%s container=%s", project_id, name)
             return name
         except APIError as exc:
@@ -90,6 +99,36 @@ class ContainerManager:
             self._start_existing(name)
             return name
         raise RuntimeError(f"failed to create container {name}")
+
+    def sessions_mount_path(self) -> str | None:
+        mount = self._sessions_volume_mount()
+        return mount[1] if mount is not None else None
+
+    def _sessions_volume_mount(self) -> tuple[dict[str, dict[str, str]], str] | None:
+        configured_volume = getattr(self._config, "sessions_volume", None)
+        volume = str(configured_volume or os.environ.get("CAIRN_PI_SESSION_VOLUME") or "").strip()
+        if not volume:
+            return None
+        configured_path = getattr(self._config, "sessions_mount_path", None)
+        env_path = os.environ.get("CAIRN_PI_SESSION_ROOT")
+        raw_path = str(configured_path or env_path or "/cairn/sessions").replace("\\", "/").strip().rstrip("/")
+        is_valid_path = (
+            raw_path.startswith("/")
+            and raw_path != "/"
+            and ".." not in PurePosixPath(raw_path).parts
+        )
+        mount_path = raw_path if is_valid_path else "/cairn/sessions"
+        return ({volume: {"bind": mount_path, "mode": "rw"}}, mount_path)
+
+    @staticmethod
+    def _ensure_sessions_mount_writable(container: object, mount_path: str) -> None:
+        exec_run = getattr(container, "exec_run", None)
+        if not callable(exec_run):
+            return
+        try:
+            exec_run(["chmod", "1777", mount_path], user="0", stdout=False, stderr=False)
+        except (DockerException, OSError):
+            pass
 
     def _ensure_running_lock(self, name: str) -> threading.Lock:
         with self._ensure_running_locks_guard:

@@ -7,7 +7,7 @@ import math
 import os
 import re
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import yaml
@@ -166,6 +166,23 @@ class ContainerConfig(BaseModel):
     )
     extra_hosts: dict[str, str] = Field(default_factory=dict)
     workspace_dir: str | None = None
+    sessions_volume: str | None = None
+    sessions_mount_path: str | None = None
+
+    @field_validator("sessions_mount_path")
+    @classmethod
+    def _validate_sessions_mount_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.replace("\\", "/").strip().rstrip("/")
+        if (
+            not normalized
+            or not normalized.startswith("/")
+            or normalized == "/"
+            or ".." in PurePosixPath(normalized).parts
+        ):
+            raise ValueError("sessions_mount_path must be a non-root absolute POSIX path without '..'")
+        return normalized
 
 
 class LocalConfig(BaseModel):

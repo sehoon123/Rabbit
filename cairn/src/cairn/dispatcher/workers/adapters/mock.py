@@ -128,5 +128,14 @@ class MockDriver(SeedSessionDriver):
         python_bin = sys.executable if self.local else "python3"
         return [python_bin, "-c", _SCRIPT, json.dumps(behavior, ensure_ascii=False), prompt]
 
-    def build_execute(self, worker: WorkerConfig, prompt: str, session: str | None) -> DriverResult:
+    def build_execute(
+        self,
+        worker: WorkerConfig,
+        prompt: str,
+        session: str | None,
+        *,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        session_root: str | None = None,
+    ) -> DriverResult:
         return DriverResult(argv=self._argv(worker, prompt), session=session)
