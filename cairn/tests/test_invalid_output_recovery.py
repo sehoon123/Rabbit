@@ -426,7 +426,12 @@ def test_local_artifact_materialization_refuses_symlinked_directory(
     workspace = Path(backend.ensure_running("project-1"))
     outside = tmp_path / "outside"
     outside.mkdir()
-    (workspace / "artifact").symlink_to(outside, target_is_directory=True)
+    try:
+        (workspace / "artifact").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows denied directory symlink creation (WinError 1314)")
     artifact_id = "art_" + "1" * 32
 
     with caplog.at_level(logging.WARNING, logger=execute_task.__name__):
