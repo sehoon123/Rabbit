@@ -623,7 +623,10 @@ def _salvage_timed_out_execute(
         + "without masking). Emit in findings/acquired ONLY newly confirmed items from this step "
         + "(do not re-emit already-known assets; never put missing, pending, or unverified items in "
         + "acquired). Use test_result=\"supported\" ONLY if a key objective, finding, or capability "
-        + "was directly confirmed, else \"inconclusive\": "
+        + "was directly confirmed; otherwise use \"inconclusive\"—or `not_observed` only where a "
+        + "known-good control showed the probe could have detected it—and state what remains "
+        + "undetermined. An interrupted call or missing result is not, by itself, evidence against "
+        + "a hypothesis: "
         + '{"accepted": true, "data": {"description": "...", '
         + '"test_result": "supported|inconclusive", '
         + '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
