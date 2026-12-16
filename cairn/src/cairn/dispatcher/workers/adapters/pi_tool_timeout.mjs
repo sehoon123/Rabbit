@@ -18,7 +18,7 @@ export default function registerBashTimeout(pi) {
   const deadlineMs = stepTimeout !== null ? startedAtMs + stepTimeout * 1000 : null;
   const warnSec = stepTimeout !== null ? Math.min(180, Math.floor(stepTimeout * 0.25)) : 0;
   const reserveSec = stepTimeout !== null ? Math.min(30, Math.floor(stepTimeout * 0.15)) : 0;
-  const blockSec = stepTimeout !== null ? Math.min(15, Math.floor(stepTimeout * 0.1)) : 0;
+  const blockSec = stepTimeout !== null ? Math.min(60, Math.floor(stepTimeout * 0.1)) : 0;
   const midpointSec = stepTimeout !== null && stepTimeout >= 600 ? Math.floor(stepTimeout * 0.5) : null;
   let midpointNotified = false;
 
@@ -100,7 +100,7 @@ export default function registerBashTimeout(pi) {
       midpointNotified = true;
       notes.push(
         `[Time budget: ~${Math.max(0, rem)}s remaining before step timeout. ` +
-        "Wrap up soon and return your final JSON object with all newly confirmed evidence.]"
+        "Reserve time to return your final JSON object with all newly confirmed evidence.]"
       );
     } else if (rem !== null && !midpointNotified && midpointSec !== null) {
       const elapsedSec = Math.floor((Date.now() - startedAtMs) / 1000);
@@ -108,10 +108,9 @@ export default function registerBashTimeout(pi) {
         midpointNotified = true;
         const elapsedMin = Math.round(elapsedSec / 60);
         const leftMin = Math.max(1, Math.round(rem / 60));
+        const totalMin = Math.max(1, Math.round(stepTimeout / 60));
         notes.push(
-          `[Time check: ~${elapsedMin}m elapsed (~${leftMin}m left). ` +
-          "Keep going if making concrete progress on an active lead/exploit; " +
-          "if this surface shows no live signal or is already covered, wrap up and return your JSON Fact now.]"
+          `[Time check: ~${elapsedMin}m elapsed of ~${totalMin}m step budget (~${leftMin}m remaining).]`
         );
       }
     }
