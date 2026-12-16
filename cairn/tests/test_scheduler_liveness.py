@@ -136,6 +136,8 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop._step_retry_count = {}
     loop._step_retry_at = {}
     loop._retry_cap_warned_steps = set()
+    loop._decide_gate_state = {}
+    loop._decide_gate_suppressed = {}
     return loop
 
 
@@ -273,6 +275,10 @@ def test_signature_change_dispatches_decide_only_when_no_step_is_claimable(monke
     claimed_project = _project()
     claimed_project.steps[0].worker = "execute-worker"
     claimed_loop = _loop(claimed_project, task_type="decide")
+    claimed_loop.config.runtime.max_project_workers = 2
+    claimed_loop.config.workers.append(SimpleNamespace(
+        name="execute-worker-x", enabled=True, task_types=["execute"], max_running=1, priority=1,
+    ))
     claimed_loop._dispatch()
 
     assert claimed_loop.client.decide_claims == 1
@@ -321,14 +327,16 @@ def test_decide_waiting_tracks_missing_worker_and_clears_after_dispatch(monkeypa
     project = _project()
     project.steps[0].worker = "execute-worker"
     loop = _loop(project, task_type="execute")
+    loop.config.runtime.max_project_workers = 2
 
     loop._dispatch()
 
     assert loop._decide_waiting["project-1"]["reason"] == "no_worker"
     assert loop.client.scheduler_states[-1]["decide_queue"][0]["project_id"] == "project-1"
 
-    loop.config.workers[0].task_types = ["decide"]
-    loop.config.workers[0].name = "decide-worker"
+    loop.config.workers.append(SimpleNamespace(
+        name="decide-worker", enabled=True, task_types=["decide"], max_running=1, priority=0,
+    ))
     loop._dispatch()
 
     assert "project-1" not in loop._decide_waiting
@@ -580,3 +588,183 @@ def test_info_finding_and_other_capability_do_not_trigger_early_decide(monkeypat
     project.findings.append(SimpleNamespace(id="v002", severity="high"))
     loop._dispatch()
     assert loop.client.decide_claims == 1
+
+
+def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
+    from cairn.dispatcher.config import RuntimeConfig, WorkerConfig
+
+    workers = [
+        WorkerConfig(
+            name=f"w{i}", type="pi", enabled=True,
+            task_types=["decide", "execute"], max_running=1, priority=i, env={},
+        )
+        for i in range(1, 13)
+    ]
+    loop = DispatcherLoop.__new__(DispatcherLoop)
+    loop.config = SimpleNamespace(
+        runtime=RuntimeConfig(
+            max_workers=12, max_project_workers=8, max_running_projects=4,
+            interval=3, execution="local", prompt_group="default",
+        ),
+        workers=workers,
+    )
+    loop.futures = {}
+
+    def step(sid, worker=None):
+        return SimpleNamespace(id=sid, worker=worker)
+
+    def snap(open_steps, dispatchable=(), **kwargs):
+        return loop._capacity_snapshot("proj_a", open_steps=open_steps, dispatchable=dispatchable, **kwargs)
+
+    # Anchor 2 (old test): 5 running futures + 5 matching claimed steps + 1 queued,
+    # reserved decide worker w6 -> old (2, 8).
+    for idx in range(1, 6):
+        loop.futures[f"f{idx}"] = RunningTask("proj_a", "execute", f"w{idx}", TaskCancellation(), step_id=f"s00{idx}")
+    open_steps = [step(f"s00{idx}", worker=f"w{idx}") for idx in range(1, 6)]
+    s = snap(open_steps, dispatchable=[step("s006")], reserved_worker_name="w6")
+    assert (s.proposal_target, s.report_total) == (2, 8)
+    assert s.occupied == 5 and s.claimed == 5 and s.unmatched_claimed == 0
+
+    # Anchor 3 (old test): server-claimed only (post-restart), 7 claimed + 1 queued,
+    # reserved w1 -> old (0, 8). Union keeps unmatched claims occupied.
+    loop.futures = {}
+    open_steps = [step(f"s00{idx}", worker="other") for idx in range(1, 8)]
+    s = snap(open_steps, dispatchable=[step("s008")], reserved_worker_name="w1")
+    assert (s.proposal_target, s.report_total) == (0, 8)
+    assert s.occupied == 7 and s.unmatched_claimed == 7
+
+    # Anchor 4 (old test): multi-project contention, global idle tighter than project.
+    for idx in range(1, 10):
+        loop.futures[f"other{idx}"] = RunningTask("proj_b", "execute", f"w{idx}", TaskCancellation(), step_id=f"t00{idx}")
+    s = snap([], reserved_worker_name="w10")
+    assert (s.proposal_target, s.report_total) == (2, 8)
+
+    # Union correction: running {s1,s2}, claimed {s2,s3} -> occupied 3 (old MAX said 2).
+    loop.futures = {
+        "f1": RunningTask("proj_a", "execute", "w1", TaskCancellation(), step_id="s1"),
+        "f2": RunningTask("proj_a", "execute", "w2", TaskCancellation(), step_id="s2"),
+    }
+    s = snap([step("s2", worker="w2"), step("s3", worker="w3")])
+    assert s.occupied == 3 and s.unmatched_claimed == 1 and s.running == 2
+
+    # Ceiling separation: global_total < project_limit -> free uses raw project_limit.
+    loop.config.runtime.max_workers = 2
+    loop.futures = {}
+    s = snap([step("s1", worker="w1")])
+    assert s.report_total == 2 and s.free == 2 and s.project_limit == 8
+
+    # Admission check helper values: occupied + running_decide vs project_limit.
+    loop.config.runtime.max_workers = 12
+    loop.futures = {
+        "d1": RunningTask("proj_a", "decide", "w1", TaskCancellation()),
+        "e1": RunningTask("proj_a", "execute", "w2", TaskCancellation(), step_id="s1"),
+    }
+    s = snap([step("s1", worker="w2")])
+    assert s.running_decide == 1 and s.occupied == 1
+    assert s.occupied + s.running_decide < s.project_limit
+
+
+def test_execute_dispatch_respects_project_limit_within_one_cycle(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker=None, priority=1,
+                created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+            )
+            for idx in range(1, 4)
+        ],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="execute")
+    loop.config.runtime.max_workers = 12
+    loop.config.runtime.max_project_workers = 2
+    loop.config.workers = [
+        SimpleNamespace(
+            name=f"execute-worker-{idx}", enabled=True, task_types=["execute"],
+            max_running=1, priority=idx,
+        )
+        for idx in range(1, 4)
+    ]
+
+    loop._dispatch()
+
+    # 3 dispatchable steps, project limit 2 -> exactly 2 dispatched in one cycle.
+    assert loop.client.step_claims == 2
+
+
+def test_decide_blocked_by_project_slot_reports_no_project_slot(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker="other-worker", priority=1,
+                created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+            )
+            for idx in range(1, 3)
+        ],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 4
+    loop.config.runtime.max_project_workers = 2
+    # A breakthrough capability bypasses the supply gate, then the project-slot
+    # admission check must block the decide with the dedicated reason.
+    loop.client.list_capabilities = lambda project_id: [
+        SimpleNamespace(id="cap1", type="credential")
+    ]
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 0
+    assert loop._decide_waiting["project-1"]["reason"] == "no_project_slot"
+    # The denial must complete the dispatch cycle cleanly (no masked NameError
+    # from falling through to the decision-context build with execute_capacity unbound).
+    assert not any("project dispatch failed" in record.message for record in caplog.records)
+
+
+def test_supply_gate_suppresses_decide_and_keeps_signature_pending(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker="other-worker", priority=1,
+                created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+            )
+            for idx in range(1, 4)
+        ],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 6
+    loop.config.runtime.max_project_workers = 4
+    loop.config.workers = [
+        SimpleNamespace(
+            name=f"{t}-worker-{idx}", enabled=True, task_types=[t], max_running=1, priority=idx,
+        )
+        for idx, t in enumerate(["decide"] + ["execute"] * 5)
+    ]
+
+    # Graph signature differs from last_decide -> condition (b) true; capacity 0
+    # (3 claimed + limit 4 leaves 1 free... use 4 claimed to force 0 headroom).
+    project.steps.append(
+        SimpleNamespace(
+            id="s004", to=None, abandoned=False, worker="other-worker", priority=1,
+            created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+        )
+    )
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 0
+    assert loop._decide_gate_state.get("project-1") is True
+    assert loop._decide_gate_suppressed.get("project-1") == 1
+    assert "project-1" not in loop._decide_waiting

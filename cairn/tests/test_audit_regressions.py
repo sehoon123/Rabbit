@@ -597,6 +597,8 @@ def test_scheduler_isolates_step_retries_per_project_and_cancels_stale_future(mo
     loop._step_retry_count = {("proj_a", "s001"): 1}
     loop._step_retry_at = {("proj_a", "s001"): loop_module.time.monotonic() + 60.0}
     loop._retry_cap_warned_steps = set()
+    loop._decide_gate_state = {}
+    loop._decide_gate_suppressed = {}
 
     # Stale in-flight future for proj_b/s001 while server shows worker=None must be cancelled, not duplicated.
     stale_cancel = TaskCancellation()
@@ -1121,6 +1123,8 @@ def test_backoff_step_does_not_block_decide_dispatch(monkeypatch) -> None:
     loop._step_retry_count = {("proj_backoff", "s001"): 1}
     loop._step_retry_at = {("proj_backoff", "s001"): loop_module.time.monotonic() + 60.0}
     loop._retry_cap_warned_steps = set()
+    loop._decide_gate_state = {}
+    loop._decide_gate_suppressed = {}
 
     loop._dispatch()
     assert decide_claims == ["proj_backoff"]
@@ -3545,6 +3549,8 @@ def test_breakthrough_ignores_informational_findings_and_triggers_on_vulnerabili
     loop._pending_decide_breakthrough = {}
     loop._decide_retry_at = {}
     loop._decide_retry_count = {}
+    loop._decide_gate_state = {}
+    loop._decide_gate_suppressed = {}
 
     # Observation-only high finding must NOT trigger breakthrough early Decide when unclaimed step exists.
     loop._dispatch()
@@ -4822,71 +4828,6 @@ def test_default_dispatch_templates_use_65536_max_tokens_and_decide_high() -> No
     assert root_cfg.runtime.max_workers == 12
     assert root_cfg.runtime.max_project_workers == 8
 
-
-def test_worker_capacity_honors_project_fanout_limit_and_pending_steps() -> None:
-    from cairn.dispatcher.config import RuntimeConfig, WorkerConfig
-    from cairn.dispatcher.scheduler.loop import DispatcherLoop, RunningTask
-
-    workers = [
-        WorkerConfig(
-            name=f"w{i}",
-            type="pi",
-            enabled=True,
-            task_types=["decide", "execute"],
-            max_running=1,
-            priority=i,
-            env={},
-        )
-        for i in range(1, 13)
-    ]
-    loop = DispatcherLoop.__new__(DispatcherLoop)
-    loop.config = SimpleNamespace(
-        runtime=RuntimeConfig(
-            max_workers=12,
-            max_project_workers=8,
-            max_running_projects=4,
-            interval=3,
-            execution="local",
-            prompt_group="default",
-        ),
-        workers=workers,
-    )
-    loop.futures = {}
-
-    # 1. Backwards-compatible global call without project_id.
-    assert loop._worker_capacity("execute", reserved_worker_name="w1") == (11, 12)
-
-    # 2. Project-scoped call caps total to max_project_workers=8 and subtracts running + pending steps.
-    for idx in range(1, 6):
-        loop.futures[f"f{idx}"] = RunningTask("proj_a", "execute", f"w{idx}", SimpleNamespace(), step_id=f"s00{idx}")
-    assert loop._worker_capacity(
-        "execute",
-        reserved_worker_name="w6",
-        project_id="proj_a",
-        active_project_steps=5,
-        pending_steps=1,
-    ) == (2, 8)
-
-    # 3. Server-claimed steps (e.g. post-restart before local futures exist) still bound project idle slots.
-    loop.futures = {}
-    assert loop._worker_capacity(
-        "execute",
-        reserved_worker_name="w1",
-        project_id="proj_a",
-        active_project_steps=7,
-        pending_steps=1,
-    ) == (0, 8)
-
-    # 4. Multi-project contention: global idle workers tighter than project_idle still bounds idle.
-    for idx in range(1, 10):
-        loop.futures[f"other{idx}"] = RunningTask("proj_b", "execute", f"w{idx}", SimpleNamespace(), step_id=f"s00{idx}")
-    assert loop._worker_capacity(
-        "execute",
-        reserved_worker_name="w10",
-        project_id="proj_a",
-        active_project_steps=0,
-        pending_steps=0,
-    ) == (2, 8)
 
 
 def test_timeout_wrapup_repairs_unescaped_quote_json_and_preserves_findings() -> None:

@@ -353,6 +353,8 @@ def _dispatch_for_graph_log(project: ProjectDetail) -> None:
     loop.executor = _RecordingExecutor()
     loop.futures = {}
     loop.last_decided = {}
+    loop._decide_gate_state = {}
+    loop._decide_gate_suppressed = {}
     loop._dispatch()
 
 
