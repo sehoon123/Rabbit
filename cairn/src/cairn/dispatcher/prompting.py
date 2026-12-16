@@ -12,7 +12,6 @@ from cairn.server.models import is_informational_finding_kind
 
 
 PROMPT_GROUP_ALIASES: dict[str, str] = {
-    "v2": "default",
     "elite": "default",
 }
 
