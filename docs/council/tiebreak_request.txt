@@ -1,0 +1,45 @@
+Follow-up round for the same two strategy prompts you may have reviewed (autonomous multi-agent security assessment system, authorized HackTheBox-style labs only; author's philosophy: "elegance is in simple. Simple is the best" — dense, every word deliberate).
+
+Four changes were already accepted and applied (evidence-quality gate in "Adapt fast"; "Disambiguate before deepening" bullet in the planner; a priority-example defect fix; "name any cited Fact your step disproves" append). Now the author wants a verdict on the REMAINING proposals. For EACH item R1-R7 below, vote **APPLY** or **REJECT** with a one-line reason. Then give your net recommended change set, ranked.
+
+Current full text of both prompts (post-applied-changes) is at the bottom.
+
+R1. execute.md intro — delete sentence 2.
+Current: "Drive every weakness to **verified, reusable impact**—never stop at a half-verified probe. Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context."
+Proposal: keep only sentence 1 (~22 words freed). Rationale: Operational Guideline 1 and the "Handoff at boundaries" guideline already state this operationally.
+Counter: the intro sentence carries the rationale ("so peers fan out with fresh context") that the bullets don't state.
+
+R2. execute.md "Reuse known context" — soften the absolute.
+Current: "Never re-acquire verified assets or repeat confirmed checks."
+Proposal: "Do not repeat verified work unless live evidence warrants revalidation."
+Rationale: credentials expire, sessions drop, lab machines reset — the absolute can strand the worker on stale assumptions.
+
+R3. decide.md capacity bullet — remove the load clause.
+The "Worker capacity" bullet currently includes: "stacking heavy/blocking load onto one shared bottleneck or execution channel (stabilize/decouple access first or branch independent surfaces)".
+Proposal: remove that clause, since the "Protect target health" bullet covers load.
+Counter (from another reviewer): the capacity clause is PREVENTIVE and includes our own execution channels (tunnels/proxies); "Protect target health" is REACTIVE about target symptoms — they bind at different times.
+
+R4. decide.md sub_goals example.
+The Output Format shows a sub_goals create/delete example, but no Strategy bullet governs when to create sub-goals. Empirical data across 10 recent engagements: sub_goals were created in only 2 of 18 goals total; 0 in the current 95-step engagement.
+Proposal A: delete the sub_goals clause from the example (schema keeps supporting it silently).
+Proposal B: add a half-sentence governing when to create sub-goals.
+Proposal C: keep as-is.
+
+R5. decide.md "Verify before completing" — tighten.
+Current: "...never complete on speculative/unverified artifacts—especially while contradictory Facts or alternate-boundary Steps remain in flight."
+Proposal: "...hold completion while contradictory Facts or unresolved in-flight Steps remain."
+Counter: this is the highest-stakes (irreversible) action; redundancy here functions as emphasis; the original proposer rated it skippable.
+
+R6. execute.md intro — "Drive every weakness" → "Drive each weakness you pursue".
+Rationale: "every" invites the multi-stage chain-swallowing that Guideline 1 prohibits; two-word fix.
+
+R7. execute.md "Use the environment freely" — cut the words "use tools,".
+(The bullet opens: "use tools, wordlists, workspace files, and `tmux`".) Cosmetic; original proposer said skippable.
+
+=== PROMPT 1: decide.md (planner, current) ===
+{DECIDE_MD}
+
+=== PROMPT 2: execute.md (worker, current) ===
+{EXECUTE_MD}
+
+Answer in English. Be decisive: one vote and one line per item.

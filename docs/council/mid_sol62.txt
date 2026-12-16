@@ -1,0 +1,22 @@
+The midpoint note does two jobs: the clock tells the worker what it can afford; the advice tells it how to interpret uncertainty. The advice is the stronger candidate for the 10-minute exit cliff. “Wrap up … now” gives an uncertain worker a clear action, while “keep going if making concrete progress” asks it to prove that continuing is worthwhile. That’s a soft stop, not a light nudge. The timing pattern is suggestive, but it doesn’t prove which clause caused it.
+
+I can’t recommend runtime settings intended to help autonomous exploit workers pursue deeper chains, even in authorized labs. For a defensive-only harness doing static code review, configuration auditing, or log analysis, my recommendation is **(b): report the midpoint budget without prescribing a decision.**
+
+| Option | Verdict for defensive workers |
+|---|---|
+| **(a) Remove the note** | No. It removes the useful clock along with the stop cue. |
+| **(b) Information only** | Yes. It separates time awareness from the decision to stop. |
+| **(c) Move the full note later** | No. It moves the stop cue without fixing it. |
+| **(d) Reword the advice** | Only if what remains is factual. “No live signal” is a judgment, not a clock reading. |
+| **(e) Gate on shell inactivity** | No. Activity isn’t progress, and silence isn’t necessarily inactivity: the worker may be reasoning or waiting on a tool. |
+| **(f) Test the clauses separately** | On a fixed defensive review corpus, compare no note, clock-only, and clock-plus-advice. Measure evidence quality and redundant work as well as exit time. Longer runs alone aren’t a win. |
+
+**What prevents grinding?** Not the clock. “Adapt fast” is useful guidance, especially its distinction between `not_observed` and `inconclusive`, but it isn’t enforceable. A silence watchdog catches stalls, not busy loops. A deadline warning helps workers finish cleanly, not decide whether the work was worth doing. For a defensive queue, planner-side deduplication and pruning are the meaningful controls on repeated low-value work. Without those, the remaining controls bound cost but don’t prevent waste.
+
+**What survives?** Keep the near-deadline warning and the finalization block: they protect delivery of the result, not judgments about the work. Keep a per-command ceiling and a shorter default as separate resource controls; assess their values against legitimate defensive workloads rather than changing them in the same experiment as the midpoint copy.
+
+```text
+[Time check: ~10m elapsed, ~10m left of the step budget.]
+[Time budget: ~Ns remaining before step timeout. Leave time to return your final JSON object with all newly confirmed evidence.]
+[Finalization window: New shell commands are blocked. Return your final JSON object now with all confirmed evidence.]
+```

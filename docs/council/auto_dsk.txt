@@ -1,0 +1,60 @@
+## (a) Over-constraint audit
+
+### decide.md
+
+**D1. "Verify before completing a Goal … confirm every required objective directly in cited Fact text … never complete on speculative/unverified artifacts."**
+Class: **mixed** (evidence standard + irreversible-action boundary). **KEEP.** `complete` cancels in-flight peers; an evidence bar on an irreversible action is exactly the kind of bullet the philosophy permits. The parenthetical "not capability labels or Finding titles alone" is a standards clarification, not a method.
+
+**D2. "Depth first, with concurrent breadth … expand to adjacent untested boundaries (other hosts/subnets, trust links, accounts/tenants, endpoints, or internal/local interfaces and async workflows) … Confirm a prior Step tested its core question before marking a surface covered."**
+Class: **method**. **LOSEN.** The depth-vs-breadth scheduler and the six-item expansion catalogue do the planner's thinking and anchor it to the author's surface taxonomy. Keep only the last clause — "a surface is covered only when a Fact confirms the Step tested its core question" — which is a real coverage standard.
+
+**D3. "Disambiguate before deepening: … one cheap discriminating probe beats deep investment in a guess."**
+Class: **method**. **REMOVE.** Pure cost heuristic with an enumerated interpretation list (service role, protocol, auth model, code path). No coordination or damage stake. The planner derives this from context unprompted.
+
+**D4. "Treat `# Worker capacity` as a ceiling, not a quota … avoid duplicates … parallel mutators on one resource … destructive/credential-resetting Steps while siblings rely on that access; distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid. When `# Liveness` flags silence with idle workers, branch an untouched surface or alternate angle."**
+Class: **mixed — LOAD-BEARING**. **LOSEN.** The ceiling / no-duplicate / no-parallel-mutator / no-destructive-against-shared-access clauses are genuine multi-agent safety boundaries and must survive verbatim in substance. Two pieces must go: (i) the trailing permission catalogue ("distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid") — it pre-authorises the author's favourite variation axes instead of letting the planner judge distinctness; (ii) the liveness response rule — Liveness is already in context; prescribing the reaction turns a signal into an instruction.
+
+**D5. "Evidence hierarchy: direct target observations outweigh third-party notes or tags … A `not_observed`/`inconclusive` Fact only rules out the exact conditions tested; re-test under different conditions when live signals warrant."**
+Class: **boundary** (first half), method-adjacent (second). **KEEP / trim.** The hierarchy is a clean evidence standard. The second sentence's tail — "re-test under different conditions when live signals warrant" — is the shape of the open-ended revalidation exception already rejected; cut it, keep "`not_observed` rules out only the exact conditions tested," which prevents false closure without licensing re-runs.
+
+**D6. "Leverage existing assets: build on `# Acquired Capabilities` (cite their Fact IDs in `from`) and `# Findings`; use `read` on `artifact/<id>` paths when truncated Facts need verification."**
+Class: **mixed**. **KEEP, trim.** The `from` citation is traceability and cheap; keep. The `read` hint is a tool affordance, not strategy, and it is already stated in execute.md — drop it here (density).
+
+**D7. "Prune dead ends cleanly: let healthy running (`in flight`) Steps finish; abandon only obsolete unclaimed Steps, `# Stalled Steps`, or in-flight Steps with `failure_count >= 2`."**
+Class: **mixed — LOAD-BEARING** (first clause). **LOSEN.** "Don't cancel healthy in-flight work" is a boundary protecting siblings' effort. `failure_count >= 2` and the closed list of abandonable classes perform the planner's arithmetic for it; the planner can read the number.
+
+**D8. "Protect target health: when Facts or `# Stability` show a service hanging, timing out, rate-limiting, locking out, or failing under load, stop fanning out onto it—pivot to independent surfaces or local artifacts, keeping at most one lightweight probe."**
+Class: **mixed — LOAD-BEARING**. **LOSEN.** The boundary (shared lab infra is finite; a distressed service must not be loaded further — a lockout burns access for every peer) is essential. "Pivot to independent surfaces or local artifacts, keeping at most one lightweight probe" prescribes the response; state the boundary, not the manoeuvre.
+
+### execute.md
+
+**E1. Preamble: "Drive each weakness you pursue to verified, reusable impact—never stop at a half-verified probe. Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries."**
+Class: **mixed**. **KEEP as standard, cut as redundancy.** "Verified, reusable impact" is a first-class evidence standard. But this handoff rule is then restated in E2 and again in E6 — the same policy three times in one page. Keep the standard here, state the handoff trigger once (E6).
+
+**E2. "**Current Step** is your primary obligation, not an artificial fence … Finish a direct Goal path; on other live vulns, prove reusable impact and hand off at major boundaries rather than swallowing multi-stage chains into discovery. Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface."**
+Class: **mixed — LOAD-BEARING** (the sibling-overlap clause). **LOSEN.** Keep "primary obligation, not an artificial fence" (a permission, well put) and the `# Other Open Steps` overlap check (real collision risk against shared infra). Drop the "finish a direct Goal path / don't swallow chains" sentence — it duplicates E1 and E6 and is the most method-flavoured of the three copies.
+
+**E3. "Reuse known context: check `# Acquired Capabilities`, `# Confirmed Findings`, and `# Relevant Facts` first (`read` `artifact/<id>` if truncated). Never re-acquire verified assets or repeat confirmed checks."**
+Class: **mixed**. **LOSEN.** "Never re-acquire verified assets or repeat confirmed checks" is a boundary with real cost to peers (duplicate auth attempts, duplicate scans). The reading checklist is redundant — those sections are already in the worker's context — and the `read` hint is the second copy of an affordance.
+
+**E4. "Adapt fast: validate signal with fast, bounded probes before long scans or wordlists; extract signal from errors, status codes, headers, stack traces, or timing … but conclude `not_observed` only after a known-good control or baseline shows the probe could have detected it."**
+Class: **mixed — LOAD-BEARING** (the control clause only). **LOSEN hard.** The probe-strategy and the error/status/header/stack/timing catalogue are the densest method micromanagement in either prompt — delete both. Keep the control-baseline rule: a `not_observed` emitted without a positive control propagates into DECIDE's global view and can suppress an entire surface for every future worker. That is a coordination failure, not a style preference.
+
+**E5. "Use the environment freely: use tools, wordlists, workspace files, and `tmux`; set explicit `timeout` … **stop active scanners/polling/retry loops before returning** (… non-`tmux` background jobs are reaped on exit)."**
+Class: **mixed — LOAD-BEARING**. **KEEP, trim density.** "Use the environment freely" is the single best line in either prompt — an explicit permission grant. "Stop active scanners before returning" is a coordination boundary (orphaned scanners keep hammering shared services and starve peers). The tmux/timeout/reaping mechanics are harness facts rather than strategy; they earn their place once, as affordance notes, not as prose.
+
+**E6. "Handoff at boundaries with verbatim evidence: return your JSON Fact once the Goal is met, angles are exhausted, or you cross a major new privilege, access, or network boundary … persist ephemeral access … return verbatim `acquired` capabilities plus a map of the unlocked surface."**
+Class: **boundary + evidence standard**. **KEEP.** This is the inter-agent contract and it is correctly shaped: trigger, what must be preserved, why (parallel fan-out). "Without an immediate Goal win after quick checks" is the right kind of scoping — a condition, not a recipe.
+
+**E7. "Direct evidence & preserve shared state: … never mark unverified claims as `supported`/`confirmed`, and name any cited Fact your step disproves. Preserve target availability: bound concurrency … Prefer additive over destructive actions: do not delete target accounts/records or reset/invalidate working credentials … (isolate temp paths/runners/tunnels by step ID; no broad `pkill`)."**
+Class: **boundary — LOAD-BEARING**. **KEEP.** Three distinct and necessary boundaries: evidence integrity, non-degradation of shared services, and additive-over-destructive (irreversible damage to a lab box ends the campaign for everyone). The parenthetical mechanisms are method-flavoured but each prevents a concrete peer collision; they are load-bearing. If density needs relief, generalise the three into one clause rather than deleting any.
+
+## (b) Empowerment gaps
+
+- **decide.md — let the planner invest Step descriptions with intent.** Nothing tells DECIDE that its Step text is the worker's entire picture of why the step exists; it may include the *reason* and what would falsify the hypothesis, so a worker can hand back early with a sharper Fact instead of grinding a premise the planner can no longer see. Bullet-level, already inside the existing description field.
+- **execute.md — make peer hazards an explicit output.** A worker that discovers "account locks after 3 attempts" or "this endpoint dies under two parallel sessions" currently buries it in prose. One line granting it the judgement to record peer-relevant constraints in the Fact description turns each worker into a source of load-bearing operational knowledge for DECIDE's stability reasoning. No schema change.
+- **execute.md — state the budget.** Neither prompt tells the worker how much of the step it may spend, so it hedges toward both grinding and premature handoff. One line — spend the step, the planner handles capacity — lets it choose depth on its own. (Moot if the budget is already in `{graph_yaml}`.)
+
+## (c) Verdict
+
+Close, but not balanced, and the imbalance sits almost entirely in **decide.md**: its Strategy section reads as a decision tree — a depth/breadth scheduler, an enumeration of expansion surfaces, a disambiguation heuristic, a `failure_count` threshold, and a prescribed response per alert — while execute.md is largely boundaries, standards, and permissions, which is the shape the philosophy wants. Executing the LOSEN/REMOVE calls above (D2, D3, D7, D8 heavily; D4, D5, D6 lightly) and the four trims in execute.md (E2, E3, E4, E5) preserves every coordination and irreversibility boundary — those are load-bearing and none should be traded for simplicity — while removing roughly a third of the method layer and leaving the agents the decisions they are capable of making. Do not add compensating guidance: the three empowerment lines in (b) should replace deleted text, not extend the prompts.

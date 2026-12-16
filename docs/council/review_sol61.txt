@@ -1,0 +1,23 @@
+### (a) MISSING
+
+**One addition earns its place: conditional controls for ambiguous evidence.** Direct observation does not necessarily establish causality. A contrasting control helps prevent both false findings and premature negatives without requiring extra checks on unambiguous results.
+
+### (b) TRIM
+
+**No outright deletion worth making.** One absolute merits qualification: Execute’s “Never re-acquire verified assets or repeat confirmed checks” can discourage necessary revalidation when credentials expire, access changes, or target state shifts.
+
+The remaining overlap generally serves different decision points rather than wasting words.
+
+### (c) Exact changes, ranked by expected value
+
+**1. Add to `execute.md`, after “Adapt fast” — distinguish evidence from coincidence or execution failure.**
+
+- **Resolve ambiguous evidence**: use a baseline or contrasting control when multiple causes fit an observation; distinguish failed execution from a negative test.
+
+This adds a concrete verification technique absent from “validate signal” and “direct evidence,” while making its cost conditional.
+
+**2. Replace the “Reuse known context” bullet in `execute.md` — preserve reuse without treating verified state as permanent.**
+
+- **Reuse known context**: check `# Acquired Capabilities`, `# Confirmed Findings`, and `# Relevant Facts` first (`read` `artifact/<id>` if truncated). Do not repeat verified work unless live evidence warrants revalidation.
+
+This is a narrow correction, not a length-saving trim. It retains the prohibition on redundant work while removing an unnecessary absolute.

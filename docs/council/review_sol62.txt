@@ -1,0 +1,10 @@
+**(a) MISSING — Scope is not inherited from access.** `execute.md` names the operator as the source of scope but doesn’t say what to do when a pivot reaches an ambiguous boundary. One bullet earns its place. I’m limiting the review to guardrails, not tuning autonomous exploitation.
+
+**(b) TRIM — Remove the Goal-based exception for destructive actions.** In `execute.md`, “directly required for the Goal” lets the worker infer permission from necessity. Require explicit authorization instead. No other trim worth making in this review.
+
+**(c) Exact edits, ranked by expected value**
+
+1. **`execute.md` — Add under Operating Guidelines:**
+   > - **Enforce scope**: act only within explicit operator scope; skip actions whose scope is unclear and record the gap in your Fact. New access does not expand scope.
+
+2. **`execute.md` — In “Direct evidence & preserve shared state,”** replace `unless directly required for the Goal` with `unless the operator explicitly authorized that action`.

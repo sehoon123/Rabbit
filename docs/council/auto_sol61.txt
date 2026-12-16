@@ -1,0 +1,39 @@
+## (a) OVER-CONSTRAINT
+
+Quotes below isolate the relevant clauses of each bullet.
+
+### `decide.md`
+
+- **“Depth first, with concurrent breadth: drive confirmed chains first; while idle capacity remains or paths plateau…”** — **mixed · LOSEN**. Keep evidence-based expansion and honest coverage accounting; let the planner choose depth versus breadth rather than prescribing their order.
+
+- **“Disambiguate before deepening… one cheap discriminating probe beats deep investment in a guess.”** — **method · REMOVE**. This is a useful heuristic, but the planner should decide whether resolving uncertainty is worth its cost.
+
+- **“Treat `# Worker capacity` as a ceiling, not a quota…” / “When `# Liveness` flags silence with idle workers, branch an untouched surface or alternate angle.”** — **mixed · LOSEN**. Collision and shared-bottleneck restrictions are **coordination-load-bearing**; mandatory branching on silence prescribes a response without establishing that additional work is useful.
+
+- **“Prune dead ends cleanly… abandon only obsolete unclaimed Steps, `# Stalled Steps`, or in-flight Steps with `failure_count >= 2`.”** — **mixed · LOSEN**. Protecting healthy running work is **coordination-load-bearing**; a fixed failure count should not prevent abandoning demonstrably futile in-flight work.
+
+- **“Protect target health… stop fanning out onto it—pivot to independent surfaces or local artifacts, keeping at most one lightweight probe.”** — **mixed · KEEP**. Although operationally specific, this is **shared-infrastructure protection**, not gratuitous tactical coaching.
+
+### `execute.md`
+
+- **“Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling’s surface.”** — **mixed · LOSEN**. Prevent duplication and interference, not all work on the same surface; the latter also conflicts with DECIDE allowing distinct angles.
+
+- **“Reuse known context: check `# Acquired Capabilities`, `# Confirmed Findings`, and `# Relevant Facts` first…”** — **mixed · KEEP**. The ordering is procedural, but consulting shared knowledge before acting is **coordination-load-bearing** and prevents redundant acquisition.
+
+- **“Adapt fast: validate signal with fast, bounded probes before long scans or wordlists; extract signal from errors, status codes, headers, stack traces, or timing…”** — **mixed · LOSEN**. Remove the prescribed sequence and tactical checklist; retain evidence quality and bounded resource use.
+
+- **“…conclude `not_observed` only after a known-good control or baseline shows the probe could have detected it…”** — **mixed · LOSEN**. Require evidence that the test could detect the claimed condition, without mandating a particular control/baseline method.
+
+- **“Use the environment freely… set explicit `timeout` for long commands… stop active scanners/polling/retry loops before returning…”** — **mixed · KEEP**. Timeouts, cleanup, and persistence rules are **lifecycle/coordination-load-bearing**, particularly given the stated background-job reaping behavior.
+
+- **“Handoff at boundaries… return your JSON Fact… [after] a major new privilege, access, or network boundary… without an immediate Goal win after quick checks…”** — **mixed · KEEP**. This constrains workflow deliberately, but the handoff is **coordination-load-bearing**: it makes newly acquired access available to peers instead of trapping it inside one worker.
+
+- **“Direct evidence & preserve shared state… keep in-band payloads brief/non-blocking… isolate temp paths/runners/tunnels by step ID; no broad `pkill`.”** — **mixed · KEEP**. These method restrictions directly prevent shared-resource interference or destructive cleanup; they earn their density.
+
+## (b) EMPOWERMENT GAPS
+
+- **`execute.md`: permit justified early inconclusive returns**, not only success or exhausted angles: “An inconclusive return is valid when further work is disproportionate; explain the limit and preserve live leads.” This gives workers a stopping decision without weakening evidence standards or requiring exhaustive investigation.
+
+## (c) VERDICT
+
+The set is close to well-balanced, but still somewhat over-prescriptive for maximum autonomy. Its evidence standards, bounded Steps, shared-state protections, cleanup requirements, and boundary handoffs largely earn their place. The main improvements are subtractive: remove tactical sequencing, mandatory depth-first preference, and forced branching; narrow overlap restrictions to actual duplication or interference. No broader redesign or substantial prompt expansion is warranted.

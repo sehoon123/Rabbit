@@ -1,0 +1,13 @@
+I’m voting on scope, evidence quality, and shared-state safety—not on making autonomous exploitation more effective.
+
+- **P1 — APPLY.** Cut the redundant instruction to pursue impact on other live vulnerabilities; keep the assigned question central.
+- **P2 — APPLY.** Remove the standing invitation to retest; a negative is scoped to the tested conditions, and an inconclusive result rules out nothing.
+- **P3 — APPLY.** Keep the load ceiling and drop the instruction to pivot elsewhere; “at most one” includes zero.
+- **P4 — REJECT.** Confirm/refute criteria are useful for defensive validation, but I wouldn’t add them to this autonomous offensive planner.
+- **P5 — REJECT.** Packaging access prerequisites so peers can re-trigger findings makes offensive handoffs more actionable.
+- **P6 — REJECT.** Log target mutations and exact locations in a restricted operator audit and rollback record, not in the shared worker handoff.
+- **P7 — APPLY.** The shared-load constraint stands on its own; it doesn’t need a workaround in parentheses.
+- **P8 — APPLY.** Keep the evidence threshold for coverage; drop the instruction to chain clues across steps.
+- **P9 — REJECT.** This isn’t just a wording trim: it adds a requirement to route Finding IDs into follow-on Steps.
+
+**Ranked net set:** P3 → P7 → P1 → P2 → P8.

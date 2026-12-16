@@ -1,0 +1,67 @@
+## Q1 — Decomposition: Information vs. Advice
+
+**The information does the useful work; the advice is a cage, not a shackle.**
+
+The two halves operate on different mechanisms:
+
+- **"~10m elapsed, ~10m left"** — calibration. The model has no native clock; this is pure signal that improves the quality of whatever decision the model was going to make anyway. This is exactly "information replaces prescription."
+- **"if no live signal... wrap up and return your JSON Fact now"** — a licensed exit, delivered at the model's *maximum-uncertainty moment*.
+
+The asymmetry is the killer. The continue-clause is conditional and requires self-certification ("am I making *concrete progress on an active lead*?"). At minute 10 of a deep chain, the honest answer is often "I don't know yet" — and uncertain models don't treat "I don't know" as satisfying the continue-condition. The wrap-up clause is unconditional, concrete, and endorsed by the harness. The note presents an asymmetric choice and the model takes the asymmetry literally.
+
+The empirical result (workers wrapping at ~10 min since the note shipped) confirms this is not steering but *selecting*: it doesn't change pacing, it changes *which executions survive*. The author's concern is exactly right — the note fires at the moment where the value of continued reasoning is highest and the model's confidence in that value is lowest.
+
+## Q2 — Options
+
+| Option | Verdict | Why |
+|---|---|---|
+| (a) Remove entirely | Reject | Loses the calibration signal the model genuinely lacks. Bad time-awareness without it. |
+| **(b) Information-only** | **Adopt** | Pure alignment with the council principle. Calibration without exit-licensing. |
+| (c) Move later | Reject | Doesn't remove the cage, just relocates it to minute 14 — where uncertainty is still high for deep chains. |
+| (d) Reword advice | Reject | Prompt-tuning a poisoned frame. Any "wrap up" clause at midpoint carries the same asymmetry. |
+| (e) Progress-gate | Reject | The 720s watchdog already covers total silence; the gap (active-but-unproductive) is better handled by the planner, not a mid-step nag. Adds harness complexity for a case the strategy prompt already addresses. |
+
+**(f) Alternative — adopt alongside (b):** make the information *self-contextualizing* so the model can pace itself without advice. Stating elapsed/remaining plus the total budget lets the model compute "I've used half my budget" — which is a pacing input, not a verdict. This is the maximum-freedom version of the note.
+
+## Q3 — What guards against dead-surface burns without the advice?
+
+Sufficient. Walk the failure path:
+
+1. **Strategy prompt ("Adapt fast" bullet)** — sets the norm *before* execution begins, where pacing philosophy belongs. This is the correct location for "a well-evidenced negative is a success" — it frames the whole step, not a mid-flight exit.
+2. **720s no-progress watchdog** — kills actual silence.
+3. **Near-deadline warn (3 min)** — handles endgame compression.
+4. **Planner-side pruning** — the real safety net. A worker that burns 20 min on a dead surface is a *data point the planner acts on*; the cost is bounded (one step), and the planner's abandon-rules prevent repetition.
+
+The only uncovered case is a worker *actively* grinding (commands running, output flowing, no real progress). But the remedy for that is measured, not preemptive: if grinding re-emerges as an observed pathology after this change, add an outcome-gated variant then. Don't pre-engineer against a hypothetical return of a pathology whose cause (the licensed exit) is being removed.
+
+## Q4 — Keep/adjust/drop
+
+| Mechanism | Verdict | Rationale |
+|---|---|---|
+| Near-deadline warn (3 min) | **Keep** | At 3 minutes left, "wrap up" is not an exit license — it's physics. The information is real (budget is genuinely nearly exhausted) and the steering is proportionate to the constraint. |
+| End-block (15s) | **Keep** | Mechanical, not persuasive. It doesn't *argue* the model into stopping; it removes the ability to do otherwise. Protects the JSON return path. This is a true light shackle. |
+| 600s per-command cap | **Keep** | Hard resource bound; correct role for a harness. |
+| 300s default command timeout | **Adjust → 600s** | This is a silent trap: when the model omits a timeout, it likely assumes the harness default is the cap (600s). A scan killed at 300s looks like a dead surface, contaminating the model's own self-assessment. Make the default match the cap; the model can always specify shorter. |
+
+## Q5 — Final wording
+
+**MIDPOINT (replace current):**
+```
+[Time check: ~10m elapsed of 20m step budget (~10m remaining).]
+```
+
+**NEAR-DEADLINE (unchanged):**
+```
+[Time budget: ~Ns remaining before step timeout. Wrap up soon and return your final JSON object with all newly confirmed evidence.]
+```
+
+**END-BLOCK (unchanged):**
+```
+Do not start new shell commands; return your final JSON object now with all confirmed evidence.
+```
+
+**Bash default timeout:** raise from 300s to 600s.
+
+---
+
+**Summary:** The midpoint's information half was doing the real work; the advice half was doing damage. Information-only midpoint, keep the endgame mechanisms (they constrain actions, not judgments), and raise the bash default to match the cap so silent kills stop masquerading as dead surfaces.

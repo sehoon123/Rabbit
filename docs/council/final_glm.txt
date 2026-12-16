@@ -1,0 +1,15 @@
+**1. R6: APPLY.**
+
+The strongest argument from the FOR side is linguistic, and it's decisive: "every" is a universal quantifier, and it sits directly adjacent to "never stop at a half-verified probe." Read literally, the intro commands exhaustive pursuit of *all* weaknesses — which is precisely the failure mode Guideline 1 exists to prevent (workers swallowing multi-stage chains instead of handing off at boundaries). When the intro's aspirational framing and the operational rule point in opposite directions, some fraction of workers will resolve the conflict in favor of whichever sentence hit them harder, and the intro hits first. The two-word fix costs nothing in density, preserves the depth mandate for chosen work ("never stop at a half-verified probe" still applies fully to what you pursue), and unpursued leads are already protected by Guideline 1's note-in-your-Fact instruction — so no information is lost, only a misreadable absolute removed. The AGAINST position ("it's just aspiration") concedes the point: if it's non-operational framing, it cannot afford to counter-signal the operational rule, and if it *is* operational, it's wrong as written. Either way, APPLY.
+
+**2. R6 alternative wording.**
+
+"Drive each weakness you pursue" is good, but slightly redundant ("each ... you pursue" doubles the scoping). A marginally tighter option: **"Drive every weakness you take up to verified, reusable impact"** — "take up" reads as deliberate selection and pairs more naturally with the never-stop clause that follows. If minimal diff is the priority, the proposed wording is fine; I'd accept either. Do not use "chosen weaknesses" — it loses the per-item force of "each."
+
+**3. R1: REJECT.**
+
+The second sentence is the only place in the entire prompt where the chain-deeper vs. hand-off tension is resolved in one breath — Guideline 1 and the Handoff guideline state the mechanics but sit apart and read as competing absolutes without it; ~22 words is cheap for that synthesis, and it directly frames the R6 fix you're about to make.
+
+**4. R2: REJECT.**
+
+"Unless live evidence warrants revalidation" is an undefined escape hatch that a hurried worker reads as license to re-run the scan; the stranding risk is real but hypothetical (zero incidents in 10 engagements), and if it materializes, the right fix is a *bounded* trigger (e.g., "revalidate only on a concrete failure signal — auth error, connection reset, peer-reported reset"), not this open-ended rewrite.

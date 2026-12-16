@@ -1,0 +1,36 @@
+**A is the root defect, B exposes it, and C makes it easier to trigger.** The headline promoted a verified answer to one question into an unsupported answer to another. The fix is to bind each claim to its evidence, not to make every headline hedge.
+
+I can provide drop-in wording for the evidence and reporting layer, including timeout summaries, but not tune the autonomous offensive planner or execution workflow.
+
+### Q1. Diagnosis
+
+- **A — Root defect: claim scope.** A Fact can establish identity and leave impact unresolved. A Fact-level status cannot qualify every sentence in a mixed-result description. Conversely, `supported` for identity would not license a conclusion about impact.
+- **B — Trigger, not a proven cause.** The timeout explains why evidence was missing, not why the worker wrote the negative. An unreturned result says nothing about what the check would have shown. Independently verified observations still stand.
+- **C — Upstream specification defect.** A criterion that requires out-of-scope work is not decidable within the assignment. Separately, a closure criterion is invalid if the permitted observations cannot establish it. Fixing the criterion would remove one source of pressure, but it would not fix overclaiming in summaries.
+
+### Q2. F1–F7
+
+| Fix | Verdict |
+|---|---|
+| F1 | **MODIFY** — Bind each negative to the claim and conditions the evidence supports; direct evidence can establish a narrow negative without a live test. |
+| F2 | **MODIFY** — Require headline/status agreement **on the same question**; reject the blanket ban, which would suppress independently established negatives. |
+| F3 | **APPLY** — Report the last known execution state; missing output is not negative evidence. |
+| F4 | **MODIFY** — Report what the scope allowed you to establish and what remains unassessed; no separate rule about what happens next. |
+| F5 | **MODIFY** — For assessment specifications, require criteria verifiable within the stated constraints; distinguish completing the assigned task from settling a broader question. |
+| F6 | **MODIFY** — Repeat the interruption rule at timeout, not the description contract or a list of forbidden words. |
+| F7 | **REJECT as a gate** — A phrase matcher cannot tell which claim a negative qualifies; at most, use it as a human-review lint. |
+
+F1 is the substantive rule; F2 alone misses overclaims in `supported` Facts. Fold F2 and F4 into F1 rather than adding three bullets. That preserves strong scoped conclusions without prescribing methods.
+
+### Q3–Q4. Minimal change set, ranked
+
+1. **Fact output contract — one bullet.**
+   > **Scope the description to the evidence**: Lead with what was established and agree with `test_result` for the question it rates. State negatives only for the claim and conditions the evidence supports; distinguish “not observed” from “ruled out.” State verified facts plainly and label unresolved questions `untested` or `inconclusive`.
+
+2. **Report generator — use the existing field for status, not a keyword validator.**
+   > **Render status from `test_result`**: For the question it rates, use the structured status, not the headline. If absent, show “not recorded.” Do not use a status for one question to resolve another.
+
+3. **Time-limit summary — one sentence.**
+   > For unfinished checks, state the last known state (not started, started with no result returned, or interrupted with partial output); retain verified observations, but never treat a missing result as a negative.
+
+For this case: **“Component identified; impact unassessed. The check started, but no result returned before timeout.”** The identification is firm; the uncertainty attaches only to the unanswered question.

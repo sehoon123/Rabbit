@@ -1,0 +1,38 @@
+Council question about a harness design choice for an autonomous multi-agent security assessment system (authorized HackTheBox-style labs). Author's philosophy, verbatim: "Don't over-constrain the model. Give the model maximum freedom, with only light shackles that steer it in the right direction." A prior council round established the principle: "information replaces prescription — exposing budget lets the agent decide pacing itself."
+
+## Current mechanism
+
+Worker steps have a hard 20-minute timeout (`tasks.execute.timeout: 1200`). A harness extension appends notes to bash tool results:
+
+1. MIDPOINT (at 50% elapsed = 10 min), exactly once:
+   "[Time check: ~10m elapsed (~10m left). Keep going if making concrete progress on an active lead/exploit; if this surface shows no live signal or is already covered, wrap up and return your JSON Fact now.]"
+2. NEAR-DEADLINE (~3 min left):
+   "[Time budget: ~Ns remaining before step timeout. Wrap up soon and return your final JSON object with all newly confirmed evidence.]"
+3. END-BLOCK (~15s left): new bash commands are blocked with "Do not start new shell commands; return your final JSON object now with all confirmed evidence."
+4. Bash commands have a 600s hard cap per command (300s default when the model omits a timeout).
+5. A separate no-progress watchdog kills processes silent for 720s.
+
+The worker's strategy prompt also says: "**Adapt fast**: bound effort to what the question needs—a well-evidenced negative result is a successful outcome—but record `not_observed` only after a known-good control or baseline shows the probe could have detected it (otherwise `inconclusive`)."
+
+## The author's concern, verbatim in substance
+
+"The midpoint note seems to block progress. Even if the model hasn't figured it out by minute 10, it might figure it out by minute 20 — but the 10-minute nudge may cause it to judge 'this isn't working' and terminate early." Empirically, workers appear to wrap up around the 10-minute mark since this note shipped. Deep chains, slow reasoning, and long scans sometimes need the full budget; the note fires at the worker's most uncertain moment and offers a licensed exit.
+
+Counter-consideration: the note exists to prevent burning the full 20 minutes on dead surfaces (an observed grinding pathology before). Models have poor native time awareness; the factual time report helps them self-assess. The note's first clause explicitly licenses continuing on active leads.
+
+## Questions
+
+Q1. Decompose the midpoint note: which half does the work — the INFORMATION ("~10m elapsed, ~10m left") or the ADVICE ("if no live signal... wrap up and return your JSON Fact now")? Is the advice a shackle or a cage?
+
+Q2. Evaluate the options:
+   (a) Remove the midpoint note entirely.
+   (b) Information-only midpoint: "[Time check: ~10m elapsed, ~10m left of the step budget.]" — no advice, model decides.
+   (c) Move the full note later (e.g., 70-75% elapsed).
+   (d) Reword the advice (e.g., remove only the "wrap up now" clause, keep a neutral signal summary).
+   (e) Progress-gate: only fire if no bash activity in the last N minutes (note: the 720s no-progress watchdog already covers total silence).
+   (f) Your alternative.
+Q3. If the advice goes, what still guards against 20-minute dead-surface burns? (The "Adapt fast" bullet, the 720s watchdog, the near-deadline warn, the planner-side pruning/abandon rules.) Is that enough?
+Q4. Keep/adjust/drop: the near-deadline warn (3 min), the end-block (15s), the 600s per-command bash cap, the 300s default command timeout?
+Q5. Exact final wording for whatever survives, in the harness's existing note style.
+
+Answer in English. Be decisive.

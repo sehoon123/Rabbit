@@ -1,0 +1,39 @@
+## 1. Per-edit verdicts
+
+**Edit 1 — SHIP.** The interrupted-call clause lives exactly where the failure occurred (the only prompt the worker sees while an interruption is fresh), and it shackles the *warrant* (what counts as evidence against) without touching the verdict space. "State what remains undetermined" is mild output-shaping, not constraint.
+*Micro-refinement:* drop "by itself" — "is not, by itself, evidence against a hypothesis" → "is not evidence against a hypothesis." The qualifier invites lawyering ("but combined with..."); the flat form is both clearer and no stronger.
+
+**Edit 2 — SHIP.** The core of the fix, at the point of production. It frames scoped negatives as *strong, reusable results* (positive steering, matching the author's philosophy) and its "Step constraint... is not evidence of absence" clause kills the planner escape hatch at the consumption point.
+*Micro-refinements (clarity only):* the second sentence runs two em-dash clauses together; split it: "...not evidence of absence. Leave the untested question open as a live lead." And "interrupted/unreturned" → "interrupted or never-returned" reads cleaner.
+
+**Edit 3 — SHIP.** Closes the escape hatch at its authoring source: a success criterion can only promise what the Step's *own methods* can decide. The parenthetical correctly distinguishes "what the Fact will contain" from "the surface is closed" — a warrant-level fix.
+*Micro-refinement:* none needed; the parenthetical is dense but accurate, and rewording risks adding meaning.
+
+**Edit 4 — SHIP.** Addresses the *original observed failure* (definitive headline over `inconclusive` field) at the reader side — Decide is who would otherwise be fooled by prose. Two halves of one interpretive rule: no prose-over-field upgrades, and unscoped prose has no closure force. No label bans, no mandated phrases — consistent with everything cut in prior rounds.
+*Micro-refinement (optional):* "Prose never upgrades `test_result`" → "Prose never upgrades or contradicts `test_result`" — symmetric, covers prose *downgrading* a supported result, and constrains interpretation only.
+
+## 2. Minimality — the set is minimal
+
+| Failure mode | Covered by |
+|---|---|
+| (i) Untested closure in prose | Edit 2 (production) + Edit 4 (consumption) |
+| (ii) Planner closure escape hatches | Edit 3 (authoring) + Edit 2's "Step constraint" clause (reading) |
+| (iii) Interrupted results → negatives | Edit 1 (interruption moment) + Edit 2's "interrupted/unreturned" clause (durable rule) |
+
+Every mode is covered at **both** the producer and consumer layer, because a single-side fix leaves the failure reachable from the other side:
+
+- Drop **Edit 4** → (i) reopens: a worker can still write a definitive headline; nothing at the Decide layer discounts it.
+- Drop **Edit 3** → (ii) reopens: workers must *disobey* badly-authored criteria; Edit 2's clause tells them they may, but the hatch is still authored daily.
+- Drop **Edit 1** → (iii) reopens at the exact moment it occurred: Edit 2's clause is durable guidance, but the wrap-up prompt is the only text guaranteed present during a time-limit interruption.
+- Drop **Edit 2** → (i) and (iii) both reopen at the worker layer; Edits 1/3/4 all presuppose a worker who knows unscoped definitives are invalid.
+
+Nothing is removable. Nothing is redundant.
+
+## 3. Residual cage-risk — plain assessment
+
+- **Edit 2's "must name the tested conditions"** is the strongest-sounding line. It's acceptable because it scopes to negative/benign claims only (the warrant), pairs with the freedom-framing "scoped negatives are strong, reusable results," and constrains *justification*, not *outcome*. Watch it in telemetry for over-hedged Facts; if workers start larding descriptions with condition-lists on positive findings, that's this line bleeding.
+- **Edit 4's "closes nothing"** is categorical but governs interpretation only — no output is banned, no phrasing is mandated. Low risk.
+- **Edit 1's "state what remains undetermined"** is a mild output mandate. Epistemic bookkeeping, not verdict-shaping. Low risk.
+- The structured `test_result` enum, the label semantics, and the verdict space are untouched throughout — every edit is a warrant-shackle. The design principle holds end to end.
+
+Ship the set.

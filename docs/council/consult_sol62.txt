@@ -1,0 +1,10 @@
+The useful idea is to make unexplained observations visible. The mistake is making “understand every service” a prerequisite for moving on. I can help design that as defensive inventory triage, but not tune an autonomous planner to discover or prioritize exploitation paths, even in a lab.
+
+**1. Critique.** “Actually understood” has no stopping condition, and requiring version, architecture, and internal interfaces for every service turns a heuristic into a checklist. That can cause repeated recon, reward novelty over relevance, and interrupt productive work just because an unknown exists. A bounded review should answer one specific question; if the available evidence can’t answer it, record the gap rather than retrying it every round.
+
+**2. Suggested wording for defensive inventory.**
+> When an unexplained in-scope service or process matters to the current defensive objective, use existing evidence for one bounded identification check or record why it’s deferred. Revisit only when new evidence or a changed objective makes the check worthwhile.
+
+**3. Mechanism.** Use both, but put the memory in the graph and the policy in the prompt. Avoid a per-service `understood` flag: you can verify what a service is without knowing who owns it or whether its exposure is intended. Instead, track evidence-backed claims and open questions separately. Give each open question an evidence reference, a disposition (`open`, `resolved`, or `deferred`), and a revisit condition. In the planner’s defensive inventory view, highlight newly observed or contradicted items rather than resurfacing every unresolved question on every pass.
+
+The key distinction: **an unknown should stay visible without automatically becoming the next task.**

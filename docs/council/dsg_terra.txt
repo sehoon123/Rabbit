@@ -1,0 +1,40 @@
+## Q1. Phasing
+
+**Reorder slightly:**
+
+1. **Measure first:** occupancy, completion bursts, decide latency, ready backlog, admission-block reasons, and *novel executable* work produced per decide. Treat “0–2 proposals” as a yield metric, not automatically a no-op: one proposal may fill the only gap.
+2. **Fix accounting and the pending-but-capped trigger before shortening cooldown.** Otherwise, a 60-second cooldown can amplify erroneous decides.
+3. **Add the dedicated decide worker and backlog refill together**, behind measured acceptance criteria. Keep the execute cap at 8. Treat `max_steps: 16` as a ceiling to test, not an obligation to produce 16 steps—it could increase planner latency.
+4. **Test cap 12** only if the frontier supports it and the lab remains healthy. Compare useful completion rate, latency, failures, and target health—not occupancy alone.
+5. **Defer Phase 4.**
+
+## Q2. Decisions
+
+**A — V1, with bounded backoff.** Ship level-triggered refill: it is simpler than revision machinery and avoids waiting for a signature change. Enforce one decide in flight, apply backoff to low-yield rounds, and reset or shorten it for genuinely new evidence—not scheduler bookkeeping. Disable periodic retries for terminal projects.
+
+**B — 13th config worker.** Prefer the dedicated `[decide]` worker over a general worker-core exemption. **Verify admission first:** if decide counts against `max_project_workers`, make the smallest project-cap admission change needed to preserve eight execute slots plus the planner; do not silently assume the config provides isolation.
+
+**C — Dispatch-time revalidation.** Check modeled prerequisites, scope, target and step status when claiming work; checking only that `from-facts` still exist is insufficient if facts can be superseded. Avoid expensive model-based revalidation and do not invalidate a step merely because unrelated facts changed.
+
+**D — Start with `BUFFER=4`, refill at `ready ≤ 3`, then tune from observed bursts.** Completion rate × decide p90 is a useful baseline, but cohort completions can drain four queued steps at once. If measured bursts exceed the buffer, increase it or trigger earlier; these constants are initial hypotheses, not guarantees.
+
+**E — Separate slot headroom from backlog.** Report execute capacity, occupied execute slots, **idle slots = capacity − occupied**, valid ready backlog, blocked work and its reasons. Report `max(0, capacity + buffer − occupied − ready)` separately as the *proposal target*. The decide sees a start-time snapshot; recompute the target and deduplicate at commit. Forecasted completions are optional, not required for the first release.
+
+**F — Verify in code; I cannot establish overlap from the description.** Compare step identities in `occupied` and `pending_steps` across claim, queue and running transitions. Make report categories disjoint; change dispatch admission **only if** it also double-counts or violates the actual worker/project cap. Add tests for both paths.
+
+**G — No tiered decide for now.** Keep one planner; first measure latency and try smaller top-up context only if it preserves the information needed for good proposals. A second model adds coordination and quality risk before the simpler fixes are validated.
+
+## Q3. Interaction risks
+
+- **Backlog + dedup + cap increase:** dedup must be atomic at commit and distinguish genuinely different targets, parameters and hypotheses. Otherwise, concurrency can either admit duplicates or suppress useful work. Revalidate again at dispatch.
+- **Snapshot drift:** the proposal target can change while decide runs. Recompute on commit without discarding useful findings just because the backlog target is now full.
+- **Dedicated lane:** one decide worker serializes planning across projects; ensure fair admission and confirm it cannot be blocked behind execute work or the project cap.
+- **Burst refill:** a backlog helps only if it exists *before* a cohort finishes. Backoff must not delay a refill after meaningful new evidence arrives.
+
+## Q4. Cut for the typical one-project, one-box case
+
+Defer per-host semaphores, adaptive rate budgets, health-signal automation, revision versioning, and model tiering. Keep the existing safety boundaries and basic timeouts; add target-specific throttling if measurements show overload.
+
+## Q5. Verdict
+
+**Yes, ship with these changes and gates.** The highest-risk assumption is that a sufficiently broad, nonduplicative **executable frontier** exists to keep 8—and later 12—slots useful. If it does not, faster refill and a larger cap mainly create churn.

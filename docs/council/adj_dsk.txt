@@ -1,0 +1,31 @@
+## Votes
+
+**P1 — APPLY.** The chain/handoff rule is stated three times and the intro + Handoff bullet already own it precisely; this copy adds only the second-guessing gloss "rather than swallowing multi-stage chains" and the intro's one-breath rationale still carries the point.
+
+**P2 — APPLY.** "not the surface itself" is the same information as a *scoped* negative, stated without the open-ended action license; it closes the re-proposal loop without telling the planner to re-test.
+
+**P3 — APPLY**, with one trim: also cut "until it recovers," leaving "keep at most one lightweight probe." The ceiling is the constraint; "pivot to independent surfaces or local artifacts" picks the route, and "until it recovers" quietly imports the waiting language the Step-writing bullet forbids.
+
+**P4 — APPLY.** Strongest item: a success-only criterion structurally cannot return a clean negative, so the surface never satisfies Cover honestly and gets re-proposed forever — that's a Step-quality standard (WHAT), not a method, and it's what makes P2's scoped negative usable.
+
+**P5 — APPLY, folded.** Real gap (preconditions ≠ availability constraints), but it doesn't deserve a fourth restatement of "reusable"; extend the description parenthetical to "(lockouts, fragile surfaces, preconditions to re-trigger)" instead of adding a bullet.
+
+**P6 — APPLY, folded.** Not shadowed: "note persistent tmux/files" is the worker's container and "preserve shared state" is about not breaking things — neither records accounts/files/configs created *on the target*, which is exactly what a `not_observed` baseline depends on. Fold into the same description line, not a new bullet.
+
+**P7 — REJECT.** Unlike P3, this parenthetical is the rule's *exception clause* — that one decisive stabilizing Step on the bottleneck is legitimate — so cutting it turns a guarded rule absolute and can suppress a required move; the escape valve is worth more than the elegance.
+
+**P8 — REJECT.** The planner is the only integrator across parallel workers; "correlate live clues across earlier Facts" is an information standard (use the graph, don't guess), not a concrete method, and cutting it trades a small style win for campaign amnesia.
+
+**P9 — APPLY (last).** Cheap and slightly more than elegance: the current sentence dangles "and `# Findings`" with no citation instruction attached, and the rewrite puts both behind `from`.
+
+## Net recommended set (ranked)
+
+1. **P4** — refutability in the Step criterion (fixes the silent coverage loop).
+2. **P2** — scoped negative "not the surface itself" (pairs with P4; no re-test license).
+3. **P1** — cut the Current Step middle sentence (headline elegance win, zero behavioral risk).
+4. **P6 (folded)** — record target-side state changes in `description`.
+5. **P5 (folded)** — preconditions to re-trigger in the same `description` parenthetical.
+6. **P3 (trimmed)** — drop the recovery tactic *and* "until it recovers."
+7. **P9** — Leverage existing assets rewrite (also fixes the dangling Findings clause).
+
+Rejected: **P7**, **P8**. P4+P2 are the load-bearing pair; P1/P3/P9 are pure simplification; P5/P6 add two clauses to one existing line rather than two bullets — net effect is both prompts get shorter and the only additions are information needs, not tactics.

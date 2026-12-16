@@ -1,0 +1,68 @@
+## Q1 — Diagnosis: your A/B/C ranking is inverted
+
+**C is the root cause. A is the persistence mechanism. B is a coincidence.**
+
+Challenge to B: the headline was *"not an exploitable-by-design surface."* That sentence does not depend on the probe's return value at all. The step forbade exploit payloads, so even a fully successful probe could only have produced a banner, not an exploitability result. The worker had a licensed conclusion available before the probe launched, and it took it. Remove the 3-second timeout and you most likely still get that headline — so B explains *why we noticed*, not *why it happened*. Keep it, but rank it as an accelerant.
+
+Challenge to A: A is true and load-bearing, but it's a *missing check*, not a cause. Fields and prose diverged because two different speech acts live in one output object with no precedence. Nobody wrote a rule saying which wins, and the prose is read first (it's the headline).
+
+**Re-frame the pattern as premature narrative closure — a closure-authority violation.** The system has exactly one authority entitled to close a surface: Decide (`complete`, `abandon`, "abandon only Steps you can justify"). The failure is that closure was performed twice by unauthorized parties:
+
+1. **Planner-side:** `"...OR identify it as a benign authenticated internal component with no sensitive exposure (recorded), closing this listener"` is Decide's act, pre-authorized inside a Step. Note this bundled escape hatch *reduces* worker autonomy — it hands the worker a pre-approved exit rather than a question. That's the opposite of "maximum agent autonomy," which is a useful argument for F5 in your own idiom.
+2. **Worker-side:** the description headline then executes the closure.
+
+Second, smaller defect worth naming: **identity was transferred onto the impact axis.** "NOT a management/metrics interface" is a *fingerprinting* result and is legitimate. "NOT an exploitable-by-design surface" is an *impact* claim. A fingerprint answers what a thing is, not what it can do. Any provenance rule you write should be phrased so this transfer is what it catches.
+
+Your worker's judgment was correct throughout. The failure is entirely in *authority and attribution in the summary*, which is why every fix should target "who may say what, on what basis" — not "hedge more."
+
+One more piece of evidence that more prose rules are not the lever: the current schema already says *"untested live leads … first"*, and the headline violated exactly that. A rule that already exists was ignored because it lists three co-firsts in one clause and cancels itself out. Fewer, sharper rules; and put a check on the *consumer* side.
+
+---
+
+## Q2 — F1–F7
+
+**F1 — MODIFY (adopt, drop the blacklist).** The right shape is provenance, not an enumerated ban: *a negative must name the test that failed or the scope it is limited to*. The listed words ("not exploitable / benign / safe / patched / no exposure") are incident-shaped and invite synonym-shopping ("hardened", "does not present an attack surface", "out of scope") — a provenance rule is synonym-proof and domain-general.
+
+**F2 — REJECT.** Two concrete defects: (i) descriptions are single-line JSON strings, so "the first line" does not exist — undefined constraint, zero compliance; (ii) as written it bans *legitimate* scoped negatives in mixed-outcome Facts (step tested X and Y; X cleanly failed, Y inconclusive → `test_result: inconclusive`, and "X not observed under tested conditions" must still be writable). That is the exact false-positive class you fear in F7, imported into the prompt. Its intent is already satisfied by F1: if `test_result` is `inconclusive`, no test failed, so no negative can satisfy provenance. **Yes, F1+F2 are redundant — and F1 alone is strictly better.**
+
+**F3 — APPLY (small).** Cheap, domain-general (timeouts, reaped background jobs, killed scanners), and the enum (not run / started / interrupted / no output) measurably lowers synthesis pressure by giving the worker a legal thing to write.
+
+**F4 — MODIFY.** Correct instinct, wrong altitude. Generalize from "exploitability untested" to the authority rule — *closing a surface is Decide's call; a method the Step forbids cannot license the conclusion it would have produced* — and keep "identified; exploitability untested" as the recommended vocabulary, not the rule.
+
+**F5 — APPLY, highest value.** But state it constructively, not as two prohibitions: *a success criterion must be decidable by the methods the Step permits, and it describes what the Fact will contain — not that the surface is closed.* One decidability test kills both defects (the contradiction and the escape hatch), because "identify as benign → close" is not decidable by fingerprinting alone. This is the single best-written sentence in the whole fix set.
+
+**F6 — MODIFY (one clause, not two).** The wrap-up prompt fires at maximum time pressure with no re-read of execute.md; long additions get skimmed. Split by unique knowledge: the wrap-up *knows* the run was truncated (execute.md does not), so it owns the interruption clause; execute.md owns the provenance rule. Don't duplicate. Secondary bug in the current wording: `supported` is framed as the good outcome and `inconclusive` as the fallback, which pushes toward supported-flavored prose — add "state what remains undetermined."
+
+**F7 — REJECT as specified.** Brittle for two independent reasons: (i) scoped negatives ("SQLi not observed under tested conditions") trip the same lexicon as the bad headline; (ii) prompt says write narratives *in the Goal/operator hints language* — an English lexicon has a language-coverage hole by construction. Cost/benefit is poor when the structured field is *already correct*: you'd be parsing prose to recover state you already have in a field.
+
+### Over-hedging: how to keep the rule asymmetric
+Provenance does it for free. An unscoped absolute cannot name a test; a scoped negative names one in *fewer words* than a hedge would take ("not exploitable via the unauthenticated `/publish` route under default config" beats "may or may not be exploitable"). So the rule rewards specificity, penalizes only unsupported absolutes, and leaves confidence and positive claims untouched. Explicitly note that the asymmetry is intentional: this rule governs *negatives only*; positive over-claiming is already handled by `verification`/`findings`.
+
+### Density tax
+F1–F4 in their proposed form = four new bullets, ~+15% on execute.md, all in the already-densest section. Folded as below: **net +1 clause in execute.md, +2 clauses appended to existing decide.md bullets, +1 sentence modification in the wrap-up.** None of it touches method territory — every clause constrains *claims and authority*, never commands, tooling, or sequence.
+
+### Q3 — Mechanism: prose rules vs. state enforcement
+The "state over prose" principle applies here **at the consumption end, not the production end.** You cannot make free-text un-forgeable, and the state was already right. What's missing is *precedence*: Decide currently reads a headline that contradicts a field, and `inconclusive rules out nothing` exists in decide.md but loses to a confident-sounding sentence. Twelve words fix it: **when a Fact's description and its `test_result` disagree, the field wins.** That is the only genuinely deterministic enforcement available without machinery, and it protects against *every* future bad headline, not just this pattern. Reject prose validators; revisit only if the pattern recurs *after* the precedence rule ships.
+
+---
+
+## Q4 — Minimal drop-in change set, ranked by expected value
+
+**1. decide.md → "Evidence hierarchy" bullet — append (failsafe; blocks all propagation, zero cost):**
+> When a Fact's `description` and its `test_result` disagree, the field wins: prose never upgrades an `inconclusive`.
+
+**2. decide.md → "Write boundary-scoped, autonomous Steps" bullet — append (kills the root cause):**
+> A success criterion must be decidable by the methods the Step permits, and describes what the Fact will contain—never that the surface is closed (`identify as benign → close` is not a criterion; `identify; record attack surface; leave exploitability an open lead` is).
+
+**3. execute.md → tail of the "Adapt fast" bullet — append (kills the narrative mechanism; folds F1+F2):**
+> A negative in `description`—"not exploitable", "benign", "safe", "patched", "no exposure"—is valid only if it names the test that failed or the scope it is limited to; otherwise state what remains untested. An interrupted or unreturned tool call is not a failed test.
+
+**4. execute.md → tail of the "Current Step" bullet — append (folds F4):**
+> Closing a surface is Decide's call: when a Step's criterion invites "benign/close", report `identified; exploitability untested` and leave it a live lead—a method the Step forbids cannot license the conclusion it would have produced.
+
+**5. execute.py wrap-up → replace the final sentence (folds F3+F6, no new sentence):**
+> Use `test_result="supported"` ONLY if a key objective, finding, or capability was directly confirmed; otherwise `"inconclusive"` and state what remains undetermined—a tool call cut off by the time limit is not negative evidence (report not run / started / interrupted / no output) and must not become "not exploitable / benign / patched".
+
+**Optional (only if you want the impact-axis defect named explicitly; costs one clause):** append to #3 — *a fingerprint answers what it is, not what it can do.* The provenance rule already covers it; take it only if you value memorability over density.
+
+Dropped: F2 (undefined, and harmful to scoped negatives), F7 (brittle + language hole). Deferred, not rejected forever: F7, if the pattern recurs after #1–#5.

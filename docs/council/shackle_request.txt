@@ -1,0 +1,42 @@
+Final review round for two strategy prompts of an autonomous multi-agent security assessment system (authorized HackTheBox-style labs only). The author has now stated his engineering philosophy explicitly, verbatim: "Don't over-constrain the model. Give the model maximum freedom, with only light shackles that steer it in the right direction — that is what I consider good harness/prompt/software engineering."
+
+Four edits were drafted to fix one specific failure pattern (a worker's free-text Fact headline asserting an untested definitive negative — "NOT an exploitable-by-design surface" — while its structured `test_result` correctly said `inconclusive`; the root causes were a planner-written step escape hatch allowing "identify as benign → close", and a time-limit wrap-up prompt that never said an interrupted tool call is not negative evidence). A prior council converged on these four edits, but the author worries they over-constrain. Your job: judge each edit through the "maximum freedom, light shackles" lens.
+
+SHACKLE TEST: a light shackle prevents the specific failure while leaving judgment, method, and expression free. A cage prescribes content, bans legitimate speech, or does the model's thinking. Classify each edit accordingly.
+
+The four proposed edits:
+
+EDIT 1 — tasks/execute.py, time-limit wrap-up prompt. Replace the final instruction sentence:
+CURRENT: 'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed, else "inconclusive": '
+PROPOSED: 'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed; else "inconclusive" and state what remains undetermined—a tool call cut off by the time limit is NOT negative evidence (report not run / started / interrupted / no output) and must not become "not exploitable/benign/patched": '
+
+EDIT 2 — execute.md, Output Format section, new bullet:
+"- **Match prose certainty to tested evidence**: every negative or benign claim in `description` must name the tested conditions that failed—scoped negatives are strong, reusable results, but an unscoped definitive ("not exploitable", "benign", "patched", "safe") is valid only for a hypothesis this step actually tested. A step constraint or an interrupted/unreturned tool call is not evidence of absence—record "identified; exploitability untested" as a live lead; if `test_result` is `inconclusive`/`execution_error`, carry no definitive negative language anywhere in `description`."
+
+EDIT 3 — decide.md, "Write boundary-scoped, autonomous Steps" bullet. Replace:
+CURRENT: "...target surface, a success criterion decidable either way, and `from` Fact IDs—let Execute choose concrete commands."
+PROPOSED: "...target surface, a success criterion decidable either way under the Step's own methods (never an outcome its constraints forbid; never closure by untested characterization—identification-only Steps record the surface and leave exploitability open), and `from` Fact IDs—let Execute choose concrete commands. Completing a Step is not the same as ruling out its surface."
+
+EDIT 4 — decide.md, append to "Evidence hierarchy" bullet:
+"Where a Fact's `description` asserts more than its `test_result` and cited evidence support, trust the fields—prose never upgrades an `inconclusive` or closes a surface on its own."
+
+SELF-CRITIQUES to evaluate (I drafted these edits; challenge them honestly):
+(a) EDIT 2's parenthetical word list ("not exploitable", "benign", "patched", "safe") regresses to a blacklist — the prior council explicitly converged AWAY from blacklists toward provenance rules ("name the test that failed") because blacklists invite synonym-shopping. Should the list go?
+(b) EDIT 2's final clause ("if `test_result` is `inconclusive`/`execution_error`, carry no definitive negative language anywhere in `description`") is a blanket ban that the prior council REJECTED in standalone form (it blocks legitimate scoped negatives inside mixed-outcome inconclusive Facts). It's logically subsumed by the provenance rule (inconclusive → no tested conditions → no valid negative). Should the clause go?
+(c) EDIT 3's parenthetical is long and semi-enumerative ("never an outcome its constraints forbid; never closure by untested characterization—identification-only Steps..."). Is the constructive form better: "a success criterion must be decidable by the methods the Step permits, and describes what the Fact will contain—never that the surface is closed"?
+(d) EDIT 4 constrains the READER (the planner consuming Facts), not the worker — arguably zero freedom cost. Confirm or challenge.
+(e) Total added density: 1 bullet + 2 clauses + 1 sentence. Under "light shackles," is there a smaller total set that still prevents: (i) untested closure in prose, (ii) the planner minting closure escape hatches, (iii) interrupted-results-becoming-negatives?
+
+Questions:
+Q1. Per edit (1-4): APPLY / LIGHTEN / REJECT, one-line reason. If LIGHTEN, give exact lighter wording.
+Q2. Answer self-critiques (a)-(e) directly.
+Q3. Can the four edits be compressed into fewer/lighter ones? Give the minimal final set with exact drop-in text.
+Q4. Does any surviving edit fail the shackle test (cage instead of shackle)? Say so plainly.
+
+=== CURRENT decide.md ===
+{DECIDE_MD}
+
+=== CURRENT execute.md ===
+{EXECUTE_MD}
+
+Answer in English. Be concrete and decisive.

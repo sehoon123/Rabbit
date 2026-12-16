@@ -1,0 +1,23 @@
+**Votes**
+
+- **P1 — APPLY.** Triple-stated rule with a prescriptive gloss; the Handoff bullet owns the trigger, so this is pure redundancy plus a HOW.
+- **P2 — APPLY.** Removes an open-ended re-test license (a rejected pattern) and sharpens the scoped-negative into a clean WHAT.
+- **P3 — APPLY.** Keeps the boundary and probe ceiling; "pivot to independent surfaces" picks the tactic — the planner can choose its own pivot.
+- **P4 — APPLY.** Fixes a real silent loop (success-only criteria can never mark a surface covered) — a Step-quality standard, not a method.
+- **P5 — APPLY.** Operationalizes the prompt's central word ("reusable") for cold-start peers — an information need nothing else covers (peer-constraints ≠ preconditions).
+- **P6 — APPLY.** Baseline integrity underpins the entire negative-result rule, and "preserve shared state" constrains future actions without disclosing mutations already made.
+- **P7 — APPLY.** "Stacking" already preserves the escape valve (one deliberate heavy action isn't stacking), so the parenthetical adds only tactic-picking.
+- **P8 — REJECT.** Prior consensus kept this as the anti-amnesia standard — "consult the graph" is an information need in a graph-driven system, not a reasoning prescription.
+- **P9 — REJECT.** Near-zero behavioral EV; "build on" carries the directive intent and the consensus rewrite stands.
+
+**Net recommended set (ranked)**
+
+1. **P4** — only item fixing a correctness failure mode (undecidable criteria → re-proposal loop).
+2. **P2** — highest-leverage dedup of a rejected escape-hatch pattern, with convergent prior support.
+3. **P1** — cleans the worker's core bullet of redundancy and prescriptive gloss.
+4. **P3** — clean constraint-not-tactic cut, convergent prior support.
+5. **P5** — real gap (reusability preconditions for peers), costs one new bullet.
+6. **P6** — genuine but lower-frequency failure mode; partly shadowed.
+7. **P7** — pure elegance; safe because "stacking" already encodes the escape valve.
+
+Reject P8 and P9 — both cut phrases that prior rounds deliberately retained, for negligible gain.

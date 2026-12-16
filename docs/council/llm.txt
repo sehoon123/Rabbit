@@ -1,0 +1,72 @@
+Rabbit (Cairn-Y) | repository context
+
+Rabbit records authorized security assessments as a fact graph. A Project begins with an origin Fact and a Goal. Decide reads the current graph and proposes or updates Steps. Execute handles one claimed Step and returns a Fact. The Server is the authority for state; a worker response is not committed state.
+
+Current runtime loop:
+1. cairn serve starts the FastAPI Server and serves the built React UI.
+2. cairn dispatch --config PATH polls active projects.
+3. Each project runs at most one Decide at a time.
+4. Claimable Execute Steps run in parallel within global, project, and worker limits.
+5. Server APIs commit Facts, Step completion, Goal completion, leases, and heartbeats.
+
+Only two worker prompt phases are active:
+- decide.md: graph-only planning; creates or updates bounded Steps or completes a Goal.
+- execute.md: performs one Step and produces a Fact description.
+
+Source map (Python paths are relative to cairn/src/cairn/):
+- cli.py: the `serve` and `dispatch` commands.
+- server/app.py: FastAPI application and React static routes.
+- server/db.py: SQLite configuration and the current compact schema.
+- server/models.py: Project, Goal, Step, Fact, and request/response models.
+- dispatcher/scheduler/loop.py: serial Decide and parallel Execute scheduling.
+- dispatcher/tasks/decide.py and dispatcher/tasks/execute.py: the two task paths.
+- dispatcher/config.py: dispatch YAML validation, prompt validation, and worker configuration.
+- dispatcher/workers/: Worker interfaces and Pi/mock adapters.
+- dispatcher/protocol/client.py: typed Server client used by the Dispatcher.
+
+Repository map:
+- dispatch.yaml: container Dispatcher template.
+- cairn/dispatch.local.example.yaml: host-process example.
+- cairn/dispatch.windows.example.yaml: Windows launcher configuration shape.
+- docker-compose.yaml: Server, Dispatcher, and egress proxy service definitions.
+- cairn/frontend/: React UI.
+- cairn/tests/: Python tests.
+- .rabbit/context/: project scope templates.
+
+CLI usage:
+- `cairn serve --host 127.0.0.1 --port 8000 --db-path PATH`
+- `cairn dispatch --config PATH`
+- `cairn dispatch --config PATH --once` for one scheduling iteration
+
+A new database path is initialized by `cairn serve`. The CLI has no separate database setup command.
+
+Operational path:
+- Start local deployments with `cairn serve --db-path PATH`, then run `cairn dispatch --config PATH` in another terminal.
+- Stop local processes with Ctrl+C; stop Compose deployments with `docker compose down`.
+- Stop or resume an individual Project from the Web UI. Stopping cancels its running Dispatcher tasks and releases claimed Steps while preserving graph history.
+- Configure workers in the dispatch YAML or the Web UI Worker page, then restart the Dispatcher. Docker and the Windows launcher connect the UI to their active YAML; for a manual local Server set `CAIRN_REPORT_COMPOSER_CONFIG_PATH` to the Dispatcher YAML. For Compose use `docker compose restart pentest-dispatcher`.
+- View graph results, timeline, and campaign summary in Project detail; use the Vulnerability Reports and Audit pages for observations and execution records.
+
+Local development:
+- Python requires 3.12+.
+- From cairn/: create a venv, install the project, then run the CLI.
+- Build the UI from cairn/frontend/ with npm. Keep index.html and its matching assets/ together when deploying into cairn/src/cairn/server/static/.
+- Local workers run with the host user's permissions. Keep credentials in controlled environment variables or credential storage, not tracked YAML or logs.
+
+Tests:
+- Backend, from cairn/: `.venv/bin/python -m pytest -q tests/`
+- Frontend, from cairn/frontend/: `npm test`
+- Frontend build: set an external VITE_OUT_DIR before `npm run build` to avoid replacing checked-in server assets during validation.
+
+Data rules:
+- Decide may reference only existing Facts and active Goals.
+- Execute should answer one Step and publish an objective Fact.
+- Negative, inconclusive, and failed observations are not confirmed vulnerabilities.
+
+Operational constraints:
+- Require written asset-owner authorization before testing any target. See AUTHORIZED_SECURITY_SCOPE.md.
+- The Server remains the single source of truth. Do not infer a committed result from worker stdout alone.
+- Preserve concurrency limits in runtime configuration and keep Decide serial per project.
+- Do not commit model credentials, service tokens, generated frontend assets, or local databases.
+
+More: README.md for setup and diagrams, INSTALL.md for deployment storage, and docs/specs/ for protocol details.

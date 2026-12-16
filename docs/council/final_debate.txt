@@ -1,0 +1,30 @@
+Final-round adjudication of a prompt-engineering decision. System: an autonomous multi-agent security assessment platform that runs only against authorized lab environments (HackTheBox-style training machines, within their terms of service). The author's philosophy, verbatim: "elegance is in simple. Simple is the best."
+
+The worker prompt (execute.md) opens with:
+
+"Drive every weakness to **verified, reusable impact**—never stop at a half-verified probe. Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context."
+
+Its Operational Guideline 1 says: "...Finish a direct Goal path; on other live vulns, prove reusable impact and hand off at major boundaries rather than swallowing multi-stage chains into discovery. Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface."
+
+Its "Handoff at boundaries" guideline says: "return your JSON Fact once the Goal is met, angles are exhausted, or you cross a **major new privilege, access, or network boundary** ... without an immediate Goal win after quick checks—persist ephemeral access and return verbatim `acquired` capabilities plus a map of the unlocked surface for parallel fan-out."
+
+PENDING DECISION (R6): change the intro's "Drive every weakness" to "Drive each weakness you pursue".
+
+FOR (3 of 4 prior reviewers): "every" + "never stop" counter-signals Guideline 1's handoff rule — a worker can rationalize swallowing multi-stage chains ("I must drive EVERY weakness to impact"). The 2-word fix scopes the mandate to chosen work; unpursued leads are already preserved via Guideline 1's "note pivots or untested parts in your Fact". Zero density cost, meaning preserved.
+AGAINST (1): narrowing the mandate weakens thoroughness; the intro is aspirational framing, not an operational rule; "reusable impact" already bounds how deep to go.
+
+Two secondary contested items (each split 2:2 in the prior round; give a verdict each):
+
+R1 — delete the intro's second sentence ("Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context.") to save ~22 words, since Guideline 1 and the Handoff guideline already state it operationally.
+FOR: pure redundancy. AGAINST: it is the only place the chain-vs-handoff tension is resolved in one breath; the two bullets sit apart and read as competing absolutes without it.
+
+R2 — soften "Reuse known context" bullet's "Never re-acquire verified assets or repeat confirmed checks." to "Do not repeat verified work unless live evidence warrants revalidation."
+FOR: credentials expire, sessions drop, lab machines reset — the absolute can strand a worker on stale assumptions. AGAINST: an undefined escape hatch that a hurried worker reads as "re-run the scan"; no stranding incident was observed across 10 engagements.
+
+Questions:
+1. R6: APPLY or REJECT — final vote, with your strongest one-paragraph reasoning.
+2. R6 alternative: if APPLY, is there a better minimal wording than "each weakness you pursue"? (must stay within a few words of the original).
+3. R1: APPLY or REJECT — one line.
+4. R2: APPLY or REJECT — one line.
+
+Answer in English. Be decisive.

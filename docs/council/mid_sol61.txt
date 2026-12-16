@@ -1,0 +1,125 @@
+## Recommendation
+
+**Choose (b): keep the midpoint information, remove the advice.** Keep the strategic “Adapt fast” guidance where it already belongs—in the worker’s strategy prompt. Reserve directive language for the actual shutdown window.
+
+The remaining ten minutes are available budget, not an extension the worker must earn by already having an identifiable exploit lead.
+
+## Q1. Information versus advice
+
+The two parts do different jobs:
+
+- **Information** supplies missing state: elapsed time and remaining budget. This supports autonomous pacing.
+- **Advice** supplies a decision rule: continue only with concrete progress on an active lead; otherwise finish now.
+
+The advice is likely doing most of the **early-termination work**. In particular, “wrap up and return your JSON Fact now” is a concrete, immediately executable action. Its alternative—judging whether an uncertain investigation constitutes “concrete progress”—is much less determinate.
+
+That asymmetry matters. At minute ten, a valuable investigation may have:
+- eliminated several hypotheses;
+- established prerequisites;
+- started a slow but relevant scan;
+- not yet produced an obvious “live signal.”
+
+The note makes those states sound like reasons to stop, even though they can precede a discovery.
+
+**It is a soft cage in effect, not merely a neutral shackle.** It creates an unearned continuation threshold halfway through the allotted budget. The continuation clause mitigates that, but does not cancel it.
+
+The observed timing is suggestive, not proof: the factual midpoint cue itself could also encourage stopping. Test the advice removal while preserving the same timing information.
+
+## Q2. Options
+
+| Option | Judgment |
+|---|---|
+| **(a) Remove the midpoint entirely** | **Reject as the default.** It removes useful state along with the problematic instruction. |
+| **(b) Information-only midpoint** | **Adopt.** Best match for “information replaces prescription.” |
+| **(c) Move the full note to 70–75%** | **Reject.** Moves the same stopping bias later without fixing it. It also approaches the existing three-minute warning. |
+| **(d) Reword the advice** | **Acceptable only if genuinely neutral.** Removing “wrap up now” helps, but requiring a progress judgment still creates an implicit checkpoint. Simpler is better: use (b). |
+| **(e) Gate on recent bash activity** | **Reject.** Tool activity is neither progress nor lack of progress. Repetitive commands can be grinding; quiet reasoning or a running scan can be productive. |
+| **(f) Alternative** | Combine (b) with **deadline-aware command timeouts and a protected reporting reserve**. These prevent losing results without deciding whether the investigation deserves to continue. |
+
+Do not add a mandatory midpoint self-review or progress report as a replacement. That would reintroduce the checkpoint in another form.
+
+## Q3. What prevents dead-surface burns?
+
+The existing mechanisms have different scopes:
+
+| Mechanism | What it actually protects |
+|---|---|
+| **“Adapt fast” strategy** | Semantic judgment about diminishing returns, adequate evidence, and valid negative conclusions. |
+| **720s silence watchdog** | Stalls or silent processes—not active but unproductive investigation. |
+| **Near-deadline warning** | Reporting readiness—not efficient use of the preceding seventeen minutes. |
+| **Planner pruning/abandon rules** | Repeated allocation to exhausted surfaces across steps, unless the planner also intervenes during execution. |
+| **20-minute hard deadline** | Maximum cost of one step. |
+
+**Enough for bounded, autonomous operation? Yes. Enough to prevent every twenty-minute dead-surface burn? No.**
+
+That is the trade-off. A worker cannot always know whether it is on a dead surface or one experiment away from a breakthrough. Eliminating every full-budget failure would also eliminate some late successes.
+
+Keep the evidence standard: lack of a positive result must not become `not_observed` without the known-good control or baseline.
+
+Validate the change against:
+- confirmed evidence and task outcomes;
+- discoveries made after minute ten;
+- unsupported negative conclusions;
+- repeated unproductive probes;
+- timeout-related loss of final JSON.
+
+**Do not optimize for shorter runs alone.** Removing premature termination may appropriately increase average duration.
+
+## Q4. Remaining controls
+
+### Near-deadline warning at three minutes: **Keep, soften**
+
+Make it a factual budget warning plus a reminder to reserve reporting time. Remove “wrap up soon,” which can become another implicit stop command.
+
+Three minutes remaining should not automatically end a productive investigation.
+
+### End-block at fifteen seconds: **Keep the mechanism; increase the reserve to sixty seconds**
+
+This is a legitimate operational boundary: the harness needs time to receive the result. It is not an opinion about investigative progress.
+
+Fifteen seconds is fragile for tool-result processing, final synthesis, JSON generation, and transport latency. Use **sixty seconds initially**, then tune from measured finalization latency.
+
+### 600s per-command cap: **Keep, but clamp to the remaining execution window**
+
+A command must not consume the reporting reserve:
+
+```text
+effective_timeout =
+  min(requested_timeout_or_default, 600s, remaining_step_time - 60s)
+```
+
+If no execution window remains, block the command and request finalization. Enforce this against the command’s process tree, not only the parent shell.
+
+### 300s default timeout: **Keep**
+
+It is a reasonable default because the worker can explicitly request longer, up to the cap. Removing the midpoint advice does not require changing this independent control.
+
+The silence watchdog is a backstop, not a substitute for these limits. At 720s, it will not normally terminate an individual command already subject to a functioning 600s cap.
+
+## Q5. Exact surviving wording
+
+### Midpoint — once, information only
+
+```text
+[Time check: ~{elapsed_minutes}m elapsed, ~{remaining_minutes}m left of the step budget.]
+```
+
+### Near deadline — once, at approximately three minutes remaining
+
+```text
+[Time budget: ~{remaining_seconds}s remaining before step timeout. Reserve time to return your final JSON object with all newly confirmed evidence.]
+```
+
+### End-block — at sixty seconds remaining
+
+```text
+[Time budget: ~{remaining_seconds}s remaining before step timeout. New bash commands are blocked to reserve time for reporting. Return your final JSON object now with all confirmed evidence.]
+```
+
+### Implementation details that matter
+
+- Calculate the displayed values **when the note is delivered**, not when its threshold was crossed.
+- Give end-block precedence over near-deadline, and near-deadline precedence over midpoint. Do not deliver stale checkpoint notes together.
+- Appended tool-result notes cannot interrupt an in-flight command. Enforce deadlines and timeout clamping independently of note delivery.
+
+**Bottom line:** remove the halfway stopping criterion, not the halfway clock. Let the worker decide whether further investigation is worthwhile; let the harness enforce the deadline and preserve the opportunity to report.

@@ -1,0 +1,48 @@
+## 1. Critique: right direction, wrong mechanism, and it only treats half the pathology
+
+**Partly a good idea.** The prior "you can't rank weaknesses in something you haven't characterized" is sound and domain-general. But the diagnosis is incomplete, and the proposed implementation has real problems.
+
+**The diagnosis is probably wrong (or half-right).** In your incident the port *was already in the graph* — the agents captured the full listening-port listing. So this is not a knowledge gap ("planner doesn't know to understand services"); it's a **salience + explore/exploit + repeat-suppression** failure. Note where the hours actually went: *credential reuse and brute force against known surfaces*. Brute force is always available, feels productive, and never returns a "this class is exhausted" signal. The unknown port was uncertain and expensive to enter. A prompt sentence nudges the *cheap side* of that trade; it doesn't fix the expensive side. If you only add the sentence, expect a marginal improvement and possibly a new churn problem, while the brute-force loop continues.
+
+**Specific problems with the sentence as written:**
+
+- **Unbounded universal quantifier + no termination criterion.** "Ensure every deployed service is understood" gives the planner no way to know when the obligation is discharged. LLM behavior under an unsatisfiable predicate is bimodal: declare victory instantly (no change) or enter a recon treadmill (real cost). High variance, prompt-fragile.
+- **Reads as a global precondition/veto.** "Before judging where weaknesses lie" can be parsed as "do not exploit until N surfaces characterized" — a direct precedence conflict with "Depth first, with concurrent breadth". With ~8 steps/turn, oscillation between two contradictory bullets is expensive and manifests as indecision churn.
+- **"Understood" is unfalsifiable at the prompt level** → invites the cheapest satisfying action: a fact like `understood: nginx 1.18` written to discharge the rule without touching the thing that mattered. Prompt rules with an observable "satisfied" state get gamed for the minimum.
+- **"Unidentified ≠ target."** HTB-style boxes routinely carry non-target listening ports (monitoring, other containers, ephemeral service ports). "Every unidentified surface deserves a step" is a known time sink in the opposite direction. The signal in your case wasn't "unknown port" — it was "unknown port *adjacent to something already owned* / named in a leak", which the sentence doesn't encode.
+- **Dilution.** Dense bullet lists have roughly fixed attention budget; adding a sentence that competes with "depth first" costs you adherence on the existing bullets.
+
+**New failure modes it introduces:** (a) re-characterization loops on already-known surfaces; (b) exploitation starvation / budget dilution; (c) cheap-satisfaction false confidence; (d) shotgun hypotheses on unknown ports → junk facts, poisoned graph, noise for the human reviewer; (e) precedence thrash with the depth-first bullet; (f) habit of dismissing with no audit trail when the rule is ignored.
+
+## 2. Best wording
+
+Make it a **priority ordering with a bound and an explicit exit**, not a precondition, and anchor it to adjacency rather than "everything":
+
+```
+Unexplained ≠ irrelevant: a surface reachable with your current access, or named by a
+leak/config/credential dump, earns one bounded characterization step (banner, protocol,
+owning process, neighbors) before you label it noise or out-of-scope — and that label,
+with its reason, goes in the graph. Prefer this over another attempt on an already-covered surface.
+```
+
+Tighter variant if space is tight:
+
+```
+Unexplained ≠ irrelevant: an unidentified surface you can already reach (or one a leak
+names) gets one bounded characterization step before dismissal — then record the verdict.
+```
+
+Why this shape: single bounded step (no loop), adjacency-gated (no decoy hunting), explicit exit with recorded verdict (no cheat, no treadmill), and a comparative clause that directly counteracts the observed brute-force pull.
+
+## 3. Mechanism: the prompt sentence is the weakest of the three options — do the state, and reserve a slot
+
+Don't rely on prose for something the harness can enforce deterministically. Concretely:
+
+1. **First-class `surface` nodes.** `host:port` / process / internal endpoint, with `characterization: unknown | partial | understood | out-of-scope(reason) | decoy(graded)`, plus `evidence`, `hypotheses_spawned`, `first_seen`. Auto-emit them from the tool that produces port/process listings (the scanner's output contract writes one node per port) — this alone fixes the salience problem, because the planner's context now shows a *pending* list rather than raw text it must notice.
+2. **Derived, planner-visible coverage view**, computed in code, not prose: top-N "uncharacterized surfaces adjacent to owned assets", scored by leakage/adjacency (referenced in a config/env/cred dump, same host as an owned session, non-standard port, port matching a known product's default). Sort, don't narrate.
+3. **Slot reservation instead of a rule.** Scheduler constraint: if the top uncharacterized surface is adjacent, the next batch **must** contain exactly one characterization step (1 of ≤8 slots). Bounded cost, 7 slots still go depth-first, cannot loop because the state flips to `partial` after one step, and cannot starve exploitation. This is the robust version of your sentence.
+4. **Make "one bounded step" actually one step.** A single characterization tool/script: banner + TLS cert + HTTP/HTTP2 probe + service fingerprint + `ps`/config grep when you have code execution. If "understand" costs three steps, you have rebuilt the treadmill by hand.
+5. **Hypothesis ledger (this is the bigger win for your symptom).** Record attempted-and-failed hypothesis *classes* (e.g., `cred_reuse:host=web01`); block re-proposal unless a new fact arrives. Your hours went into repeated low-yield attempts — that needs suppression, not a new heuristic.
+6. **Eval before you trust it.** Replay the exact scenario (port present, credential reuse tempting) plus a no-such-port web box as regression, and measure: share of steps on unknown surfaces, time-to-characterize, recon churn, and total steps. Without a replay, a prompt tweak is unfalsifiable.
+
+**If you can only ship one thing:** the auto-emitted `surface` nodes + a deterministic 1-slot reservation. Keep the sentence as the human-readable rationale, not the enforcement. The sentence alone changes little; the sentence plus state changes the decision surface.

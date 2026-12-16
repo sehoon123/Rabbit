@@ -1,0 +1,60 @@
+## Recommendation
+
+Replace the midpoint note with **information only**. Keep a near-deadline warning and a short finalization reserve, but remove the fixed 600-second command ceiling in favor of the step deadline. Measure the result against both the current note and no midpoint note.
+
+### Q1. Information versus advice
+
+The time report enables pacing; the advice supplies a decision rule. The likely source of the observed 10-minute clustering is **“if … no live signal … wrap up … now”**: at a moment of uncertainty, it turns a lack of confirmation into a reason to stop. The permission to continue may not balance that salient exit instruction.
+
+That advice is a **shackle**, not a hard cage—the worker can ignore it—but it appears stronger than intended. The observed clustering is evidence consistent with this explanation, not proof: the time report itself could also change behavior.
+
+### Q2. Options
+
+| Option | Decision |
+|---|---|
+| **(a) Remove midpoint** | Viable control, but discards useful time awareness. |
+| **(b) Information-only** | **Choose.** Consistent with the established principle and preserves the worker’s judgment. |
+| **(c) Move full note later** | Reject. It moves the licensed exit rather than fixing it, and leaves less time to act on the information. |
+| **(d) Reword advice** | Prefer pure facts. A model-generated “signal summary” can mistake uncertainty for lack of progress; objective facts are fine. |
+| **(e) Gate on no bash activity** | Reject as a progress measure. A running command may be doing useful work; repeated commands may be grinding. Silence is not semantic progress. |
+| **(f) Alternative** | Instrument outcomes and let the **planner** prune demonstrated duplication or exhausted leads. Don’t add another timed worker-side exit instruction. |
+
+Test current versus information-only versus no midpoint, randomized across comparable lab tasks and repeated runs. Track validated findings and calibrated negatives, early returns with substantial budget left, hard-timeout losses, and cost per validated outcome. Include both known dead ends and slow-but-solvable chains. An earlier return is not itself a failure.
+
+### Q3. Remaining dead-surface guards
+
+They help, but they are **not equivalent to a reliable semantic grinding detector**:
+
+- **“Adapt fast”** is the primary worker-side judgment guidance. Its control/baseline requirement also protects against prematurely labeling uncertainty `not_observed`.
+- **The 720-second watchdog** catches silence, not repetitive or noisy unproductive work; it can also kill a useful silent process. If it applies to the same process as the current 600-second cap, that cap may fire first.
+- **The near-deadline warning** protects result delivery, not most of the budget.
+- **Planner pruning** can address repeated or already-covered work, provided it acts on evidence rather than elapsed time alone.
+
+That is enough to **try** information-only, not enough to declare grinding solved. Use the experiment to determine whether further intervention is needed.
+
+### Q4. Other limits
+
+- **3-minute warning: keep**, but make it a factual reminder to leave time for the result, not an instruction to abandon the lead immediately.
+- **15-second end-block: adjust to 30 seconds** as an initial finalization reserve. Tune against observed JSON-generation and delivery latency; it cannot guarantee completion.
+- **600-second per-command cap: drop as a separate ceiling.** Permit explicitly requested longer commands, capped by the *actual remaining step time minus the finalization reserve*. Ensure timeout results preserve available output and say the command was interrupted.
+- **300-second default: keep**, provided the worker knows it can request a longer timeout. This bounds accidental hangs without preventing deliberate long scans.
+
+Keep the 720-second watchdog only with its limitations understood: silence is not proof of failure. Surface its termination distinctly from a command timeout.
+
+### Q5. Exact wording
+
+Use actual remaining time at delivery, not a fixed “10m left” if delivery is late.
+
+**Midpoint, once:**
+
+> `[Time check: ~{elapsed} elapsed, ~{remaining} left of the step budget.]`
+
+**Near deadline, once:**
+
+> `[Time budget: ~{remaining} remaining before step timeout. Leave time to return your final JSON object with all newly confirmed evidence.]`
+
+**Finalization block, 30 seconds remaining:**
+
+> `[Time budget: ~{remaining} remaining. New shell commands are blocked; return your final JSON object now with all confirmed evidence.]`
+
+These notes are currently appended to bash results, so they are **opportunistic**, not guaranteed real-time alerts: a long-running command may delay them. If thresholds are crossed while a command runs, report the actual remaining time when control returns; don’t deliver stale “10 minutes left” messages. Prioritize the finalization message if little time remains.

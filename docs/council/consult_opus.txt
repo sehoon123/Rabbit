@@ -1,0 +1,74 @@
+# Critique of the "understand every feature first" heuristic
+
+## 1. Is it a good idea?
+
+**The instinct is right, but the diagnosis and wording are off.**
+
+### Your hypothesis probably misdiagnoses the failure
+
+The planner did not fail because it lacked an epistemology. Two more mechanical problems are the likely cause.
+
+- **The signature was invisible.** A complete sweep listing stored as one observation is a blob. The single unidentified line was buried among dozens of characterized ones. The planner reads the graph at node granularity, and that feature was never a node. No prompt sentence reliably makes an LLM rescan old observation text for one anomalous row.
+- **Nothing penalized repetition.** The waste came from re-proposing variants of completed surveys. That is a missing novelty or dedup signal. "Understand features first" does not address it. A planner can rationalize "re-survey region A at a higher resolution" as *understanding region A's extent*. Your sentence could even legitimize the bad behavior.
+
+The real principle is closer to this: **enumeration results are frontiers, not endpoints, and unexplained items outrank already-explained ones.** That is an information-gain rule, not an "understand first" rule.
+
+### Problems with the proposed wording
+
+| Phrase | Risk |
+|---|---|
+| "Before judging which findings matter" | Creates an ordering gate. The planner may stall prioritization until identification is "complete," which conflicts with *depth first*. |
+| "every detected feature" | Turns a ceiling into a quota. A sweep with 200 features produces 200 candidate steps, which contradicts *capacity is a ceiling, not a quota*. |
+| "actually understood" | Has no stopping criterion. The LLM can always argue a feature isn't *fully* understood, which leads to identification loops. |
+| "(composition, extent, relationships)" | Reads as a checklist. Expect up to three steps per feature. |
+| "before being dismissed" | Frames dismissal as needing justification, but not identification as needing a cap. The asymmetry biases toward chasing. |
+
+### New failure modes it could introduce
+
+1. **Noise chasing.** Sensor artifacts and clutter get identification steps. Budget is spent explaining noise.
+2. **Identification loops.** A feature stays "unidentified" after one attempt and gets re-proposed indefinitely. This is the same repetition pathology you already have, aimed at a new target.
+3. **Breadth dilution.** All 8 slots fill with shallow identification steps, and depth chains starve.
+4. **Rationalized re-surveys.** As noted above, the redundant behavior gets a new justification.
+5. **Overfitting to one episode.** The rule fixes this simulation's trap but miscalibrates missions where sweeps are mostly noise.
+
+## 2. Suggested wording
+
+**Primary (one bullet):**
+
+> **Mine enumerations for the unexplained.** An unidentified item in a completed sweep or listing outranks another variant of a survey already run. Give it one bounded identification step, then record it as identified, noise, or unresolved, and don't re-propose it without new evidence.
+
+**Companion bullet.** I'd strongly recommend this one, because it targets the waste you actually observed:
+
+> **No reruns without a new hypothesis.** A step that tweaks parameters of a completed step must state what new result it expects; otherwise prefer an unexplored frontier.
+
+Why these work better:
+
+- "outranks another variant" gives a **comparative priority**, not a gate or quota. It coexists with depth-first: it competes for slots instead of blocking.
+- "one bounded step" plus three terminal states gives a **stopping rule**.
+- "don't re-propose without new evidence" closes the loop risk.
+- The companion bullet hits the repetition pathology directly.
+
+If you truly have room for only one sentence, use this:
+
+> Unidentified items in completed sweeps outrank variants of surveys already run; give each one bounded identification step and record the verdict (identified, noise, or unresolved) so it isn't re-proposed.
+
+## 3. Is a prompt sentence the right mechanism?
+
+**No. It should be the thin layer on top of a structural fix.** Prompts are weak at "notice the one odd line in an old blob" and "remember you tried this already." Graph state is strong at both.
+
+### Recommended design
+
+1. **Decompose enumerations into feature nodes.** After any step that produces a listing (sweep, inventory, scan), a deterministic or cheap-LLM extraction pass creates one child node per feature. Each node links to its source step and to any already-characterized entity it matches.
+2. **Track per-feature status.** Use `unexamined → queued → identified | noise(reason) | unresolved(attempts=n)`, with a hard cap such as `attempts ≤ 2` before it becomes `parked`.
+3. **Surface an explicit frontier view.** The planner's context gets a short, ranked "Open features" section: unmatched to known structures, with novelty score and source. The anomaly now appears at top level and is no longer buried in a listing. This alone likely would have prevented your failure.
+4. **Fingerprint and dedup steps.** Hash each step's `(target, method, key params)` and flag near-duplicates of completed steps. Either reject them in a validator, or annotate them in the planner view as "≈ step #14 (completed)" so a rerun requires the stated hypothesis.
+5. **Add coverage and novelty signals.** Mark regions as "well-characterized" once marginal yield drops, so re-surveys look visibly low-value.
+
+With this in place, the prompt bullet becomes a short pointer: *"Treat the Open features list as frontier; it competes with depth chains for slots."* The heavy lifting moves into state the model can't overlook or forget.
+
+### Validate either way
+
+- **Replay the failed simulation.** Does the agent reach the signature, and how many steps does it take?
+- **Run a noise-control mission.** Use a sweep full of artifacts and no real target. Measure budget spent on identification and check that it doesn't spiral.
+- **Run a depth regression.** On missions where the right move is a long single chain, confirm the new bullet doesn't dilute it.
+- **Track metrics.** Measure duplicate-step rate, steps-to-discovery, and the share of slots spent on identification.

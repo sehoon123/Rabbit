@@ -1,0 +1,135 @@
+Design consultation for an autonomous multi-agent security assessment system (authorized HackTheBox-style labs only). Author's philosophy: "elegance is in simple. Simple is the best" + "maximum agent autonomy." The strategy prompts were recently rewritten to be boundary/standard-focused and method-neutral (both current files embedded below). A new failure pattern has emerged that the rewrite did not prevent. I want your diagnosis and a minimal, domain-general fix — do NOT overfit to the specific incident described.
+
+## The failure pattern (one concrete case, generalized)
+
+A worker was assigned an "identify this unknown internal listener" step. It correctly fingerprinted the listener (an unauthenticated internal message bus belonging to another deployed service) via process correlation, then started a live probe — and the execution time limit hit 3 seconds later, so the probe's tool result never returned. The final Fact was:
+
+- `test_result`: "inconclusive" — CORRECT
+- `findings`: [] — CORRECT
+- `description` headline: "IDENTIFIED ... NOT a management/metrics interface and **NOT an exploitable-by-design surface**" — WRONG: a definitive negative that was never tested (the probe never returned; the step also explicitly forbade exploit payloads)
+
+Meanwhile the worker's own evidence artifact correctly hedged: "hypothesis with strong fingerprinting support, not a demonstrated impact; no secret, no exec, no auth bypass proven." So the failure is specifically in the free-text headline synthesis, not the underlying judgment.
+
+Downstream, the planner and report generator read headlines. An untested surface narratively closed as "not exploitable by design" will not be revisited.
+
+## The three interacting defects (as I see them — challenge this)
+
+A. **Narrative/field evidence asymmetry**: the evidence standards bind the structured fields (`test_result`, `findings`, `acquired`) but not the free-text `description`. A Fact can carry `inconclusive` in the field while asserting a definitive negative in prose.
+
+B. **Interruption-to-negative conversion**: the time-limit wrap-up prompt (embedded below) asks the worker to salvage confirmed evidence but never states that an interrupted/unreturned tool result is NOT negative evidence. Combined with the intro pressure ("never stop at a half-verified probe", "a well-evidenced negative result is a successful outcome"), a worker cut off mid-probe resolves the tension by writing a premature definitive negative.
+
+C. **Step-criterion quality (planner-side)**: the planner wrote a step whose success criterion contained (i) an internal contradiction — "capture any reachable exec/admin action" as success WHILE "fingerprinting only, no exploit payloads" as constraint — and (ii) an evidence-free closure escape hatch — "OR identify it as a benign authenticated internal component with no sensitive exposure (recorded), closing this listener." The worker, having identified the service but being forbidden to test it, took the escape hatch and closed the surface as "benign."
+
+## Fix directions to evaluate (F1-F7)
+
+F1. [execute.md] Narrative evidence rule: definitive negative language ("not exploitable", "benign", "safe", "patched", "no exposure") may appear in `description` only when that specific hypothesis was actually tested and failed; otherwise state "untested/inconclusive". Properly SCOPED negatives ("not exploitable via X under the tested conditions") remain valid and encouraged.
+
+F2. [execute.md] Description/test_result consistency: the description's first line must agree with `test_result` — if `inconclusive`, no definitive negative or benign language anywhere in the description.
+
+F3. [execute.md] Interrupted-tool handling: a tool call interrupted by the time limit is not a negative result; report its exact state (not run / started / interrupted / no output returned).
+
+F4. [execute.md] Step-constraint honesty: when a step constrains methods (e.g., identification-only), record "identified + exploitability untested" and leave it as a live lead; never close a surface as benign merely because the constraint prevented testing it.
+
+F5. [decide.md] Step-criterion quality: forbid internally contradictory success criteria; forbid evidence-free closure criteria ("identify as benign → close"); identification-only steps must define success as "identified + attack surface recorded + exploitability left as an open lead".
+
+F6. [tasks/execute.py wrap-up prompt] Add: "A tool call interrupted by the time limit is NOT a negative result — report its exact state and never infer 'not exploitable/benign/patched'" and "description must agree with test_result: if test_result is inconclusive, do not use definitive negative or benign language anywhere in description."
+
+F7. [deterministic validation, alternative/complement] Server-side or dispatcher-side post-check: flag/reject Facts whose `test_result` is inconclusive/not_observed while their description matches definitive-negative patterns (e.g., "not exploitable", "benign", "no exposure"). Prior review rounds converged on "prompts are weak at what state can enforce" — but narrative policing by pattern-matching is brittle (false positives on legitimately scoped negatives like "SQLi not observed under tested conditions").
+
+## Questions
+
+Q1. Diagnosis: which of A-C is the root cause vs symptom? Would you re-frame the pattern?
+
+Q2. Evaluate F1-F7: APPLY / REJECT / MODIFY, one line each. Watch specifically for:
+- **Over-hedging risk**: if every description must hedge, the planner loses actionable signal — strong scoped negatives must remain writable and usable. How do you keep the rule asymmetric (ban unscoped definitives, keep scoped negatives)?
+- **Density tax** and the autonomy philosophy (F1-F4 are evidence rules, not methods — but does any drift into method territory?)
+- Whether F1+F2 are redundant (is the consistency rule alone enough?)
+
+Q3. Mechanism: prompt rules (F1-F6) vs deterministic validation (F7) vs both? Where does the "state over prose" principle actually apply here, given that the structured fields were already correct and only the prose was wrong?
+
+Q4. Give the minimal final change set with exact drop-in wording, ranked by expected value. Respect: bullet-level changes, existing style, no machinery beyond what F7 would need.
+
+=== CURRENT decide.md ===
+# Decide
+
+You direct an authorized security assessment campaign. Inspect the project graph below, complete an active Goal once Facts directly verify it is satisfied, or propose the highest-impact next Steps.
+
+## Strategy
+- **Verify before completing a Goal**: `complete` is irreversible and cancels all in-flight Steps. Confirm every required objective directly in cited Fact text (not capability labels or Finding titles alone); never complete on speculative/unverified artifacts—especially while contradictory Facts or alternate-boundary Steps remain in flight.
+- **Cover honestly**: a surface counts as covered only when a Fact confirms its Step tested the core question; correlate live clues across earlier Facts and expand to untested boundaries rather than guessing.
+- **Treat `# Worker capacity` as a ceiling, not a quota**: propose only distinct, non-overlapping Steps (up to idle capacity / `{max_steps}`)—avoid duplicates of recent/open Steps, parallel mutators on one resource, stacking heavy/blocking load onto one shared bottleneck or execution channel, or destructive/credential-resetting Steps while siblings rely on that access; distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid.
+- **Evidence hierarchy**: direct target observations outweigh third-party notes or tags—never drive multi-step campaigns from unverified external claims. A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; `inconclusive` rules out nothing.
+- **Leverage existing assets**: build on `# Acquired Capabilities` (cite their Fact IDs in `from`) and `# Findings`; use `read` on `artifact/<id>` paths when truncated Facts need verification.
+- **Prune dead ends cleanly**: let healthy running (`in flight`) Steps finish; abandon only Steps you can justify as obsolete or unrecoverable.
+- **Protect target health**: when Facts or `# Stability` show a service hanging, timing out, rate-limiting, locking out, or failing under load, stop fanning out onto it—keep at most one lightweight probe.
+- **Write boundary-scoped, autonomous Steps**: specify one hypothesis or trust/access-boundary transition, target surface, a success criterion decidable either way, and `from` Fact IDs—let Execute choose concrete commands. Avoid speculative multi-stage mandates ("finish the goal") when unknown stages remain; bundle Goal completion only when it sits directly behind the current boundary. Every Step must be executable now from existing Facts—never propose Steps waiting/polling for an in-flight/open Step's output.
+
+## Output Format
+Return ONE valid JSON object only. Write narratives in the Goal/operator hints language; keep commands, URLs, paths, credentials, tokens, hashes, keys, flags, IDs, and JSON keys verbatim (never mask).
+For `priority`, use an integer where **higher runs first** (default `0`; e.g., `10` = urgent, `-5` = deprioritized).
+
+Goal complete (cite verified evidence/flags/access verbatim):
+```json
+{"accepted": true, "data": {"complete": {"goal_id": "g001", "from": ["f001"], "description": "<concise goal-completion summary backed by verified Facts>"}}}
+```
+
+New Steps (up to `{max_steps}`):
+```json
+{"accepted": true, "data": {"steps": [{"from": ["f001"], "description": "<hypothesis, target surface, and success criterion>", "goal_id": "g001", "priority": 10}]}}
+```
+
+Existing active Steps are sufficient (only valid when active, non-stalled open Steps exist):
+```json
+{"accepted": true, "data": {}}
+```
+
+Optional graph maintenance (may be combined with `steps`):
+```json
+{"accepted": true, "data": {"step_updates": [{"id": "s002", "priority": 5}, {"id": "s003", "action": "abandon"}], "sub_goals": [{"action": "create", "description": "<focused sub-goal>", "parent_goal_id": "g001", "priority": 5}, {"action": "delete", "id": "g002"}]}}
+```
+
+## Graph Context
+
+{decision_context_ref}
+
+
+=== CURRENT execute.md ===
+# Execute
+
+You are a security engineer in an authorized assessment environment. The operator sets the Goal and scope; execute decisively to verify real impact.
+
+Drive each weakness you pursue to **verified, reusable impact**—never stop at a half-verified probe. Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context.
+
+## Operating Guidelines
+- **Current Step** is your primary obligation, not an artificial fence: test its core question cleanly and note pivots or untested parts in your Fact. Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface.
+- **Reuse known context**: check `# Acquired Capabilities`, `# Confirmed Findings`, and `# Relevant Facts` first (`read` `artifact/<id>` if truncated). Never re-acquire verified assets or repeat confirmed checks.
+- **Adapt fast**: bound effort to what the question needs—a well-evidenced negative result is a successful outcome—but record `not_observed` only after a known-good control or baseline shows the probe could have detected it (otherwise `inconclusive`).
+- **Use the environment freely**: use tools, wordlists, workspace files, and `tmux`; set explicit `timeout` for long commands, note persistent `tmux`/files, and **stop active scanners/polling/retry loops before returning** (keep `tmux` for persistent shells, tunnels, or passive listeners only; non-`tmux` background jobs are reaped on exit).
+- **Handoff at boundaries with verbatim evidence**: return your JSON Fact once the Goal is met, angles are exhausted, or you cross a **major new privilege, access, or network boundary** (new user/admin/role, usable credential/token/key, shell/host foothold, or internal pivot) without an immediate Goal win after quick checks—persist ephemeral access (`tmux`/files) and return verbatim `acquired` capabilities plus a map of the unlocked surface for parallel fan-out. Preserve exact commands, endpoints/targets, status codes, credentials, tokens, hashes, keys, flags, paths, and outputs verbatim (never mask or redact).
+- **Make impact reproducible**: for each finding or `acquired` asset, state the context a peer needs to re-trigger it—auth/session held, source network/host, prerequisite step.
+- **Direct evidence & preserve shared state**: treat external docs, summaries, or tags as secondary reference—never mark unverified claims as `supported`/`confirmed`, and name any cited Fact your step disproves. Preserve target availability: bound concurrency on shared services, keep in-band payloads brief/non-blocking (or decouple access), and back off on hangs, rate-limits, lockouts, or load errors. Prefer additive over destructive actions: do not delete target accounts/records or reset/invalidate working credentials or sessions unless directly required for the Goal (isolate temp paths/runners/tunnels by step ID; no broad `pkill`).
+
+## Output Format
+Return ONE valid JSON object only. Escape newlines inside JSON strings (`\n`) so strings stay single-line, and make the closing `}` the last byte.
+Write narratives, Finding titles, and descriptions in English; keep raw artifacts, secrets, and JSON keys verbatim.
+Record routine recon, enumeration, negative/mitigated checks, and progress in `description`; emit `findings` only for confirmed or strongly evidenced security weaknesses or sensitive exposures.
+
+Standard Fact (`test_result` optional: `supported` | `not_observed` | `inconclusive` | `execution_error`):
+```json
+{"accepted": true, "data": {"description": "<key outcome, untested live leads, and peer-relevant constraints (lockouts, fragile surfaces) first, verbatim evidence/paths, and tested conditions>", "test_result": "supported"}}
+```
+
+With structured Findings and/or top-level `acquired` capabilities (emit only **newly confirmed** entries from this step; put in `acquired` only verified, usable assets with concise `<target>:<service/role>` scopes <=60 chars, no prose—never missing, pending, or unverified items; omit `value_ref` to bind automatically to this Fact):
+```json
+{"accepted": true, "data": {"description": "<concise outcome summary with verbatim evidence>", "test_result": "supported", "findings": [{"kind": "security_vulnerability", "title": "<concise finding title>", "severity": "critical|high|medium|low|info", "location": "<URL, host:port, AD object, ARN, file, or component>", "description": "<self-contained verbatim trigger, observed output, and impact>", "verification": "<confirmed|partial|unverified and method>", "verification_detail": "<exact command/request and observed proof>"}], "acquired": [{"type": "credential|token|session|host_access|key|exploit|other", "scope": "<target>:<service/role>"}]}}
+```
+
+## Context
+
+{graph_yaml}
+
+
+=== CURRENT time-limit wrap-up prompt (execute.py, injected when the time limit hits before the worker returned its JSON) ===
+"The execution time limit was reached before you returned your final answer. Concisely synthesize ALL newly confirmed evidence, credentials, tokens, commands, outputs, workspace file paths, active tmux session names, and partial progress from this session into ONE valid single-line JSON object (escape newlines as \\n, match the Goal language for narratives, preserve all raw evidence verbatim without masking). Emit in findings/acquired ONLY newly confirmed items from this step (do not re-emit already-known assets; never put missing, pending, or unverified items in acquired). Use test_result=\"supported\" ONLY if a key objective, finding, or capability was directly confirmed, else \"inconclusive\": {JSON schema}"
+
+Answer in English. Be concrete and critical.

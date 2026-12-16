@@ -1,0 +1,17 @@
+### Verdicts
+
+1. **REJECT** — `otherwise inconclusive` also excludes a justified controlled negative. Replace with: “Use `supported` only for directly confirmed objectives, findings, or capabilities; otherwise use the result warranted by the evidence. State what remains undetermined. An interrupted call or missing result is not, by itself, evidence against a hypothesis.”
+
+2. **REJECT** — “every negative or benign claim” also catches ordinary observations and needlessly demands a failed condition. Use: “Scope negative or benign conclusions to what was tested and observed. A Step constraint or an interrupted or missing result is not, by itself, evidence of absence; leave unresolved questions open.”
+
+3. **REJECT** — “decidable either way” can pressure a worker to produce a binary result despite an inconclusive test. Use: “a testable success criterion scoped to the Step, without presuming an outcome or closure of untested questions, and `from` Fact IDs—let Execute choose concrete commands.”
+
+4. **REJECT** — “Prose never upgrades” risks privileging labels over evidence; “closes nothing” can discount evidence elsewhere. Use: “A `not_observed` Fact supports a negative only as far as the tested conditions and evidence warrant; an `inconclusive` label alone rules out nothing. Do not infer closure of an untested question from prose.”
+
+### Minimality
+
+**Not established.** Edit 4 is the strongest removal candidate for the three named failure modes: the existing planner hierarchy and coverage rule already provide downstream guidance, while the other edits address the producer, planner instruction, and timeout. Whether removing it reopens a downstream variant depends on what each stage sees; the prompts alone cannot prove necessity.
+
+### Residual cage risk
+
+Yes: the original **1, 2, and 3** can respectively suppress justified negatives, over-police routine prose, and force binary outcomes. **4** risks making structured labels authoritative over actual evidence.

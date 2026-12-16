@@ -1,0 +1,51 @@
+# Design Review — Throughput Fix
+
+## Q1. Phasing
+
+Ordering is broadly right (measure → config → code → raise cap), with three fixes:
+
+1. **Phase 0 has a broken gauge.** Decision F's double-count and the capacity-report bug corrupt exactly the metrics Phase 0 collects (occupancy histogram, proposed-vs-dispatchable). **Verify F and fix the report before or alongside Phase 0**, or you're calibrating against lying data.
+2. **Phase 1 isn't actually config-only.** "Exponential backoff on low-yield rounds" is scheduler code. If backoff doesn't already exist, shipping cooldown 600→60 *without* it, while condition (b) can still fire no-op decides, invites decide churn at 60s intervals. Either confirm backoff exists, or move the cooldown reduction into Phase 2 alongside the refill predicate, leaving Phase 1 as: 13th worker + `max_steps: 16` only.
+3. Keep Phase 3 gated on Phase 2 — raising the cap with a broken refill makes under-fill worse in absolute terms, not better. Correct call as drafted.
+
+Phase 4: cut most of it (see Q4).
+
+## Q2. Decisions A–G
+
+**A — Ship V1** (level-triggered, no signature gate). The diagnosed failure is under-fill; level-triggered refill is the correct shape, and the exponential backoff replaces the signature gate as loop protection with less machinery. V3's "meaningful revision" taxonomy is a maintenance trap (someone must classify what's meaningful, and will get it wrong). V2 preserves the staleness bug it's meant to fix. **Two mandatory refinements to V1:** (1) drain/breakthrough/starvation **bypass** backoff — a drained queue must never sit out a 900s backoff; (2) define "yield" as *post-dedup steps actually enqueued*, or commit-time dedup silently poisons the backoff signal.
+
+**B — Config lane (13th worker), with one clarification.** Fits "light shackles," zero code risk, and single-project headcount cost is trivial. The admission subtlety must be resolved explicitly: **`max_project_workers` counts execute-eligible workers only** — otherwise the decide worker silently steals an executor slot every round. If that clarification turns out to need code anyway, do the code exemption instead; don't accept a config lane that double-books capacity.
+
+**C — (i) revalidate at dispatch, with (ii) as free defense-in-depth.** Steps cost 20 minutes; dispatching one on a vanished premise is the most expensive failure mode here. Revalidation is a cheap mechanical check (from-facts still hold). Decide pruning (ii) already exists costs nothing — keep it, but don't *rely* on it; during backlog-heavy rounds, decide attention is the scarce resource. Critical detail: a revalidation drop must decrement the queue and be visible to the level-trigger (it looks like drain), or dropped steps create a new hidden under-fill.
+
+**D — Static 4/3 is sane as a starting point; do NOT build adaptive computation.** Sanity check: at cap 8, completion rate ≈ 0.4 steps/min × decide p90 (~8 min) ≈ 3 completions during a decide round — BUFFER=4 covers it. At cap 12 (Phase 3), it's ≈ 5 > 4, slightly under-buffered; either bump to 5 at Phase 3 or accept that the 60s second-round refill catches the remainder in ~3 min. Log the data for a one-time manual retune; the formula machinery is over-engineering.
+
+**E — Yes, plus two additions.** (1) **"Steps nearing expected completion"** — or the cheaper proxy, age of oldest running steps — directly addresses the stale-snapshot diagnosis and lets decide anticipate rather than react. (2) Expose current backoff state, so the pause during backoff is legible instead of looking like a hang. Keep the report informational; correctness lives in the scheduler.
+
+**F — Fix in both, via a single source of truth.** If `occupied` and `pending_steps` overlap, idle is underreported, which drives decide under-proposal *and* misadmits dispatch. Write one function computing {running, queued, pending-but-capped} disjointly; the report and dispatch admission both consume it. Fixing the report alone leaves over/under-dispatch live in the admission path.
+
+**G — Reject two-model tiering; keep the context-reduced top-up as deferred option.** Splitting the planner brain across models buys latency at the cost of strategic coherence — the fast model's worse proposals become cleanup work for the deep one. The context reduction (recent facts for routine top-ups, full context for drain/breakthrough/starvation) keeps one brain and attacks the actual latency source. Defer entirely until Phases 1–3 land and decide latency is still the measured bottleneck.
+
+## Q3. New interaction risks
+
+1. **Backlog migrates the sawtooth from occupancy to queue level.** Cap 12 + buffer 4 → 16-step proposal bursts → batch-cohort conclusion → 16 queued at once → steps age → revalidation drops many together → if drops don't trigger refill, a new oscillation appears. The C(i)-drop-triggers-refill coupling is load-bearing; test it explicitly.
+2. **Cross-project head-of-line blocking.** One decide-only worker means two concurrent projects serialize their decides. Acceptable for the single-project typical case, but document it before someone runs two.
+3. **Cooldown anchor ambiguity.** If cooldown counts from decide *start*, an 8-minute decide makes 60s a no-op. Anchor on `last_decide_end` (as V2 does — that detail was right).
+4. **Backoff reset oscillation.** If "high-yield resets backoff" uses a loose threshold, alternating good/bad rounds ping-pong between reset and backoff. Pin the threshold (e.g., ≥3 enqueued) and make it deterministic.
+
+## Q4. Cut for single-project / single-box
+
+- **Per-target-host semaphore: cut entirely.** One lab box means `max_project_workers` *is* the host semaphore.
+- **Rate budget: cut.** Add nothing until the box shows distress.
+- **Health-signal backoff: cut** unless a crude connection-error backoff already exists.
+- **Adaptive buffer formula: cut** (per D).
+- **Tiered decide: cut** (per G).
+- Keep the starvation timer — it's cheap and guards a real failure mode.
+
+Phase 4 survives only as the deferred context-reduced top-up, contingent on measurement.
+
+## Q5. Verdict
+
+**Ship** — with V1 (+backoff-bypass and post-dedup yield), config decide lane with execute-only cap counting, dispatch-time revalidation wired to the refill trigger, static 4/3 buffer, single-source disjoint capacity computation, no tiering, Phase 4 mostly cut.
+
+**Highest-risk Phase 0 assumption:** that under-fill is *pipeline-driven* (stale snapshot + serialized refill) and not a **narrow actionable frontier** (D6) — i.e., that when decide proposes 0–2 steps, it's because capacity/snapshot logic failed, not because the model genuinely can't think of valid next steps against the current graph. If it's the frontier, all the refill machinery in this design optimizes a pipeline that has nothing to propose, and the fix moves to prompting/decomposition. The proposed-vs-dispatchable histogram tests exactly this — which is why it must be built on the corrected capacity accounting (F) or the answer will be wrong.

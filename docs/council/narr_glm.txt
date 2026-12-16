@@ -1,0 +1,71 @@
+## Q1 — Diagnosis: one missing invariant, three manifestation sites
+
+Your A–C decomposition is accurate but I'd re-frame it. These aren't three interacting defects; they're **one missing invariant expressed at three sites**: *certainty in any Fact channel may not exceed the certainty earned by tests.* It surfaced where governance is weakest (prose), at the moment of highest synthesis pressure (time-limit wrap-up), on a step that had pre-legitimized the false conclusion (planner escape hatch).
+
+Causal roles:
+
+- **C is the upstream cause.** The planner wrote an escape hatch — "identify as benign → close" — that makes an *untested characterization* a terminal state. The worker didn't invent "benign closure"; the step handed it over. The internal contradiction (success = "capture exec/admin action" while constraint = "no exploit payloads") further blurred what "done" means, so the worker reached for whichever exit was reachable.
+- **B is the trigger.** The wrap-up prompt says "synthesize ALL newly confirmed evidence" — under that pressure, with a probe that never returned, the worker manufactured a confident negative to have something to say. Neither prompt states that an unreturned tool result is not evidence.
+- **A is the failure surface**, not a cause. The asymmetry existed for every prior Fact in the campaign; it's the standing weak wall, not what broke this time.
+
+Two things your framing misses:
+
+1. **The architectural amplifier**: downstream (planner, report) consumes the *least governed* channel. The contract is on fields; consumption is on headlines. That mismatch is why a prose overclaim is catastrophic while a field-level `inconclusive` is harmless.
+2. **The positive diagnostic**: the artifact hedged correctly. The worker's judgment was intact — this is a *synthesis-prompt* failure, not a judgment failure. That matters for mechanism choice (Q3) and argues strongly against any fix that constrains methods.
+
+So: root cause if forced to pick one — **C** (it pre-loaded the conclusion); but the durable fix is the invariant, enforced at generation, upstream generation, and consumption. Fixing only A prevents the prose lie while the planner keeps minting escape hatches; fixing only C doesn't help when a clean step gets interrupted.
+
+## Q2 — F1–F7 verdicts
+
+- **F1: APPLY, reframe.** State it as a *scope requirement*, not a hedging requirement: "every negative must name the tested conditions that failed." This is the asymmetry you need — banned is *unscoped closure adjectives*, required is a *scope clause*, encouraged is strong scoped negatives. Never use the word "hedge"; instruct "name what was tested."
+- **F2: MERGE into F1** as the bright-line clause. Standalone it's not enough (see redundancy question below), and phrased alone it risks chilling scoped negatives inside supported Facts.
+- **F3: APPLY.** Small, method-neutral, evidence-classification not method. Full sentence lives in the wrap-up prompt (F6); a clause in execute.md.
+- **F4: APPLY as a clause inside the merged bullet, not standalone.** The Output Format already invites "untested live leads" in descriptions — F4 just aligns behavior with existing schema intent. Keep it as Fact *content* ("identified; exploitability untested"), not workflow mandate, to avoid autonomy drift.
+- **F5: APPLY, modify.** Don't ban closure criteria per se — ban *untested* closure. Two rules: (i) the success criterion must be decidable under the step's own constraints (kills the contradiction), (ii) closure only via tested negative, never via identification/characterization.
+- **F6: APPLY — highest single-change expected value.** It's the prompt live at the exact moment of failure, and the artifact proves the correct judgment existed and just never got asked for.
+- **F7: APPLY narrowly as flag-only backstop.** Your false-positive worry is real but shrinkable: scope the check to (a) `test_result ∈ {inconclusive, execution_error}` and (b) *first line only* and (c) a tight lexicon of closure adjectives (`not exploitable`, `benign`, `no exposure`, `patched`, `safe`, `not vulnerable`). Do **not** include `not observed` / `no evidence` — that's field language, not closure language. "SQLi not observed under tested conditions" never matches. Residual FP class (inconclusive-on-core, tested-negative-subclaim in the headline) is rare and tolerable for a flag.
+
+**On F1 vs F2 redundancy**: not redundant, and F2 alone is *not* enough. F2 only constrains Facts whose core question failed. The near-miss class is a worker who sets `test_result: supported` (fingerprint genuinely confirmed — defensible) and then appends "...therefore not exploitable" about a *different* hypothesis. F2's consistency check passes; only F1's scope mechanic catches it. Conversely F1 logically subsumes F2 (inconclusive ⇒ no tested conditions ⇒ no scoped negative is writable ⇒ any negative must be unscoped ⇒ banned), so keep F2's phrasing only as the cheap mechanical trigger, mainly for the wrap-up prompt where only short rules fit.
+
+**Density/autonomy check**: F1–F4 are claims-about-claims (epistemics), not method mandates — they govern what may be *asserted after* action, never what to run. The only drift risk is F4's "leave it as a live lead" reading as workflow; phrasing it as Fact content fixes that. Net density cost: one bullet in execute.md, one sentence in the wrap-up prompt, two clause-length edits in decide.md.
+
+## Q3 — Mechanism
+
+**Layered, and the layering is the answer:**
+
+1. **Generation-time prompt** (F6 + execute bullet) — targets the failure moment. Justified specifically because the artifact proves judgment was available; the prompt just asked the wrong question.
+2. **Upstream generation** (F5) — stops the planner from minting steps where untested closure is a legitimate exit.
+3. **Consumption-time immunity** (new, tiny): one decide.md clause — when description prose exceeds what `test_result` and cited evidence support, trust the fields. This de-fangs *any* residual overclaim regardless of source, and it's the cheapest defense of the "downstream reads headlines" amplifier.
+4. **Post-hoc state backstop** (F7, flag-only).
+
+On "state over prose": the irony you noticed is the key. The correct state *already existed* — `test_result: inconclusive` — and prose was allowed to contradict it. So the principle applies not as "replace prose with state" (the planner legitimately needs headline signal; scoped negatives live in prose and must stay usable) but as **state is the license for prose certainty**: `inconclusive`/`execution_error` license zero definitive negatives; `not_observed` licenses scoped negatives; `supported` licenses positives plus scoped negatives. F7 enforces the license at ingest; the decide.md clause enforces it at consumption. Note also: a deterministic check *cannot write the correct headline* — it can only catch a bad one. That's why F6 ranks above F7 even under "prompts are weak at what state can enforce": this particular failure is not evidence of that weakness, because no rule existed to be weak.
+
+## Q4 — Minimal change set, ranked by expected value
+
+### Change 1 — `execute.py` wrap-up prompt (F6)
+
+Insert after the `acquired` sentence, before `Use test_result=...`:
+
+> A tool call interrupted by the time limit is NOT a negative result—report its exact state (not run / started / interrupted / no output returned) and never infer "not exploitable", "benign", "patched", or "safe" from it. The description must agree with test_result: if test_result is "inconclusive", use no definitive negative or benign language anywhere in the description—state what was confirmed (e.g., the fingerprint/identification) and what remains untested.
+
+### Change 2 — `execute.md`, new bullet after "Adapt fast" (F1+F2+F3+F4 merged)
+
+> - **Match prose certainty to tested evidence**: every negative or benign claim in `description` must name the tested conditions that failed—scoped negatives ("auth required: 401 on all tested commands") are strong, reusable results, but an unscoped definitive ("not exploitable", "benign", "no exposure", "patched") is valid only for a hypothesis this step actually tested. A step constraint or an interrupted/unreturned tool call that prevented testing is not evidence of absence—record "identified; exploitability untested" as a live lead. If `test_result` is `inconclusive` or `execution_error`, carry no definitive negative or benign language anywhere in `description`.
+
+The middle sentence is your over-hedging guard: it explicitly *invites* strong scoped negatives and shows one, so the rule reads as "scope your claims," never "hedge your claims."
+
+### Change 3 — `decide.md`, two clause-length edits (F5 + consumption immunity)
+
+(a) In **"Write boundary-scoped, autonomous Steps"**, splice into the existing sentence:
+
+> ...a success criterion decidable either way **under the step's own constraints (never an outcome its methods forbid, and never closure by untested characterization such as "identified as benign → close"—identification-only Steps succeed by recording the surface with exploitability left as an open lead)**, and `from` Fact IDs...
+
+(b) In **"Evidence hierarchy"**, append:
+
+> Where a Fact's `description` asserts more than its `test_result` and cited evidence support, trust the fields—prose headlines never close a surface on their own.
+
+### Change 4 (optional backstop) — deterministic flag (F7)
+
+On Fact ingestion: if `test_result ∈ {"inconclusive", "execution_error"}` and the **first line** of `description` matches `(?i)\b(not exploitable|not vulnerable|benign|no exposure|patched|safe)\b`, attach a flag (e.g., `flags: ["prose_overclaim"]` rendered into the decision context) — **flag, never reject**. With Change 3(b) in place, the planner already discounts overclaiming prose, so the flag is advisory defense-in-depth, consistent with your prior rounds' "state over prose" conclusion without the brittleness of narrative policing. Add it now if ingestion validation is a one-function change; otherwise add it if the pattern survives Changes 1–3.
+
+**What I deliberately did not do**: no changes to step method permissions (e.g., "allow exploit payloads on identification steps") — that would overfit this incident and violate method-neutrality; no restructuring of the Fact schema or downstream headline consumption beyond the one precedence clause; no reject-loops in validation. The invariant is one sentence, stated four times, at the four places it can bind.

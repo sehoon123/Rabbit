@@ -1,0 +1,46 @@
+## (a) Over-constraint
+
+### Clear offenders — change these
+
+**decide.md**
+
+1. > "**Disambiguate before deepening**: when a Fact admits competing interpretations... one cheap discriminating probe beats deep investment in a guess."
+
+   **Method.** Pure tactic — the author's heuristic for resolving ambiguity. No boundary, no standard, no shared-state risk. **REMOVE.** This is the textbook case of doing the agent's thinking for it.
+
+2. > "**Depth first, with concurrent breadth**: drive confirmed chains first; while idle capacity remains or paths plateau, correlate live clues across earlier Facts and expand to adjacent untested boundaries (other hosts/subnets, trust links, accounts/tenants, endpoints, or internal/local interfaces and async workflows) rather than guessing. Confirm a prior Step tested its core question before marking a surface covered."
+
+   **Mixed.** "Rather than guessing" and "confirm a prior Step tested its core question" are genuine evidence standards. But "drive confirmed chains first" is a strategy directive, "correlate live clues" is method, and the parenthesized expansion menu enumerates exactly where the author would look — the planner's job, done for it. **LOSEN:** keep the two standards as a short bullet; drop the ordering directive and the enumeration.
+
+3. > "abandon only obsolete unclaimed Steps, `# Stalled Steps`, or in-flight Steps with `failure_count >= 2`"
+
+   **Mixed.** "Let healthy running Steps finish" is load-bearing coordination (never cancel siblings' live work). But the `failure_count >= 2` whitelist makes the give-up decision for the agent — when a step is dead is exactly the judgment a planner should own. **LOSEN:** keep the never-cancel-healthy rule; replace the whitelist with judgment ("abandon only what you can justify as obsolete or unrecoverable").
+
+**execute.md**
+
+4. > "**Adapt fast**: validate signal with fast, bounded probes before long scans or wordlists; extract signal from errors, status codes, headers, stack traces, or timing, and pivot promptly if the surface lacks signal rather than grinding dead ends—but conclude `not_observed` only after a known-good control or baseline shows the probe could have detected it (otherwise `inconclusive`)."
+
+   **Method (front) / standard (tail).** "Fast bounded probes before long scans" pre-decides pacing; the signal-source list does the enumeration thinking; "pivot promptly" pre-decides persistence. The tail — `not_observed` requires a baseline, else `inconclusive` — is a real evidence standard. **LOSEN/SPLIT:** keep the tail as its own bullet; delete the pacing and signal-source prescriptions. (Load protection is already covered by the shared-state bullet, so this front half isn't load-bearing.)
+
+5. Preamble: > "Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries"
+
+   **Method, and redundant.** The Handoff bullet already allocates chain-vs-handoff via the boundary rule; the preamble version just pre-decides it a second time with different wording. **TRIM** so the boundary rule is the single allocator.
+
+### Borderline but load-bearing — KEEP
+
+- **"Treat `# Worker capacity` as a ceiling, not a quota"** — mixed, but the core (no duplicates, no parallel mutators on one resource, no credential resets while siblings depend on access) is inter-agent coordination that maximum autonomy still requires. **KEEP — load-bearing.** The "subtle identity/method/parameter/encoding/protocol/input variations" enumeration is the only how-ish clause, but it functions as an anti-overcorrection clarification so the dedup rule isn't read too strictly — acceptable.
+- **"Protect target health"** — shared-infrastructure boundary; "at most one lightweight probe" is a concrete cap, i.e., a boundary, not a method. **KEEP — load-bearing** (parallel workers can kill a shared service no single agent foresees).
+- **"Verify before completing a Goal"** — boundary on an irreversible action plus evidence standard; the "contradictory Facts in flight" clause guards the cancel-all-siblings side effect. **KEEP.**
+- **"Write boundary-scoped, autonomous Steps"** — the exemplar bullet: mandates the WHAT, explicitly delegates commands to Execute, and "executable now from existing Facts" prevents workers blocked on siblings. **KEEP.**
+- **"Evidence hierarchy"**, **"Leverage existing assets"** — standards and information disclosure, not method. **KEEP.**
+- Execute: **Current Step** (role boundary + sibling-overlap rule — load-bearing), **Reuse known context** (anti-duplication standard + info), **Use the environment freely** (empowerment; stop-scanners/timeout rules are harness reality, not tactics), **Handoff at boundaries** (the fan-out coordination contract; the "major boundary" enumeration defines shared vocabulary, not tactics — load-bearing), **Direct evidence & preserve shared state** (evidence standard + parallel-safety conventions — load-bearing).
+
+## (b) Empowerment gaps
+
+- **Effort budget is invisible.** Neither agent sees time/attempt budget for a step or worker, so pacing ("fast probes vs. deep investment," "pivot promptly") gets hard-coded as method rules instead of being decidable by the agent. Exposing remaining budget in the existing context would let you delete the (a)-4 method front outright — the information replaces the prescription.
+- **Negative results aren't legitimized as completions.** The only stated return triggers are "Goal met" or "angles are exhausted," which implicitly punishes early well-evidenced negatives and pushes grinding. One bullet stating that a well-evidenced `not_observed`/`inconclusive` Fact is a successful step outcome returns the stay-or-pivot decision to the worker.
+- **No environment manifest.** Workers are told to "use tools, wordlists, workspace files" but not what actually exists or where. One context line inventorying installed tooling and wordlist/workspace conventions lets agents choose methods from real options instead of discovering their own toolbox by trial.
+
+## (c) Verdict
+
+The set is closer to well-balanced than over-constrained — this should be said plainly. The bulk of both prompts is genuinely boundaries, evidence standards, and inter-agent coordination rules, and the ones that superficially read as method (capacity/dedup, target-health backoff, handoff-at-boundary, additive-over-destructive, verify-before-irreversible-complete) are load-bearing: with parallel workers on shared lab infrastructure, they prevent coordination failures and irreversible damage that no individual agent can see, which the philosophy itself must accommodate. The over-constraint is real but concentrated in four residues — the Disambiguation heuristic, the strategy half of Depth-first, the `failure_count` whitelist, and the method half of Adapt fast — where the prompt substitutes the author's tactics for the model's judgment, plus one redundant preamble sentence. Trim those four and a half, add the small information disclosures in (b), and the balance matches the stated philosophy. This is a trim, not a redesign; nothing proposed here touches the already-rejected scope, revalidation, or schema territory.

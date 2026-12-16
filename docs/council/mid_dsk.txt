@@ -1,0 +1,101 @@
+## The one-line diagnosis
+
+The midpoint note is a **coach**, not a **clock**. Coaches are prescription; the author's own principle says prescription must earn its place by costing less than it buys. At 50% it costs up to ten minutes of possibly-correct work. That's the whole argument, and everything below follows from it.
+
+---
+
+## Q1. Which half does the work? The advice — and it is a cage, not a shackle
+
+**The advice does the work. The information is near-inert alone.**
+
+Three reasons:
+
+1. **The information has no action attached.** "~10m elapsed, ~10m left" is a fact the model must still *interpret*. Models are bad at converting bare time facts into pacing decisions — that's why the note was added. So on its own the clock half is weak medicine.
+2. **The advice supplies a terminal action.** "Wrap up and return your JSON Fact now" names a concrete next tool-free move at the exact moment the model's success estimate is at maximum variance (minute 10 is the valley of despair: too early to know if the approach works, too late to feel fresh). You have handed a model with poor uncertainty calibration an authoritative-sounding resolution to that ambiguity. It will take it.
+3. **The advice is delivered with tool-output authority.** It rides inside a bash result — the environment speaking — not the system prompt. Recency plus source credibility. That's why it dominates.
+
+**Why it's a cage, not a shackle.** A shackle constrains the *machine* (caps, watchdogs, blocks, kill switches) and leaves the decision to the model. A cage constrains the *decision*. This note is the latter: it converts an open judgement ("is this surface live?") into a binary with a recommended branch, at the moment of maximal uncertainty, and it is **one-shot and irreversible** — once fired, the frame is set for the rest of the step. It is also the *only* place in the harness where the model is told what to conclude about its own progress.
+
+**The placement claim is also weaker than stated.** The note is appended to bash results, so it fires at the first tool boundary *after* 600s — a worker that started a 500s scan at minute 9 sees it at minute 15. It does not fire at "the most uncertain moment"; it fires at an arbitrary tool boundary. You are paying the full cost of a decision-shaping intervention for the precision of a wall clock.
+
+**The decisive asymmetry:** the two failure modes are not symmetric. A **timeout** is a visible, recoverable failure — the planner sees it, retries, decomposes smaller, or raises budget. An **early wrap** is an invisible, non-recoverable failure — it yields a confident-looking fact that may prune a live branch, and the planner has no signal that it was cut short. The note trades a recoverable failure for an unrecoverable one. That alone settles it.
+
+---
+
+## Q2. Options
+
+| | Verdict |
+|---|---|
+| **(a) Remove entirely** | **No.** Restores the grinding pathology and wastes the clock's real value. |
+| **(b) Information-only** | **Yes — this is the core of the fix.** But insufficient alone (see below). |
+| **(c) Move the full note to 70–75%** | **No — dominated.** Late enough to truncate is late enough to duplicate the near-deadline warn; early enough to be distinct still cuts 5+ minutes of live work. It also puts a "you're running out" frame right where the model is most likely to be *close*. |
+| **(d) Reword the advice** | **No.** "If no live signal" *is* the licence. Stripping "now" leaves a diagnosis the model didn't reach itself, delivered by the environment. Half-measures conserve the harm. |
+| **(e) Progress-gate on bash activity** | **No — actively harmful.** The 720s watchdog already covers hard silence. Bash-activity is a bad progress proxy in both directions: a churning scan emits output while making zero progress, and a slow silent exploit chain emits nothing while being the most valuable thing in the step. Gating on it fires the note precisely when the model is deepest. |
+
+**My recommendation — (f): "clock, not coach."** Four parts, in priority order:
+
+1. **Pre-announce the budget** in the strategy prompt. The midpoint note is traumatic only because it's a surprise. If the model knows at t=0 that it has ~20 minutes and that command caps exist, the 50% tick becomes confirmatory information instead of a shock. This is the author's own principle applied consistently — the budget is *always* exposed, not revealed once.
+2. **Midpoint = pure clock, 50%.** Keep it there. 50% is the most *useful* point for information (a course correction is still affordable); it is the most *harmful* point for advice. Split the two.
+3. **Add a 75% tick that carries actionable constraint information, not advice.** The genuinely useful thing at 75% is not "hurry" — it's "commands longer than ~5m will be cut off by the step timeout." That's information that changes which actions are *viable*, with no judgement about the surface. This also fixes a real defect: today nothing tells the model that at 3 min left a default 300s bash call cannot complete.
+4. **Make a timeout non-destructive** (see Q3). This is the structural fix that removes the *reason* the note exists.
+
+---
+
+## Q3. What guards dead-surface burns if the advice goes?
+
+Yes — but only after you fix the thing the note was really compensating for. Ranked:
+
+1. **Incremental evidence emission (the real fix).** The cost of a 20-minute burn isn't the wall clock — it's that a killed worker returns *nothing*. Have the worker append confirmed facts to a progress ledger as it confirms them, and have the step-timeout path harvest the ledger. Then a dead-surface burn costs 20 minutes and yields a legitimate negative result. Once burning a dead surface is cheap, the pressure to nudge the model off it evaporates, and abandonment becomes a **planner** decision made with data instead of a **worker** decision made under scarcity. This is where the emotional energy in this design should go.
+2. **Pre-announced budget** (Q2.1) — the model paces itself. This *is* "information replaces prescription."
+3. **Planner-side pruning/abandon rules** — the correct owner of "this surface is dead." The worker sees one question; the planner sees the campaign. Workers are structurally the worst-placed agent to decide a surface is exhausted.
+4. **The 720s no-progress watchdog** — unchanged, handles hard hangs only. Keep it out of this argument; it never was the anti-grind mechanism.
+5. **The "Adapt fast" bullet + the `not_observed` control rule** — epistemic, not temporal, and it's your best remaining defense. **Diagnose this first:** if the 10-minute wraps are producing `not_observed` rather than `inconclusive`, the bug is the control rule being skipped under time pressure, not the clock. If they're mostly `inconclusive`, the planner won't prune live branches and the damage is bounded to wasted parallelism — which is tolerable. Check the logs before changing anything else.
+
+**Is that enough?** Yes, provided (1) lands. Without (1), you are one bad scan away from re-inventing the note. Also audit task scoping: any question that *cannot* be resolved in 20 minutes is a planner bug, not a worker discipline bug — decompose it.
+
+---
+
+## Q4. Keep / adjust / drop
+
+- **Near-deadline warn (3 min) — ADJUST, split into two.** Move the *informational* half to ~25% remaining (5 min) and make it state the command ceiling. Keep a *directive* half at ~10% (2 min). Rationale: **directives belong only where obeying them costs little.** At 2 minutes left, "wrap up" costs at most 2 minutes; at 10 minutes left it costs up to 10.
+- **End-block (15s) — KEEP.** Structural, cheap, prevents orphaned commands. Reword to permit an honest incomplete answer.
+- **600s per-command cap — KEEP.** A shackle in the good sense: it bounds the machine, not the decision, and prevents one command from eating the step.
+- **300s default — KEEP the number, DISCLOSE it, and make the kill self-explaining.** The defect isn't 300s, it's that a silently truncated scan looks like an empty result. A hidden default is prescription by stealth. Tell the model the default and the ceiling up front, and have the truncation message say what happened and how to fix it.
+
+---
+
+## Q5. Final wording
+
+**Strategy prompt addition (fires at t=0, every step):**
+
+> **Budget**: a step runs ~20 minutes. Shell commands are capped at 300s by default; pass an explicit `timeout` (max 600s) for longer scans. You will see plain clock notes as time passes — they report the clock only and are not instructions. Pace yourself against the budget.
+
+**Midpoint, 50%, once — information only, no advice, no JSON mention:**
+
+> `[Time check: ~10m elapsed, ~10m of step budget remaining.]`
+
+**Three-quarter tick, ~75%, once — actionable constraint, still no advice:**
+
+> `[Time check: ~15m elapsed, ~5m remaining. Shell commands that outlast the remaining budget will be cut off by the step timeout.]`
+
+**Near-deadline, ~10% (2m), once — directive, cheap to obey:**
+
+> `[Time budget: ~2m remaining before step timeout. Consolidate now and return your final JSON object with all confirmed evidence; mark unfinished items `inconclusive` rather than guessing.]`
+
+**End-block, 15s:**
+
+> `[Step timeout imminent: no new shell commands. Return your final JSON object now with all confirmed evidence; mark unfinished items `inconclusive`.]`
+
+**Bash truncation, default cap:**
+
+> `[Command stopped at the 300s default cap (no timeout given). Re-run with an explicit timeout up to 600s if it needs to finish.]`
+
+**Bash truncation, hard cap:**
+
+> `[Command stopped at the 600s per-command cap. Re-scope into shorter commands.]`
+
+---
+
+## Before you ship
+
+Run the cheap experiment that proves Q1 rather than assuming it: **advice-only** (drop the numbers, keep "if this surface shows no live signal, wrap up") vs **information-only** (the 50% line above). Log worker end-time distribution and the `not_observed` : `inconclusive` ratio per arm. Prediction: advice-only reproduces the early wrap at ~10m; information-only does not, and does not regress dead-surface burns once the ledger from Q3.1 is in place. If information-only *does* regress the burn rate, the answer is still not to re-add the advice — it's that the ledger isn't harvesting, and that's a fixable bug rather than a permanent licence to think for the model.

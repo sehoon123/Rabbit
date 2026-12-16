@@ -1,0 +1,22 @@
+1. **SHIP — Edit 1.** Clear distinction between missing evidence and counterevidence; no refinement needed.
+
+2. **REJECT as written — Edit 2.** “Every negative or benign claim … must name the tested conditions that failed” unnecessarily assumes benign conclusions come from failed probes. Replace the first sentence with: **“Match prose certainty to tested evidence: ground negative or benign conclusions in the observations and tested scope that warrant them.”** Keep the interruption/Step-constraint warning.
+
+3. **SHIP — Edit 3.** Refine “under the Step’s own methods” to **“from evidence the Step can obtain”**—clearer, without suggesting the planner should prescribe methods. Keep the parenthetical.
+
+4. **REJECT as written — Edit 4.** “Prose never upgrades `test_result`” risks reinstating the field-authority rule you deliberately removed. Keep “an `inconclusive` label alone rules out nothing,” then replace the final sentence with: **“Base closure on the reported observations and their tested scope, not the label or prose confidence.”**
+
+### Minimality
+
+**No—not strictly minimal.** The edits address the right locations, but there is deliberate overlap:
+
+- **Edit 1:** dedicated timeout-path protection.
+- **Edit 2:** evidence discipline when producing prose.
+- **Edit 3:** planner escape-hatch protection.
+- **Edit 4:** consumer-side defense in depth, overlapping the existing **“Cover honestly”** rule.
+
+I would keep all four **with the refinements above**, but would not claim that dropping Edit 4 necessarily reopens an otherwise unguarded failure mode. Nor can prompt wording guarantee these failures disappear.
+
+### Residual cage-risk
+
+**Yes, in the submitted wording:** Edit 2’s failed-test template and Edit 4’s potential label veto. Also, **“live lead” should mean unresolved—not mandatory future investigation**. With those readings/refinements, the set steers evidentiary warrant rather than banning legitimate verdicts.

@@ -1,0 +1,111 @@
+## Q1. Diagnosis
+
+The core failure is **claim-scope inflation during summarization**: evidence answering “what is this?” became a conclusion answering “can this be exploited?” Those are different questions.
+
+Your A–C are useful, but I would distinguish them:
+
+- **A is the primary contract gap**, though not a complete exemption for prose: existing evidence rules imply honesty throughout. What is missing is an explicit requirement that **every claim, especially the headline, preserve its own evidentiary scope**.
+- **B is a trigger/amplifier**, not an established root cause. The timeout created missing evidence; the final synthesis converted that into negative evidence. Completion pressure plausibly contributed, but this failure can also happen without interruption.
+- **C is an upstream task-design defect.** An OR criterion is not inherently contradictory, but here one branch appears incompatible with permitted methods, while the other permits an unjustified inference: identification → harmlessness.
+
+The architectural vulnerability is that **downstream decisions treat prose as a disposition**, even when structured state does not support that disposition.
+
+Two distinctions should survive every handoff:
+
+1. **Completing an identification Step ≠ resolving the surface’s security relevance.**
+2. **No demonstrated impact ≠ demonstrated absence of impact.**
+
+## Q2. F1–F7
+
+| Fix | Verdict | Assessment |
+|---|---|---|
+| **F1** | **MODIFY** | Apply a claim-level evidence-scope rule to all prose, not a blacklist of negative words; preserve direct facts and valid scoped negatives, and do not imply that merely running a failed test proves a broad negative. |
+| **F2** | **MODIFY / merge into F1** | Require semantic consistency, not “no negative language anywhere”: an inconclusive overall result can contain confirmed sub-results and valid scoped negatives. |
+| **F3** | **APPLY** | Missing output is not a negative result; report the last observed state, distinguishing confirmed interruption from merely not receiving a result. |
+| **F4** | **MODIFY / merge into F1** | Constraints leave the affected question unresolved; completing the assigned Step is valid, but constraints cannot supply evidence for closing that question. |
+| **F5** | **MODIFY** | Require criteria answerable within constraints and evidence-backed closure; identification-only Steps should preserve relevant unresolved questions, not automatically create an exploitability task for every identified component. |
+| **F6** | **MODIFY** | Add the missing-result rule and a short reminder about headline scope; omit F2’s blanket prohibition on negative language. |
+| **F7** | **MODIFY; optional** | Use lexical matches as review signals at most, not rejection criteria; use deterministic enforcement only for decisions that structured state actually represents. |
+
+### Why F1 and F2 are not equivalent
+
+A scalar consistency rule is insufficient:
+
+- `inconclusive` can legitimately accompany “Identity confirmed; test X negative under conditions Y; impact unresolved.”
+- `supported` can mean “identification succeeded,” while “therefore harmless” remains unsupported.
+
+The invariant is therefore **claim ↔ evidence consistency**, not merely **headline ↔ status-word consistency**.
+
+### Avoiding over-hedging and method creep
+
+Require uncertainty **only where uncertainty exists**:
+
+> “Identity confirmed. No effect observed under tested conditions X with control Y. Broader impact untested.”
+
+That is actionable, not evasive.
+
+These are evidence and handoff rules, not method prescriptions. The method-creep risk appears when F4/F5 require an exploitability follow-up for every identification. Preserve relevant unresolved questions; let the planner decide their priority.
+
+## Q3. Prompts versus deterministic enforcement
+
+**For the minimal change set: strengthen the prompts; do not add a rejecting regex validator.**
+
+“State over prose” applies to **decisions represented in state**, not to every semantic claim inside a string.
+
+Here, the structured fields correctly represented an inconclusive result. They did **not** represent the scope of every conclusion in the description. A deterministic validator cannot reliably recover that scope from keyword matching:
+
+- “Not exploitable” might be an unsupported verdict, a quotation, or a narrowly scoped conclusion.
+- “Patched” might be a directly observed package state without establishing that the whole service is safe.
+- An unsupported closure can avoid every listed word: “Nothing further to pursue here.”
+
+Where an explicit negative-closure transition exists, it is reasonable to prevent `inconclusive` or `execution_error` **alone** from authorizing it. That must not prevent completion of an identification Step or erase confirmed sub-results. Similarly, `not_observed` supports only its tested scope.
+
+But in the supplied design, “closing the surface” is largely a narrative inference. Without representing that disposition and its evidentiary scope, F7 cannot make it deterministic. Do not claim that a prose-pattern check enforces something the schema does not express.
+
+**Minimal recommendation:** fix claim-scoped synthesis and task criteria now. Treat any later F7 check as diagnostic unless it validates an actual structured invariant.
+
+## Q4. Minimal final change set
+
+Three edits, ranked by expected value. No schema changes or new machinery.
+
+### 1. `execute.md` — add one output-contract bullet
+
+Place under **Output Format**, after the paragraph describing what belongs in `description`:
+
+> - **Keep conclusions evidence-scoped**: every claim in `description`, including its first line, must preserve its evidence and uncertainty consistently with `test_result`. State confirmed facts directly; a valid negative rules out only the tested conditions. Constraints, missing results, service identity, or absent findings do not establish a broader negative—record the unresolved question as untested/inconclusive rather than closing it.
+
+This consolidates F1, the useful part of F2, and F4. It applies beyond timeouts and beyond security-specific terminology.
+
+### 2. `decide.md` — amend the existing Step-writing bullet
+
+Within **Write boundary-scoped, autonomous Steps**, replace:
+
+> a success criterion decidable either way
+
+with:
+
+> a success criterion answerable within the Step's constraints
+
+Then append to that same bullet:
+
+> Completing a Step is not the same as ruling out its surface: require evidence for any negative closure, and preserve relevant unresolved questions when identification or constraints leave them untested.
+
+This repairs the task contract without mandating methods or requiring every identification to become an exploitation campaign.
+
+### 3. `tasks/execute.py` — append to the time-limit wrap-up prompt
+
+Insert immediately before `{JSON schema}`:
+
+```text
+A missing tool result is not a negative result. Report the last observed state without assuming the operation failed or stopped; retain any directly observed partial evidence. Keep description, including its first line, scoped to that evidence and explicitly mark unanswered questions untested/inconclusive.
+```
+
+This distinguishes **no returned result** from **confirmed failure**, without discarding valid partial evidence or inventing execution state.
+
+### What I would not add
+
+- No separate F2 bullet: redundant after the claim-scope rule, and harmful in its proposed absolute form.
+- No mandatory “live lead” for every identified component: unresolved does not mean high-priority.
+- No blocking F7 regex: it introduces false positives, misses paraphrases, and can jeopardize evidence salvage at exactly the worst moment.
+
+I would leave the motivational introduction unchanged initially. Its absolutist wording is imperfect, but these three edits directly repair the evidence contract without accumulating compensating instructions.

@@ -1,0 +1,119 @@
+## Verdict up front
+
+The number 8 is the ceiling, not the average binder. Your pipeline is a **pull-based, edge-triggered refill driven by a slow serialized producer with no backlog**. Even at cap 12 it would sawtooth below 12 for the same reason it sawtooths below 8 today. Fix the pipeline shape (backlog + low-watermark + dedicated decide lane), *then* raise the number. Doing S1 first buys you roughly nothing and risks starving decide.
+
+---
+
+## Q1 — Ranking
+
+| Rank | Candidate | Verdict | Confidence |
+|---|---|---|---|
+| 1 | **D2 refill gating** | Primary. Explains the *average* shortfall and the valleys. | High |
+| 2 | **D1 cap 8** | Real ceiling, proven only at the peak; not the average binder. | High (as ceiling), Low (as primary) |
+| 3 | **D5 proposal variance** (incl. the "of 8" capacity report) | Real, quantitative, and *contaminates the D1 evidence*. | High |
+| 4 | **D3 max_steps 8** | Burst cap only; self-heals once refill is level-triggered. | Medium |
+| 5 | **D4 worker contention** | Latent today (8-cap leaves ≥4 free), becomes #1 the day you ship S1. | High (as risk) |
+| — | **D6 (missing): actionable-frontier width** | Cannot be ruled out from your data; it is the tiebreaker for D1 vs D2. | — |
+
+**Is peak==8 in three projects sufficient to name D1 primary? No — and it's methodologically confounded.** The hard cap and the number you *report to the model* are the same integer (8). The model can never request a 9th step, so peak==8 is **true by construction**: you cannot distinguish "cap bound" from "self-limited by the capacity line I showed it." To break the confound, either (a) log the raw pre-clamp step count the decide requested, or (b) temporarily report `total = 12` while leaving the cap at 8 and see whether requests exceed 8. Cheapest experiment in the whole set; run it before spending a commit.
+
+Peak-pinning also only describes the top of the distribution. What decides D1-vs-D2 is **time-at-cap vs time-below-cap** (occupancy histogram) and **refill latency** = completion → next step claimed.
+
+**What explains the "2 concurrent" valleys.** A sawtooth, three overlapping causes:
+
+1. **No backlog.** Refill only starts when the queue is empty; nothing is pre-staged, so the LLM's 2–4 min latency is *inside* the dispatch critical path on every cycle. Slope of the drain ≈ (decide latency)/(step duration); floor ≈ proposal variance.
+2. **`pending` double-counts.** `idle = project_limit - occupied - pending` — if any claimed step appears in both `occupied` and `pending`, the decide sees less capacity than exists and proposes fewer steps than the pool could hold. Also silently caps the model below 8.
+3. **Serialized decide + bursty completion.** One decide per project, 155–219s median, p90 355–475s. Steps launched as a batch finish staggered; the pool decays monotonically between refills. 137 executes / **81 decides** (0.59 decides per execute) is already *a lot* of decide overhead — top-up as currently framed would make that ratio worse, not better.
+
+**D6 — the candidate you're missing.** If the graph's *actionable frontier* is only 3–5 wide (dependency chains), no capacity change helps: peak 8 would be the rare wide moment and the valleys are correct behaviour. Test: per decide, count proposed steps **and** simultaneously dispatchable (unclaimed, dependency-satisfied) steps. If proposals are repeatedly 1–3, the binder is frontier width, and the fix is prompt/structure ("propose independent parallel branches, N breadth-first probes") — not the pool.
+
+---
+
+## Q2 — Solutions
+
+- **S1 raise cap 8→12** — **MODIFY.** Correct end state, wrong first move. Ship only *after* S4 and a per-target limiter; alone it starves decide (D4) and rounds still cap at 8.
+- **S2 max_steps 8→12** — **MODIFY.** Go to **16**, and reframe the instruction as "fill to capacity + buffer," not "fill to 12." Exactly 12 = zero slack = the LLM is still in the critical path.
+- **S3 top-up on `idle>0 && sig changed`** — **MODIFY.** Right direction, wrong predicate. `idle>0` is a hair-trigger: it fires on every single completion while a decide is in flight. Use `queue < LOW_WATER` + in-flight guard + cooldown + **low-yield backoff** (see Q3). Also index on *queue depth*, not idle.
+- **S4 dedicated decide worker** — **APPLY.** Prerequisite for everything else, config-only, highest value/effort. Use a **13th** worker so you keep 12 executes (with 12 total + one decide-only you silently drop to 11 executes). If more than one project runs concurrently, use **two** decide-only workers — decides are one-per-project, so a single decide slot serializes across projects.
+- **S5 lower the 900s starvation timer** — **REJECT.** It's a backstop, and lowering it converts it into a periodic decide *regardless of need* — pure churn. With a low-watermark you'll stop relying on it. Instead lower the **cooldown 600 → 60** (with backoff).
+- **S6 "propose enough to use idle capacity"** — **MODIFY.** Don't reject the principle; split it: keep *"ceiling, not quota"* for **coverage breadth**, add *"maintain a backlog of ≥ LOW_WATER queued steps so the dispatcher never waits on you"* as a **reliability** instruction. These are different duties. The real fix is the capacity report (tell it 12, show it queue depth), not exhortation.
+- **S7 decide doesn't consume `max_running` / multiple concurrent decides** — **MODIFY (split).** APPLY the dispatch-side dedicated slot (the code version of S4 — strictly better, no worker headcount cost). REJECT multiple concurrent decides per project: merge/duplicate-step churn is exactly the historical pathology, and decide latency is not your binding constraint once you carry a backlog.
+
+**Better additions:**
+- **B1 Step backlog buffer** (core fix, below).
+- **B2 Two-tier decide.** Routine top-up refills are mostly "instantiate more of the existing plan" — send those to a fast cheap model (seconds, not 3 min). Keep the expensive high-thinking planner for `no active steps`, breakthrough, and starvation. This attacks the 2–4 min latency directly without any concurrency risk.
+- **B3 Per-target semaphore + rate limit at dispatch** (Q4).
+- **B4 Claim-time dedupe** on `hash(target, action, params)` — higher concurrency amplifies racing duplicates.
+- **B5 Fix the capacity report**: `total = 12`; `idle = capacity - running - queue` with `running`/`queue`/`pending` **disjoint**; report `queue` explicitly.
+- **B6 Instrumentation**: occupancy time series, refill latency, decide yield, duplicate rate. Without these you cannot tell whether S1 did anything.
+
+---
+
+## Q3 — Refill policy that won't re-open the loop
+
+**Why the old loop happened (principled version):** the trigger was an *edge* — "graph unchanged" — that **deciding does not falsify**. Decide returns 0 steps, predicate still true, refire. Any top-up built on "idle > 0" inherits that bug.
+
+**The correct shape:** the trigger must be a **level that the decide consumes** (queue rises toward water) *plus* a **backoff for decides that fail to raise the level**. The signature-changed gate is a *proxy* for that, and a bad one: it also blocks legitimate top-ups (more instances of the same plan on an unchanged graph is exactly what you want). Replace it, don't extend it.
+
+**Ship this:**
+
+```
+per project: last_decide_at, decide_in_flight, low_yield_streak, effective_cooldown=60s
+
+capacity_exec = min(max_workers, max_project_workers)        # 12
+running       = count(claimed ∧ running)
+queue         = count(open ∧ unclaimed ∧ dependency_satisfied)
+LOW           = max(3, ceil(0.25 * capacity_exec))           # 3
+BUFFER        = 4                                            # proposal target = 12+4
+
+needs_decide =
+     !decide_in_flight
+  && now - last_decide_at >= effective_cooldown
+  && (  running + queue == 0          // (a) idle graph, keep
+     || breakthrough                  // (c) keep
+     || queue < LOW                   // NEW level-triggered top-up (no sig gate)
+     || starvation(900s)              // (d) backstop, keep
+     )
+
+on_decide_complete(added):
+  if   added < LOW: low_yield_streak++
+       effective_cooldown = min(900s, 60s * 2^low_yield_streak)
+  else: low_yield_streak = 0; effective_cooldown = 60s
+```
+
+**Proposal target shown to the decide:**
+`propose = max(LOW, capacity_exec + BUFFER - (running + queue))` → at 8 running / 0 queued: **propose 8**; at 4 running / 1 queued: **propose 11**. Tell it `total = 12`.
+
+Three properties that make this loop-safe: (i) a decide that yields nothing **self-disables exponentially** (60→120→240→480→900); (ii) `decide_in_flight` prevents stacking during the 2–4 min call; (iii) the trigger is consumed by success, so a healthy decide *silences* the predicate instead of re-arming it.
+
+---
+
+## Q4 — Target health
+
+**The prompt rule is necessary but not sufficient, and at 12 it is not enough.** It is a *goodwill* constraint; nothing in the dispatcher bounds fan-out, and an LLM under "maximum freedom, light shackles" will happily launch 12 ffuf/nmap/hydra runs at one VM. HTB-class boxes are small; concurrency there doesn't just risk the box — it produces **false negatives** (crashed/rate-limited service looks like "no vuln") and burns your 81-decide budget on garbage facts.
+
+Enforce at dispatch, not in prose:
+1. **Per-target semaphore**, e.g. `max 4–6 concurrent step-executions per host/port-set`. Note that a project usually spans *one* box, so "12 workers" is effectively "12 against one host" — this is the actual risk, and only a dispatcher-level limiter can act on it.
+2. **Per-host token bucket** (RPS cap) for scanning-class actions.
+3. **Health signal → dynamic backoff**: track connection resets / timeouts / 5xx per host; on a spike, halve that host's semaphore and emit a `target_degraded` fact (which is also a legitimate decide trigger).
+4. Keep the prompt rule as defence in depth.
+
+---
+
+## Q5 — Minimal recommended change set (by expected value)
+
+| # | Change | Type | Value |
+|---|---|---|---|
+| 1 | **Backlog + low-watermark refill** exactly as in Q3; `max_steps: 8 → 16`; proposal target = `capacity + 4` | code + config | ★★★★★ removes the LLM from the dispatch critical path; fixes the valleys, not just the peak |
+| 2 | **Dedicated decide lane**: 13 workers — 12 × `task_types:[execute]`, 1–2 × `task_types:[decide]`; `max_workers: 13` | config | ★★★★★ prerequisite for #3; kills latent D4 |
+| 3 | **`max_project_workers: 8 → 12`** | config | ★★★★ the ceiling you thought you had — only meaningful after #1–#2 |
+| 4 | **Capacity report fix**: `total = 12`, `idle = capacity − running − queue`, `running`/`queue`/`pending` disjoint, show `queue` | code | ★★★★ removes the "of 8" blind spot and the `pending` double-count |
+| 5 | **Per-target semaphore (4–6) + RPS bucket + health backoff** | code | ★★★★ required for #3 to be safe |
+| 6 | **Two-tier decide**: fast model for `queue < LOW` top-ups; planner for idle-graph/breakthrough/starvation | code | ★★★ attacks the 155–219s median directly |
+| 7 | **Claim-time dedupe** `hash(target, action, params)` | code | ★★ duplicate/race guard at higher concurrency |
+| 8 | `cooldown 600 → 60` with backoff; **leave** starvation at 900s | config | ★★ |
+| 9 | Step timeout tiering: recon/verify 300–600s, exploit 1200s | config | ★★ stops one 20-min straggler holding a slot |
+
+**Do not do first:** S1 alone, S5, S6-as-quota, concurrent decides per project.
+
+**Before you commit #3, run the two cheap measurements:** occupancy histogram (time-at-cap) and per-decide `proposed` vs `dispatchable` counts. If proposals are repeatedly 1–3 with a narrow frontier, you have D6 and the whole capacity program is misdirected — the fix becomes "propose independent parallel branches" in the planner prompt, which is the *one* place S6 is right.

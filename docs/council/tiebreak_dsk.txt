@@ -1,0 +1,19 @@
+## Verdicts
+
+| Item | Vote | Reason |
+|---|---|---|
+| **R1** | **REJECT** | Sentence 2 is the only place the chain-vs-handoff tension is resolved in one breath; Guideline 1 and the Handoff bullet sit apart and read as competing absolutes without it. |
+| **R2** | **REJECT** (as worded) | "Unless live evidence warrants revalidation" is an undefined escape hatch a hurried worker will read as "re-run nmap"; the real staleness case needs a concrete trigger, not a softer absolute. |
+| **R3** | **REJECT** | The capacity clause governs *our* parallelism budget and execution channels (tunnels/proxies) preventively; "Protect target health" is reactive and keyed to target symptoms—different binding times, no overlap. |
+| **R4** | **APPLY (A)**, conditional | 0 uses in 95 steps: retire the example clause; keep it only if the decision context can actually surface open sub-goals (otherwise the capability becomes unreachable, not merely silent). |
+| **R5** | **REJECT** | Drafting defect: "hold completion while *any* unresolved in-flight Steps remain" contradicts `complete`'s own cancel-in-flight semantics and would block completion indefinitely; loses "alternate-boundary" specificity too. |
+| **R6** | **APPLY** | Two words, and "every" actively counter-signals Guideline 1; "each weakness you pursue" makes the intro agree with the fence. |
+| **R7** | **REJECT** | Zero gain, cosmetic churn; "tools" is the category head of the list, not a redundant item. |
+
+## Net recommended change set (ranked)
+
+1. **R6 — "every weakness" → "each weakness you pursue."** Only change with a real behavioral payoff. Accept as-is.
+2. **R4-A — delete the `sub_goals` clause from the Output Format example.** Accept, gated on confirming nothing in the graph context references open sub-goals; if it does, fall back to C.
+3. *(Optional, not as proposed)* **R2-lite** — replace the absolute with a trigger, not a permission: *"Re-acquire only when live evidence (auth failure, reset/timeout, changed banner) shows the asset state moved."* Same length, no escape hatch. Ship only if you've actually seen a worker strand on a reset lab; otherwise leave "Never" alone.
+
+**Net: 1 certain edit, 1 conditional deletion, 1 optional rewrite; four clean rejects.** The prompt's density is currently load-bearing in exactly the places R1, R3, and R5 wanted to cut—that's the signal worth recording for the next review round.

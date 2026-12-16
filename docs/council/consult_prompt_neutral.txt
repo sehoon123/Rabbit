@@ -1,0 +1,17 @@
+I'm designing the planning prompt for an autonomous IT infrastructure characterization agent used in isolated lab environments (self-hosted training setups). This is a prompt-engineering design question about how a planner LLM allocates its next investigation steps.
+
+The planner (an LLM) inspects a project knowledge graph (recorded observations, completed steps, goals) and proposes the next bounded investigation steps (up to 8 in parallel), balancing depth-first chains with concurrent breadth.
+
+Observed failure mode: in one lab exercise, the agents had characterized a web application on a host and captured the host's full listening-port listing, but never followed up on an unidentified high TCP port that belonged to another deployed service's internal component — which was in fact the intended next step of the exercise. Instead the planner kept re-proposing variations of already-tried hypotheses against well-known surfaces, wasting hours.
+
+My hypothesis: the planner lacks an explicit "understand the deployed services first" heuristic. In any domain (web apps, mobile, network services, directory services, binary analysis), an analyst must understand what a service is and how it works (version, architecture, internal interfaces, adjacent processes) before judging where its problems might lie.
+
+Proposal: add ONE concise sentence to the planner prompt's strategy section, e.g.:
+"Before judging where problems lie, ensure every deployed service/technology is actually understood (version, architecture, internal interfaces); unidentified surfaces such as unknown listening ports or processes deserve a bounded characterization step before being dismissed."
+
+Questions:
+1. Is this a good idea? Critique it. What new failure modes could it introduce (redundant discovery loops, wasted step budget, conflicting with depth-first strategy)?
+2. Propose the best concise wording (one or two sentences max — it must fit a dense strategy bullet list that already has bullets like "Depth first, with concurrent breadth" and "Treat worker capacity as a ceiling, not a quota").
+3. Is a prompt sentence the right mechanism, or is there a better design (e.g., tracking a per-service "characterized" state in the graph so the planner sees which surfaces are still unexplained)?
+
+Be concrete and critical. Answer in English.

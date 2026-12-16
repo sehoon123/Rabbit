@@ -1,0 +1,56 @@
+## 1. Per-edit verdicts
+
+**EDIT 1 — SHIP** (needed: it's the only instruction on the time-limit path, and it lands last, so it overrides the general execute.md guidance).
+
+**EDIT 2 — SHIP** (write-site fix; the warrant clause is exactly "shackle the warrant, not the verdict").
+
+**EDIT 3 — SHIP** (kills the "identify as benign → close" escape hatch at its source, without dictating any method).
+
+**EDIT 4 — SHIP** (read-site counterpart; a planner that only sees `description` needs this rule to exist on the decide side).
+
+All four are SHIP. Micro-refinements below are optional and loosen/clarify rather than constrain.
+
+---
+
+## 2. Micro-refinements (clarity only)
+
+**Edit 1** — the current tail quietly bans `not_observed` on the wrap-up path, so a genuine controlled negative gets flattened to `inconclusive`. Restore the existing execute.md rule instead of adding a new one:
+
+> 'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed; otherwise use "inconclusive"—or `not_observed` only where a known-good control showed the probe could have detected it—and state what remains undetermined. An interrupted call or a missing result is not, by itself, evidence against a hypothesis:'
+
+**Edit 2** — "the tested conditions that failed" reads ambiguously for benign claims (a scoped negative names the conditions *tested*, not necessarily ones that "failed" in any other sense). Swap to:
+
+> "must name the conditions it actually tested—scoped negatives are strong, reusable results…"
+
+This also keeps you clear of the mandated-phrase pattern you cut last round.
+
+**Edit 3** — parenthetical reads better as a noun phrase:
+
+> "(it describes what the Fact will contain, not a claim that the surface is closed)"
+
+**Edit 4** — "closes nothing" → "closes no question." Same force, less absolute-sounding, and it names *what* is being closed (a question), which is the precise thing.
+
+---
+
+## 3. Is the set minimal?
+
+Yes. Each edit is the only instance of its fix on its own path, so none is removable:
+
+- **Drop Edit 1 → (iii) reopens.** The wrap-up sentence sits after the guidelines in the prompt and is what the model actually reads at cutoff. Edit 2's bullet alone won't survive that recency.
+- **Drop Edit 2 → (i) reopens at the write site.** No other execute.md line ties prose certainty to named tested conditions.
+- **Drop Edit 3 → (ii) reopens.** Nothing else stops a planner writing a success criterion that *is* a closure assertion.
+- **Drop Edit 4 → (i) reopens at the read site.** Decide may see only `description`; Edit 2 is invisible to it.
+
+Edits 2 and 4 overlap in *content* but not in *surface* — different prompts, different readers. Not mergeable. Edits 3 and 4 are both in decide.md but act on different stages (authoring a Step vs. reading a Fact). No further trimming available without reopening a failure mode.
+
+---
+
+## 4. Residual cage-risk — plainly
+
+- **Real, and it's Edit 1 as drafted.** "otherwise use `inconclusive`" forces a binary split and removes `not_observed` from the wrap-up path entirely. That's under-claiming, so it fails in the safe direction — but it's still a constraint on the verdict space, which is the one thing your principle says not to touch. The refinement above fixes it by *citing* the existing control rule rather than inventing a new one.
+- **Mild, Edit 2.** "must name the tested conditions" is the one place that could be read as a mandated phrasing template. It isn't one — it constrains the *warrant*, not the prose form — but "names the conditions it actually tested" makes that unambiguous and keeps it from drifting back toward the phrase-mandate you cut.
+- **Not a cage, Edit 3.** The parenthetical restricts what a success criterion may *assert*, not what Execute may *do*. Execute's method space is untouched.
+- **Not a cage, Edit 4.** "Prose never upgrades `test_result`" is asymmetric — it forbids prose from *adding* closure, and says nothing about prose *removing* it. A Fact can still be `supported` with hedged prose, or `inconclusive` with a scoped negative written out. That asymmetry is why it's not a revival of "trust the fields."
+- **One thing to watch, not to fix:** Edits 2 and 4 together mean an unscoped definitive is now suspect on both sides. If a Step legitimately tested broadly (e.g., a full-port sweep with a control), its author must still name the conditions — mildly more writing, zero loss of freedom. Acceptable.
+
+Ship all four with the Edit 1 refinement; the rest are optional polish.

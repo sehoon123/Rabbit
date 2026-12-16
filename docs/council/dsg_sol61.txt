@@ -1,0 +1,110 @@
+## Verdict
+
+**Ship a simplified, corrected version—not the phases exactly as written.** The core fix is **a reserved planning lane plus a real execution backlog**. More workers and faster polling alone will not remove the sawtooth.
+
+## Q1. Phasing
+
+I would merge the admission/accounting corrections into the first implementation release:
+
+1. **Measure and verify invariants.** Collect occupancy, decide latency, completion burstiness, and proposed → accepted → dependency-ready counts. Inspect admission accounting and task-state overlap.
+   - “Returned 0–2 proposals” is **low output, not necessarily a no-op**. Two proposals may completely satisfy a two-step deficit.
+   - Separate empty refills from useful planning changes such as abandoning invalid work.
+
+2. **Ship the complete refill mechanism at the existing execution cap of eight.** Dedicated decide worker, corrected admission semantics, backlog, V1 refill, capacity reporting, atomic dedup, and minimal dispatch revalidation. Tune cooldown/backoff here.
+   - The dedicated worker is not a reliable config-only fix until project admission is verified.
+   - `tasks.decide.max_steps: 16` should be validated against actual truncation; a larger budget is not itself a throughput fix.
+
+3. **Raise execution concurrency incrementally: 8 → 10 → 12.** Require better useful-work throughput without excessive target latency, failures, or duplicate work—not just higher occupancy.
+
+4. **Stop unless measurements justify more machinery.** Defer model tiering and generalized per-host scheduling.
+
+This is fewer conceptual releases and avoids evaluating a “dedicated” decide lane that remains blocked by admission.
+
+## Q2. Decisions A–G
+
+| Decision | Choice and reasoning |
+|---|---|
+| **A — Refill predicate** | **V1**, with a positive supply-deficit guard and end-of-decide cooldown/backoff: it avoids signature-induced missed refills without introducing meaningful-revision bookkeeping. |
+| **B — Decide lane** | **The 13th, decide-only config worker**, with project execution limits explicitly excluding decide tasks; do not introduce a general `max_running` exemption that silently oversubscribes arbitrary workers. |
+| **C — Backlog staleness** | **Dispatch-time revalidation**, limited to deterministic preconditions; planner pruning remains available but must not be required for scheduler correctness. |
+| **D — Buffer sizing** | **Measurement-informed static thresholds**, sized for completion bursts during planning latency—not permanently hardcoded 4/3 and not a runtime adaptive controller. |
+| **E — Capacity report** | **Separate execution occupancy from queued coverage**; `capacity − running − queue` is uncovered capacity, not worker idleness. |
+| **F — Pending overlap** | **Unverified without `_worker_capacity` and its callers**; establish disjoint state sets and fix shared admission/accounting if violated, not merely the displayed number. |
+| **G — Tiered decide** | **Reject separate models for this rollout**; if needed later, use the same model with compact canonical state plus deltas, not recent facts alone. |
+
+### Important implementation details
+
+**A: Keep the level trigger genuinely loop-safe.**
+
+Use the proposed V1 structure, but:
+
+- Require `max(0, capacity + BUFFER − running − ready) > 0`.
+- Measure cooldown from **decide completion**.
+- Apply backoff even when the system remains drained; a persistent drain must not bypass it repeatedly.
+- Judge refill yield against the requested deficit and accepted proposals—not an absolute “≤2 proposals” threshold.
+- Ordinary claims and bookkeeping must not reset backoff.
+
+V2’s eight-minute gate preserves too much refill latency. V3 is defensible, but requires defining and maintaining a new correctness-sensitive concept—“meaningful revision”—before proving it necessary.
+
+**C: Fact existence alone is insufficient.**
+
+A fact may remain present while becoming superseded or contradicted. Check explicit prerequisites, terminal/abandoned status, authorization scope, and conflicting live work. Do not attempt to determine whether the hypothesis will succeed; that remains model territory.
+
+**D: Four queued steps cover average consumption, not necessarily a cohort.**
+
+At 12 workers and 20-minute steps, average consumption during a three-minute decide is only **1.8 steps**. But if 12 steps conclude together, a four-step backlog leaves eight slots uncovered.
+
+Use Phase-0 completion traces to estimate an upper-tail count of completions during a planning-latency window. Set the low-watermark to provide that runway, and the target buffer somewhat higher for hysteresis. Revisit manually after rollout; no adaptive controller is needed initially.
+
+**E: Report these distinct quantities.**
+
+- **Execution ceiling:** task-eligible capacity, constrained by project and global limits.
+- **Leased/running executions:** including claimed-but-not-started work.
+- **Ready backlog:** unclaimed, dependency-ready steps.
+- **Blocked/deferred backlog:** separately, preferably by reason.
+- **Free execution slots:** `max(0, ceiling − leased/running)`.
+- **Requested additional supply:** `max(0, ceiling + buffer − leased/running − ready)`.
+
+The planner receives a **timestamped start snapshot**. Commit-time accounting cannot retroactively improve that prompt; it must instead reconcile accepted proposals safely. Do not discard valid backlog merely because execution slots filled during planning.
+
+**F: Test the invariant explicitly.**
+
+At minimum, test claimed-but-not-started steps, pending-but-capacity-blocked steps, concurrent claims, and expired/retried leases. A step must not count as both leased execution and ready backlog. Whether the current implementation violates this cannot be established from the description.
+
+## Q3. New interaction risks
+
+1. **Backlog + dedup can create a false frontier shortage.**  
+   Overbroad dedup may reject legitimate alternative hypotheses or retries, causing repeated low-yield decides. Dedup should distinguish equivalent live work from historically attempted work; legitimate retries need explicit identity.
+
+2. **A larger backlog can mask a resource bottleneck.**  
+   Twelve queued steps all waiting for the same host limit are not twelve immediately usable tasks. Conversely, repeatedly asking the planner for more work cannot repair that bottleneck. Expose blocking reasons, and acquire execution resources before occupying a worker where practical.
+
+3. **Planning overlaps execution by design.**  
+   Facts and step states can change during the three-minute decide. Proposal insertion, dedup, and state updates need atomic reconciliation; dispatch revalidation handles subsequent changes.
+
+4. **The dedicated planner is globally serialized across projects.**  
+   One decide-only worker is appropriate for the usual single-project case. With multiple projects, it needs fair scheduling; it is not a reserved planner per project.
+
+5. **Higher occupancy can reduce actual throughput.**  
+   More simultaneous heavy work may overload the single lab box, lengthen every task, and produce timeout-driven planner churn. Validate useful completions per unit time, not worker utilization alone.
+
+## Q4. What I would cut
+
+For one project against one box:
+
+- Revision-versioning machinery.
+- Separate fast/deep planner models.
+- Runtime adaptive buffer control.
+- Elaborate “nearing completion” predictions in planner prompts.
+- Generalized per-host semaphore infrastructure; initially use the execution cap and a lightweight target-health/rate guard.
+- Any mandatory planner-driven queue-cleanup round.
+
+**Keep** deterministic dispatch checks, atomic dedup, explicit accounting, and a reserved planning lane. Those are small shackles on machinery, not restrictions on model exploration.
+
+## Q5. Final answer
+
+**Yes—with the changes above.**
+
+The single highest-risk assumption is **that a sufficiently wide actionable frontier exists to sustain 8–12 executions plus a useful backlog**.
+
+Validate the supply rate of **distinct, accepted, dependency-ready work**, not raw proposal count. If that frontier is narrow, this design will make the scheduler more efficient—but raising concurrency will mostly generate redundant work or move the idle time elsewhere.

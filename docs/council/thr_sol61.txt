@@ -1,0 +1,265 @@
+## Bottom line
+
+**D1 explains the ceiling; D2 explains much of the underutilization.** Raising the cap alone will not keep the pool full.
+
+The right design is: **reserve planning capacity, maintain a small runnable-work buffer, and replan only on meaningful new input or a tightly bounded recovery attempt.** Do not replace the existing gate with “idle worker ⇒ decide.”
+
+## Q1. Rank the constraints
+
+| Rank | Diagnosis | Assessment |
+|---|---|---|
+| 1 | **D1: project cap = 8** | Proven binding ceiling. The configuration establishes it; repeatedly reaching exactly eight confirms projects sometimes saturate it. |
+| 2 | **D2: refill latency and gating** | Strong explanation for valleys. There is little/no queued work to cover a multi-minute planning call, and planning cannot use intermediate progress that workers never publish. |
+| 3 | **D5: small proposal batches** | Plausible and directly observed at least once. An initial one-step plan leaves most capacity unused until another qualifying event. |
+| 4 | **D3: eight proposals per round** | Not an independent obstacle to filling the **current eight-slot cap**. Becomes important after raising capacity, particularly if you want a ready-work buffer. |
+| 5 | **D4: decide/execute contention** | Mostly latent for a single project capped at eight on twelve otherwise available workers. Becomes real after raising the cap, or when other projects occupy the spare workers. |
+
+### Is peak == 8 enough?
+
+**Together with the known configuration, yes: D1 is the primary explanation for “why never twelve?”** It is not enough to conclude D1 causes the largest loss of average throughput.
+
+### What explains the two-worker valleys?
+
+Several mechanisms can combine:
+
+- A batch finishes unevenly, leaving two long-running stragglers.
+- The next decide takes several minutes while additional executes finish.
+- A decide proposes only a small number of useful independent steps.
+- Dependencies or target-health constraints genuinely limit parallelism.
+
+Important correction: **the existing policy need not wait for an entire batch to finish.** With no queued dispatchable steps, the first completion that changes the graph can trigger decide while the others continue.
+
+Thus the problem is not simply “wait twenty minutes, then plan.” It is **insufficient planning runway and buffered work**.
+
+Also, the latency tail matters: p90 is approximately **6–8 minutes**, not merely the 2–4-minute median. The execute timeout is not the actual task-duration distribution.
+
+The execute/decide counts suggest weak batching—roughly 1.7–2 executes per decide—but are not direct measurements of proposals per round.
+
+## Q2. Evaluate S1–S7
+
+| Solution | Verdict |
+|---|---|
+| **S1: project cap 8→12** | **MODIFY:** raise it with reserved planning capacity; twelve shared slots do not support twelve executes **plus** a decide. |
+| **S2: max_steps 8→12** | **MODIFY:** at least twelve for the larger pool; preferably enough for execution slots **plus a bounded ready buffer**. Proposal count is not execution concurrency. |
+| **S3: idle + changed signature top-up** | **MODIFY:** use a low ready-work watermark, including while execution is full; require meaningful unconsumed input and consume it at decide start. |
+| **S4: dedicated decide worker** | **APPLY:** use eleven execute workers plus one decide worker within the existing twelve; for twelve executes plus planning, provision thirteen slots and raise all applicable shared caps. |
+| **S5: lower starvation timer** | **REJECT as the main fix:** it substitutes repeated expensive guesses for a pipeline policy. Keep a bounded watchdog, not periodic replanning on unchanged state. |
+| **S6: fill idle capacity prompt** | **MODIFY:** request enough **useful, distinct, independent** work to meet the work-buffer target; require an explanation for underfill, never invented work. |
+| **S7: separate dispatch-side planning / concurrent decides** | **SPLIT:** dedicated planning capacity is a sound longer-term design; reject concurrent per-project decides for now—the merge, duplication, and stale-plan complexity is unnecessary. |
+
+**S4 caveat:** adding a thirteenth process while leaving `max_workers: 12` does not create thirteen admissible tasks. Likewise, a shared per-project task cap can still block planning. Reserve capacity through **every admission layer**, not merely worker labels.
+
+## Q3. Exact refill policy I would ship
+
+### Plan before the queue empties
+
+Let:
+
+- `C`: effective execute capacity, excluding reserved decide capacity.
+- `R`: running executes.
+- `Q`: valid, independent, runnable, unclaimed steps.
+- `B`: desired ready-work buffer.
+- `revision`: meaningful planning-input revision.
+
+Use:
+
+```text
+supply_low = R + Q < C + B
+```
+
+Unlike `idle > 0`, this can request planning while all execute slots remain occupied.
+
+Size the buffer using:
+
+```text
+B ≈ ceil(observed completion rate × decide latency p90)
+```
+
+Use actual completion data, not the twenty-minute timeout. Start with a small bounded buffer and measure whether it covers planning latency. Queued steps must be revalidated before dispatch because later findings can invalidate them.
+
+### Define “changed” carefully
+
+`revision` should include:
+
+- New facts, capabilities, and findings.
+- Relevant execute outcomes, including failures.
+- Objective or material execution-budget changes.
+
+It must **not** advance merely because:
+
+- Decide started or finished.
+- A proposed step was inserted.
+- A step was claimed.
+- Scheduler bookkeeping changed.
+
+Otherwise, planning creates the input that triggers more planning.
+
+### Concrete condition
+
+```python
+def needs_decide(p, now):
+    if p.finished or p.paused:
+        return False
+
+    # Covers queued, leased, and running decide tasks.
+    if p.decide_inflight:
+        return False
+
+    # Admission must preserve the reserved planning slot through
+    # worker, global, and project limits.
+    if not decide_admission_available(p):
+        return False
+
+    rev = meaningful_planning_revision(p)
+
+    fresh_input = (
+        p.last_attempted_revision is None
+        or rev != p.last_attempted_revision
+    )
+
+    breakthrough = (
+        p.breakthrough_revision > p.last_attempted_breakthrough_revision
+    )
+
+    supply_low = (
+        running_executes(p) + valid_ready_steps(p)
+        < effective_execute_capacity(p) + ready_buffer(p)
+    )
+
+    # One recovery probe per unchanged revision, not a periodic loop.
+    watchdog_due = (
+        now - max(p.last_meaningful_progress_at,
+                  p.last_decide_finished_at) >= 900
+        and now - p.last_decide_started_at >= 600
+        and p.watchdog_used_revision != rev
+    )
+
+    # At most one automatic retry for an infrastructure/model-call
+    # failure, using backoff. A valid empty plan is not a failure.
+    retry_due = bounded_failed_call_retry_due(p, now)
+
+    return breakthrough or (
+        supply_low and (fresh_input or watchdog_due or retry_due)
+    )
+```
+
+### Required bookkeeping and safeguards
+
+1. **Acquire the project lease and record the input revision atomically before the call.**  
+   Consume that revision even if the planner returns no steps. Otherwise empty responses can loop.
+
+2. **Record the revision actually supplied to the model—not the current revision at completion.**  
+   Facts arriving during the call must remain eligible to trigger the next round.
+
+3. **An empty plan means “no additional work from this input.”**  
+   Do not immediately retry because capacity remains idle. Wait for new input or the single watchdog probe.
+
+4. **Deduplicate at commit, not just in the prompt.**  
+   Reject equivalent queued/running work using target, action, parameters, and relevant state/preconditions.
+
+5. **Bound accepted proposals to the supply deficit and round limit.**
+
+   ```text
+   proposal_budget = min(
+       max_steps,
+       max(0, C + B - R - Q)
+   )
+   ```
+
+   A breakthrough review may reprioritize or invalidate work even when that budget is zero.
+
+6. **Keep the dispatcher work-conserving.**  
+   Existing ready work should dispatch immediately; it should not wait for decide.
+
+### Why this avoids the old pathology
+
+A decide cannot manufacture its own triggering revision. One meaningful input supports one ordinary planning attempt; an unchanged state gets only a bounded recovery probe.
+
+**Crucially, “idle + changed” alone is a weak improvement.** If the dispatcher immediately consumes queued work, that condition may differ little from the current gate. The important improvement is planning **while runnable work still provides runway**.
+
+No policy can guarantee full utilization when only one useful independent action exists. Underfill must remain legitimate.
+
+## Q4. Target health
+
+**No: a prompt-only “Protect target health” rule is insufficient for a material concurrency increase.**
+
+Twelve workers can create far more than twelve concurrent target operations: a single scanner may launch hundreds of requests or connections.
+
+Keep the constraints lightweight, but enforce shared budgets:
+
+- **Per-target and per-service admission limits**, shared across workers.
+- **Heavy-operation tokens**; initially allow only one high-impact scan or exploit action against a target at a time.
+- Explicit scanner thread/rate limits.
+- Shared health monitoring: error rate, latency, connection failures, and service availability.
+- A circuit breaker that pauses new intrusive launches and reduces pressure when health degrades.
+
+Local analysis and low-impact work should remain parallel where possible. Worker count is a compute budget, **not** a target-load budget.
+
+Increase target-facing concurrency gradually and measure whether completed useful work rises. More workers attacking an overloaded service can reduce throughput.
+
+## Q5. Minimal recommended change set
+
+### 1. Fix the capacity mismatch without creating planner contention
+
+For the existing twelve workers, I would ship:
+
+```yaml
+max_workers: 12
+max_project_workers: 12
+
+# 11 workers:
+task_types: [execute]
+max_running: 1
+
+# 1 worker:
+task_types: [decide]
+max_running: 1
+```
+
+This gives **eleven executes plus one decide**, not twelve executes. Enforce that reservation in global/project admission too, especially across multiple projects.
+
+If twelve concurrent executes is a requirement:
+
+```text
+12 execute workers + 1 decide worker
+max_workers = 13
+max_project_workers = 13  # if both task types consume this cap
+```
+
+The capacity report must count **execute-eligible capacity**, not the decide-only worker, and show the configured/effective distinction.
+
+### 2. Add buffered, revision-gated refill
+
+Ship the condition above. For the eleven-execute configuration, a concrete starting point is:
+
+```yaml
+tasks.decide.max_steps: 16
+ready_buffer: 4             # new scheduler setting
+starvation_threshold: 900
+starvation_cooldown: 600
+unchanged_revision_probes: 1
+```
+
+The scheduler targets at most `11 + 4 = 15` running-plus-ready steps; sixteen is only the per-round proposal ceiling. Adjust the buffer using completion rate × planning p90. Four is a starting value, not a demonstrated sufficient buffer.
+
+Preserve the single-decide lease, semantic deduplication, and attempted-revision bookkeeping.
+
+### 3. Improve planner batching without imposing a quota
+
+Suggested instruction:
+
+> Propose distinct, useful, independently executable steps up to the supplied work-buffer deficit. Do not duplicate running or queued work. If fewer steps are justified, state whether the limitation is dependencies, insufficient evidence, target health, or exhausted avenues. Capacity is an opportunity, not a requirement to invent work.
+
+### 4. Reduce planning latency and measure the actual bottleneck
+
+The planning tail is long enough to remain a major throughput constraint after these changes. Test a faster model or lower reasoning budget for ordinary refills, retaining deeper planning for breakthroughs or dead ends.
+
+Record at least:
+
+- Execute-slot utilization and ready-queue depth.
+- Decide queue wait versus model latency.
+- Trigger reason and input revision.
+- Proposed, accepted, duplicate-rejected, and invalidated steps.
+- Underfill reason.
+
+**Recommendation:** reserve one planner slot and raise the project cap now; then ship buffered refill with revision consumption. Do not use shorter starvation timers or concurrent decides as substitutes for a pipeline.

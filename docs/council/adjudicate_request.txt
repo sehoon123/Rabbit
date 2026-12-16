@@ -1,0 +1,65 @@
+Final adjudication round for two strategy prompts of an autonomous multi-agent security assessment system (authorized HackTheBox-style labs only). Author's philosophy, verbatim: "elegance is in simple. Simple is the best" and "keep the prompt simple and give the agent maximum autonomy." Good bullets state WHAT must hold (boundaries, standards, information needs); bad bullets prescribe HOW or do the agent's thinking for it.
+
+Architecture: DECIDE (planner) inspects a project graph and proposes up to 8 bounded parallel steps; EXECUTE (worker) works one step and returns a structured Fact; multiple workers run in parallel against shared lab infrastructure and hand off at major boundaries so peers fan out.
+
+A separate reviewer (Claude) proposed 9 changes to the current prompts (both current files embedded at the bottom). For EACH item P1-P9, vote APPLY or REJECT with a one-line reason. Some items already have convergence from earlier rounds (noted); you may agree or dissent. Then give your net recommended set, ranked.
+
+P1. [execute] Cut the Current Step middle sentence (full cut).
+Current: "**Current Step** is your primary obligation, not an artificial fence: test its core question cleanly and note pivots or untested parts in your Fact. Finish a direct Goal path; on other live vulns, prove reusable impact and hand off at major boundaries rather than swallowing multi-stage chains into discovery. Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface."
+Proposed: delete the middle sentence ("Finish a direct Goal path; ... into discovery.").
+Rationale: the chain-vs-handoff rule is stated three times (intro sentence 2, this bullet, the Handoff bullet); the Handoff bullet owns the trigger precisely; the deleted copy carries the prescriptive gloss "rather than swallowing multi-stage chains" which makes workers second-guess a call the Handoff bullet decides cleanly.
+Prior status: an earlier round REJECTED deleting the intro's sentence (kept as the one-breath rationale), but a different reviewer previously proposed cutting this same middle sentence.
+
+P2. [decide] Evidence hierarchy — remove the re-test tail.
+Current: "...A `not_observed`/`inconclusive` Fact only rules out the exact conditions tested; re-test under different conditions when live signals warrant."
+Proposed: "...A `not_observed`/`inconclusive` Fact only rules out the exact conditions tested, not the surface itself."
+Rationale: "re-test under different conditions when live signals warrant" is the open-ended revalidation license the author already rejected elsewhere; it both prescribes action and reintroduces the rejected pattern (the planner can still propose a re-test as a Step; the prompt shouldn't encourage it). "not the surface itself" sharpens the scoped-negative.
+Prior status: one earlier reviewer flagged the same tail with the same reasoning; another earlier round rejected a similar softening on the EXECUTE side ("never re-acquire") as an escape hatch — note that P2 removes an escape hatch rather than adds one.
+
+P3. [decide] Protect target health — drop the recovery tactic.
+Current: "...stop fanning out onto it—pivot to independent surfaces or local artifacts, keeping at most one lightweight probe."
+Proposed: "...stop fanning out onto it—keep at most one lightweight probe until it recovers."
+Rationale: the boundary (stop fanning out) and the ceiling (one lightweight probe) stay; "pivot to independent surfaces or local artifacts" picks the recovery tactic for the planner — state the constraint, not the escape route.
+Prior status: one earlier reviewer proposed the same cut with the same reasoning.
+
+P4. [decide] Fold a refutability requirement into the Step-writing bullet.
+Current: "**Write boundary-scoped, autonomous Steps**: specify one hypothesis or trust/access-boundary transition, target surface, success criterion, and `from` Fact IDs—let Execute choose concrete commands."
+Proposed: "...target surface, a success criterion naming what would confirm or refute it, and `from` Fact IDs—let Execute choose concrete commands."
+Rationale: a criterion that only defines success can never return a clean negative; the surface never satisfies the coverage rule and gets re-proposed — a silent loop. Requiring confirm/refute decidable criteria is a Step-quality standard, not a method.
+Prior status: new proposal, no prior convergence either way.
+
+P5. [execute] Add a reproducibility bullet (new, after the Handoff bullet).
+Proposed: "- **Make impact reproducible**: for each finding or `acquired` asset, state the context a peer needs to re-trigger it—auth/session held, source network/host, prerequisite step."
+Rationale: the prompt's central word is "reusable" impact, but nothing operationalizes reusability for peers who start cold with only graph context; the acquired schema's 60-char scope and the verification_detail capture trigger and asset but not preconditions. The proposer itself hedged ("wouldn't fight for it") because the Fact description already asks for "peer-relevant constraints" — but those are exemplified as availability constraints (lockouts, fragile surfaces), a different information need.
+Prior status: new proposal; the description-field peer-constraints line was added in an earlier round.
+
+P6. [execute, optional] Disclose target-side mutations.
+Proposed append to the Direct evidence bullet or description guidance: "record any state you created or altered on the target—accounts, files, configs, artifacts—with exact locations, so peers' baselines stay trustworthy."
+Rationale: workers change target state (created users, planted files, altered configs) which silently corrupts the baselines that the negative-result rule depends on; "note persistent tmux/files" only covers the worker's own container.
+Prior status: one earlier reviewer proposed the same as an empowerment gap; the proposer marked it optional ("partly shadowed by existing preserve-shared-state language").
+
+P7. [decide, optional] Drop the parenthetical in the capacity bullet.
+Current: "...stacking heavy/blocking load onto one shared bottleneck or execution channel (stabilize/decouple access first or branch independent surfaces), or destructive/credential-resetting Steps..."
+Proposed: remove "(stabilize/decouple access first or branch independent surfaces)".
+Rationale: a HOW embedded in a WHAT — a recovery-tactic prescription.
+Counter: the parenthetical also carries escape-valve information (sometimes one heavy action on the bottleneck is legitimate — stabilize first); removing it makes the rule more absolute.
+
+P8. [decide] Trim "correlate live clues across earlier Facts" from Cover honestly.
+Current: "**Cover honestly**: a surface counts as covered only when a Fact confirms its Step tested the core question; correlate live clues across earlier Facts and expand to untested boundaries rather than guessing."
+Proposed: drop "correlate live clues across earlier Facts;" (keep "expand to untested boundaries rather than guessing").
+Rationale: tells the planner how to reason.
+Counter: an earlier reviewer deliberately kept this phrase as the anti-amnesia standard (use the graph, don't guess); it was part of a consensus rewrite.
+
+P9. [decide] Trim the "build on" exhortation from Leverage existing assets.
+Current: "**Leverage existing assets**: build on `# Acquired Capabilities` (cite their Fact IDs in `from`) and `# Findings`; use `read` on `artifact/<id>` paths when truncated Facts need verification."
+Proposed: "**Leverage existing assets**: cite the Fact IDs behind `# Acquired Capabilities` and `# Findings` in `from`; `read` `artifact/<id>` paths when truncated Facts need verification."
+Rationale: "build on X" is near-tautological; keep the operational requirements.
+Counter: proposer ranked it last ("pure elegance, lowest behavioral EV").
+
+=== CURRENT decide.md ===
+{DECIDE_MD}
+
+=== CURRENT execute.md ===
+{EXECUTE_MD}
+
+Answer in English. One vote and one line per item, then your ranked net set. Be decisive.

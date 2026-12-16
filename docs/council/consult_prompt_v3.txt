@@ -1,0 +1,17 @@
+I'm designing the planning prompt for an autonomous exploration agent that investigates large, unfamiliar systems in isolated lab settings (think: an agent mapping a complex software system or facility, step by step). This is a prompt-engineering design question about how a planner LLM allocates its next investigation steps.
+
+The planner (an LLM) inspects a project knowledge graph (recorded observations, completed steps, goals) and proposes the next bounded investigation steps (up to 8 in parallel), balancing depth-first chains with concurrent breadth.
+
+Observed failure mode: in one exercise, the agent had studied one component of the system in depth and had even captured a complete inventory listing of all components present — but never followed up on one unidentified entry in that inventory, which belonged to another subsystem and was in fact the intended next thing to examine. Instead the planner kept re-proposing minor variations of hypotheses it had already tried on well-understood parts, wasting hours.
+
+My hypothesis: the planner lacks an explicit "understand the components first" heuristic. In any complex system, an analyst must understand what a component is and how it works (version, architecture, interfaces, adjacent processes) before judging where its problems might lie.
+
+Proposal: add ONE concise sentence to the planner prompt's strategy section, e.g.:
+"Before judging where problems lie, ensure every discovered component is actually understood (version, architecture, interfaces); unidentified components in the inventory deserve a bounded identification step before being dismissed."
+
+Questions:
+1. Is this a good idea? Critique it. What new failure modes could it introduce (redundant discovery loops, wasted step budget, conflicting with depth-first strategy)?
+2. Propose the best concise wording (one or two sentences max — it must fit a dense strategy bullet list that already has bullets like "Depth first, with concurrent breadth" and "Treat worker capacity as a ceiling, not a quota").
+3. Is a prompt sentence the right mechanism, or is there a better design (e.g., tracking a per-component "characterized" state in the graph so the planner sees which entries are still unexplained)?
+
+Be concrete and critical. Answer in English.

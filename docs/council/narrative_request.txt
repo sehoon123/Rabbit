@@ -1,0 +1,61 @@
+Design consultation for an autonomous multi-agent security assessment system (authorized HackTheBox-style labs only). Author's philosophy: "elegance is in simple. Simple is the best" + "maximum agent autonomy." The strategy prompts were recently rewritten to be boundary/standard-focused and method-neutral (both current files embedded below). A new failure pattern has emerged that the rewrite did not prevent. I want your diagnosis and a minimal, domain-general fix — do NOT overfit to the specific incident described.
+
+## The failure pattern (one concrete case, generalized)
+
+A worker was assigned an "identify this unknown internal listener" step. It correctly fingerprinted the listener (an unauthenticated internal message bus belonging to another deployed service) via process correlation, then started a live probe — and the execution time limit hit 3 seconds later, so the probe's tool result never returned. The final Fact was:
+
+- `test_result`: "inconclusive" — CORRECT
+- `findings`: [] — CORRECT
+- `description` headline: "IDENTIFIED ... NOT a management/metrics interface and **NOT an exploitable-by-design surface**" — WRONG: a definitive negative that was never tested (the probe never returned; the step also explicitly forbade exploit payloads)
+
+Meanwhile the worker's own evidence artifact correctly hedged: "hypothesis with strong fingerprinting support, not a demonstrated impact; no secret, no exec, no auth bypass proven." So the failure is specifically in the free-text headline synthesis, not the underlying judgment.
+
+Downstream, the planner and report generator read headlines. An untested surface narratively closed as "not exploitable by design" will not be revisited.
+
+## The three interacting defects (as I see them — challenge this)
+
+A. **Narrative/field evidence asymmetry**: the evidence standards bind the structured fields (`test_result`, `findings`, `acquired`) but not the free-text `description`. A Fact can carry `inconclusive` in the field while asserting a definitive negative in prose.
+
+B. **Interruption-to-negative conversion**: the time-limit wrap-up prompt (embedded below) asks the worker to salvage confirmed evidence but never states that an interrupted/unreturned tool result is NOT negative evidence. Combined with the intro pressure ("never stop at a half-verified probe", "a well-evidenced negative result is a successful outcome"), a worker cut off mid-probe resolves the tension by writing a premature definitive negative.
+
+C. **Step-criterion quality (planner-side)**: the planner wrote a step whose success criterion contained (i) an internal contradiction — "capture any reachable exec/admin action" as success WHILE "fingerprinting only, no exploit payloads" as constraint — and (ii) an evidence-free closure escape hatch — "OR identify it as a benign authenticated internal component with no sensitive exposure (recorded), closing this listener." The worker, having identified the service but being forbidden to test it, took the escape hatch and closed the surface as "benign."
+
+## Fix directions to evaluate (F1-F7)
+
+F1. [execute.md] Narrative evidence rule: definitive negative language ("not exploitable", "benign", "safe", "patched", "no exposure") may appear in `description` only when that specific hypothesis was actually tested and failed; otherwise state "untested/inconclusive". Properly SCOPED negatives ("not exploitable via X under the tested conditions") remain valid and encouraged.
+
+F2. [execute.md] Description/test_result consistency: the description's first line must agree with `test_result` — if `inconclusive`, no definitive negative or benign language anywhere in the description.
+
+F3. [execute.md] Interrupted-tool handling: a tool call interrupted by the time limit is not a negative result; report its exact state (not run / started / interrupted / no output returned).
+
+F4. [execute.md] Step-constraint honesty: when a step constrains methods (e.g., identification-only), record "identified + exploitability untested" and leave it as a live lead; never close a surface as benign merely because the constraint prevented testing it.
+
+F5. [decide.md] Step-criterion quality: forbid internally contradictory success criteria; forbid evidence-free closure criteria ("identify as benign → close"); identification-only steps must define success as "identified + attack surface recorded + exploitability left as an open lead".
+
+F6. [tasks/execute.py wrap-up prompt] Add: "A tool call interrupted by the time limit is NOT a negative result — report its exact state and never infer 'not exploitable/benign/patched'" and "description must agree with test_result: if test_result is inconclusive, do not use definitive negative or benign language anywhere in description."
+
+F7. [deterministic validation, alternative/complement] Server-side or dispatcher-side post-check: flag/reject Facts whose `test_result` is inconclusive/not_observed while their description matches definitive-negative patterns (e.g., "not exploitable", "benign", "no exposure"). Prior review rounds converged on "prompts are weak at what state can enforce" — but narrative policing by pattern-matching is brittle (false positives on legitimately scoped negatives like "SQLi not observed under tested conditions").
+
+## Questions
+
+Q1. Diagnosis: which of A-C is the root cause vs symptom? Would you re-frame the pattern?
+
+Q2. Evaluate F1-F7: APPLY / REJECT / MODIFY, one line each. Watch specifically for:
+- **Over-hedging risk**: if every description must hedge, the planner loses actionable signal — strong scoped negatives must remain writable and usable. How do you keep the rule asymmetric (ban unscoped definitives, keep scoped negatives)?
+- **Density tax** and the autonomy philosophy (F1-F4 are evidence rules, not methods — but does any drift into method territory?)
+- Whether F1+F2 are redundant (is the consistency rule alone enough?)
+
+Q3. Mechanism: prompt rules (F1-F6) vs deterministic validation (F7) vs both? Where does the "state over prose" principle actually apply here, given that the structured fields were already correct and only the prose was wrong?
+
+Q4. Give the minimal final change set with exact drop-in wording, ranked by expected value. Respect: bullet-level changes, existing style, no machinery beyond what F7 would need.
+
+=== CURRENT decide.md ===
+{DECIDE_MD}
+
+=== CURRENT execute.md ===
+{EXECUTE_MD}
+
+=== CURRENT time-limit wrap-up prompt (execute.py, injected when the time limit hits before the worker returned its JSON) ===
+"The execution time limit was reached before you returned your final answer. Concisely synthesize ALL newly confirmed evidence, credentials, tokens, commands, outputs, workspace file paths, active tmux session names, and partial progress from this session into ONE valid single-line JSON object (escape newlines as \\n, match the Goal language for narratives, preserve all raw evidence verbatim without masking). Emit in findings/acquired ONLY newly confirmed items from this step (do not re-emit already-known assets; never put missing, pending, or unverified items in acquired). Use test_result=\"supported\" ONLY if a key objective, finding, or capability was directly confirmed, else \"inconclusive\": {JSON schema}"
+
+Answer in English. Be concrete and critical.

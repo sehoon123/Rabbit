@@ -1,0 +1,90 @@
+## Q1. Ranking
+
+1. **D1 — proven ceiling, not proven primary throughput cause.** Three peaks of exactly eight are strong evidence that the configured cap binds at least at peak. They do **not** establish how much time is spent at the cap or how much raising it would improve throughput.
+2. **D2 and D5 — likely explanations for the valleys; rank between them is unproven.** A slow decision, no new actionable facts, or an underfilled proposal can all leave just two executes running. D2 is especially plausible given decision latency, but decisions can also trigger on an empty graph, breakthroughs and starvation—not only on fact arrival.
+3. **D4 — important admission constraint, especially after raising the cap.** At 12 executes, a 12-worker shared pool cannot start a decide until a worker frees up. That is not necessarily permanent starvation: executes eventually finish, assuming fair scheduling. Also, if the **project task cap includes decides**, eight executes already leave no project slot for a decide under the current cap, even with idle workers.
+4. **D3 — not binding on concurrency at today’s cap, but limits refill size.** Eight steps per round does not impose an eight-execute lifetime ceiling: multiple rounds can fill more. It does prevent one round from filling 12 empty execute slots.
+
+The “two concurrent” valleys need traces to attribute: record execute completions, actionable-fact versions, ready-queue depth, decision queue/start/end times, proposals, accepted steps, and available slots. In particular, distinguish **waiting for a trigger**, **waiting for admission**, **thinking**, and **a small or rejected proposal**.
+
+## Q2. Solution menu
+
+| Solution | Verdict |
+|---|---|
+| **S1** Raise project cap | **MODIFY.** Raise it with reserved planner capacity and target-side limits; 12 alone can leave no slot for decide. |
+| **S2** Raise `max_steps` | **APPLY with S1.** Set to the intended execute ceiling; this is a per-round bound, not a promise to fill it. |
+| **S3** Top-up on changed facts | **MODIFY.** Trigger on novel actionable results and a real deficit *after accounting for ready work*, with single-flight and loop guards. |
+| **S4** Dedicated decide capacity | **APPLY.** Reserve a worker **and** global/project task admission; a dedicated worker alone is insufficient if a task cap is full. |
+| **S5** Lower starvation timer | **REJECT initially.** It treats the symptom with expensive unchanged-state calls. Keep a bounded backstop and measure it. |
+| **S6** Prompt for utilization | **MODIFY.** Ask for distinct, justified parallel work and an explanation of unused capacity; retain “ceiling, not quota.” |
+| **S7** Structural changes | **MODIFY.** A dedicated dispatch slot is reasonable; reject concurrent decides per project for now. They add merge and duplication problems without demonstrated need. |
+
+## Q3. Refill policy
+
+Keep the existing per-project lease. Replace the generic graph-signature trigger with a **monotonic actionable-result version `V`**: increment it for novel normalized facts, capabilities, findings, or materially new execution outcomes, including useful failures. Do **not** increment it for planner-created steps, claims, status changes, timestamps, heartbeats, or duplicate results.
+
+Before testing for a deficit, dispatch existing ready work or reserve capacity for it. Compute `deficit` from eligible execute workers and global/project admission capacity **after those reservations**; do not double-count pending tasks. When showing capacity to a running decide, account for the decide slot that will be released when it finishes.
+
+Ship this policy, evaluated on result arrival, capacity/queue changes, decide completion, and timer expiry:
+
+```text
+Common guards:
+  project is active and safety policy permits planning
+  no decide is in flight for the project
+  decide admission is available
+  retry/backoff for failed decide calls permits an attempt
+
+Triggers:
+  breakthrough =
+    a new, unconsumed breakthrough event exists
+
+  fresh_top_up =
+    deficit > 0
+    AND V > version_at_last_decide_start
+
+  empty_once =
+    deficit > 0
+    AND no active open steps
+    AND the project transitioned to empty since the last decide
+    AND no empty-state attempt has been consumed for V
+
+  stalled_once =
+    deficit > 0
+    AND no dispatchable unclaimed steps
+    AND now - max(last_novel_result_at, last_decide_finished_at) >= 900s
+    AND no unchanged-state starvation attempt has been consumed for V
+
+needs_decide =
+  common_guards
+  AND (
+    breakthrough
+    OR (
+      at least 30s since the last decide finished
+      AND (fresh_top_up OR empty_once OR stalled_once)
+    )
+  )
+```
+
+For a new project, initialize `version_at_last_decide_start` below its initial `V`, so the first decide can run. At launch, atomically snapshot `V` and consume the applicable event/attempt markers. Facts arriving during a decide advance `V` and remain eligible for a later round. A failed call gets a separately bounded retry with backoff; it must not silently consume new work forever.
+
+A breakthrough may warrant a decide even when execute capacity is full—for example, to reconsider running work. Safety controls should act immediately rather than waiting for that decide.
+
+**Loop protection:** revalidate proposed steps against current state, deduplicate against active and prior equivalent work, and require explicit retry eligibility for repeating a failed action. If a round adds no useful work, do not immediately repeat it on the same version. The one starvation retry per version is a backstop, not an indefinite unchanged-state loop; surface persistent idle/no-progress states for inspection.
+
+## Q4. Target health
+
+A prose rule alone is not enough to justify raising concurrency. Worker count is not target load: one shell can launch a highly parallel scanner.
+
+Enforce limits outside the planner, including per-host and per-service concurrent target-touching operations, tool-specific thread/rate caps, and an aggregate rate budget. Monitor errors, latency and availability; pause or reduce load on degradation, then recover cautiously. Keep local analysis separate from target-touching limits. Start conservatively—for example, four target-touching steps per host and two per service—and raise only with evidence that the lab target tolerates it.
+
+## Q5. Recommended change set
+
+**For the actual goal of 12 executes plus uninterrupted planning:**
+
+1. **Reserve planner capacity:** use 12 execute-capable workers plus a 13th decide-only worker; route decides to the reserved worker. Set `max_workers: 13` and, if the project cap counts decide tasks, `max_project_workers: 13`. Ensure the 13th worker cannot execute. Add fair decide admission across projects.
+2. Set `tasks.decide.max_steps: 12`. Report **execute capacity**, not merely “of 13”; account for eligible workers and reserved/queued work.
+3. Implement the **versioned top-up policy above**, preserving the lease and deduplication guards.
+4. Add enforceable target-side controls before permitting higher target load.
+5. Instrument the decision funnel and compare time-weighted utilization, decision cost, duplicate rejection and target health before further tuning.
+
+If adding a worker is not possible, reserve one of the existing 12 for decide and use the other 11 for executes; set the project/global task caps to 12 and `max_steps` to 11. That supports **11 executes plus one decide**, not 12 executes plus one decide.

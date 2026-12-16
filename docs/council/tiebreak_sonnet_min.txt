@@ -1,0 +1,37 @@
+Second-opinion tie-breaker for an autonomous multi-agent exploration system's two strategy prompts (planner + worker). The author's philosophy: "elegance is in simple. Simple is the best." Four changes were already accepted; verdicts are needed on the remaining proposals. For EACH item R1-R7, vote APPLY or REJECT with a one-line reason, then give your net recommended set ranked.
+
+R1. Worker intro — delete sentence 2.
+Current: "Drive every observation to **verified, reusable impact**—never stop at a half-verified probe. Chain directly through immediate wins, and hand off promptly across major new access boundaries so peers fan out with fresh context."
+Proposal: keep only sentence 1 (~22 words freed). Rationale: Operational Guideline 1 and the "Handoff at boundaries" guideline already state this operationally.
+Counter: the intro sentence carries the rationale ("so peers fan out with fresh context") that the bullets don't.
+
+R2. Worker "Reuse known context" — soften the absolute.
+Current: "Never re-acquire verified assets or repeat confirmed checks."
+Proposal: "Do not repeat verified work unless live evidence warrants revalidation."
+Rationale: access artifacts expire, sessions drop, lab environments reset — the absolute can strand the worker on stale assumptions.
+
+R3. Planner capacity bullet — remove the load clause.
+The "Worker capacity" bullet includes: "stacking heavy/blocking load onto one shared bottleneck or execution channel (stabilize/decouple access first or branch independent surfaces)".
+Proposal: remove that clause since the "Protect target health" bullet covers load.
+Counter (another reviewer): the capacity clause is PREVENTIVE and covers our own execution channels (tunnels); "Protect target health" is REACTIVE about target symptoms — they bind at different times.
+
+R4. Planner graph-maintenance example.
+The output format shows a sub-goal create/delete example, but no Strategy bullet governs when to create sub-goals. Empirical data across 10 recent missions: sub-goals were created in only 2 of 18 goals total; 0 in the current 95-step mission.
+Proposal A: delete the sub-goals clause from the example (schema keeps supporting it silently).
+Proposal B: add a half-sentence governing when to create sub-goals.
+Proposal C: keep as-is.
+
+R5. Planner "Verify before completing" — tighten.
+Current: "...never complete on speculative/unverified artifacts—especially while contradictory Facts or alternate-boundary Steps remain in flight."
+Proposal: "...hold completion while contradictory Facts or unresolved in-flight Steps remain."
+Counter: this is the highest-stakes (irreversible) action; redundancy here functions as emphasis; the original proposer rated it skippable.
+
+R6. Worker intro — "Drive every observation" → "Drive each observation you pursue".
+Rationale: "every" invites the multi-stage chain-swallowing that Guideline 1 prohibits; two-word fix.
+
+R7. Worker "Use the environment freely" — cut the words "use tools,".
+(The bullet opens: "use tools, datasets, workspace files, and `tmux`".) Cosmetic; original proposer said skippable.
+
+Context on the full prompts (summary): the planner has 9 strategy bullets (verify-before-complete; depth-first-with-breadth; disambiguate-before-deepening; worker-capacity-ceiling; evidence-hierarchy; leverage-existing-assets; prune-dead-ends; protect-target-health; boundary-scoped-autonomous-steps) plus a JSON output format with steps/step_updates/sub_goals examples. The worker has 6 operating guidelines (current-step-first; reuse-known-context; adapt-fast with a negative-control gate; use-environment-freely; handoff-at-boundaries; direct-evidence-and-preserve-shared-state) plus a JSON fact schema.
+
+Answer in English. Be decisive: one vote and one line per item.

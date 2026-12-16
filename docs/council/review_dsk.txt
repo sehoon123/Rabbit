@@ -1,0 +1,60 @@
+## Verdict
+
+Both prompts are unusually tight; the operational grammar (hypothesis → bounded step → verbatim Fact → capability) is coherent and the bullets mostly bind. I found **one addition** that earns its density, **one 8-word append**, and **three trims**, one of which is an actual defect.
+
+---
+
+## (a) MISSING
+
+**A1 — the only addition worth the density tax (DECIDE).**
+The planner currently has evidence rules (bullet 4) and post-hoc coverage checks (bullet 2), but no rule about *choosing between readings of the same Fact before spending depth*. Bullet 8's "specify one hypothesis" actively pushes toward committing to a single guess. This is the general form of the incident you warned about — it also covers a web parameter's semantics, an AD object's role in a trust path, a binary function's calling contract, and a cloud role's effective permissions. It stands on minimax-regret grounds independent of that engagement, so include it as *that*, not as "identify unknown services."
+
+**A2 — 8-word append, closes a real feedback gap (EXECUTE).**
+DECIDE's "Verify before completing" depends on worker honesty about premises. Today a worker whose Step cites a Fact that turns out to be wrong will quietly work around it and report a clean `supported`; the planner then keeps building on a dead premise and may complete a Goal on it. Cheapest fix is an append, not a bullet.
+
+**Considered and declined:**
+- *"Identify an unknown surface before exploiting it"* — incident-shaped; A1 subsumes it generally.
+- *Scope bullet (third-party/provider endpoints out of bounds)* — the operator sets scope, labs are single-scope, and DECIDE already carries two load/mutation-safety bullets; third near-duplicate.
+- *Sub-goal creation policy* — schema supports `sub_goals` but no bullet governs it; see T4.
+
+---
+
+## (b) TRIM
+
+**T1 — defect, not redundancy.** `(default 0; e.g., 10 = urgent, 2 = lower)` is self-contradictory: with higher-first and default `0`, an agent following the example assigns `2` to *deferred* steps and thereby promotes them above default. This is the highest-EV fix in the whole review and costs two characters.
+
+**T2 — EXECUTE intro paragraph, sentence 2 is 90% restated.** "Chain directly through immediate wins…" ≈ bullet 1 ("prove reusable impact… rather than swallowing multi-stage chains"); "hand off promptly across major new trust or attack-surface boundaries" ≈ bullet 5 verbatim in intent. Keep sentence 1 (the north star), drop sentence 2. ~30 words freed, zero behavioral loss.
+
+**T3 — DECIDE bullet 3 carries a load clause that belongs to bullet 7.** "stacking heavy/blocking load onto one shared bottleneck or execution channel" duplicates "Protect target health" (hangs/timeouts/rate-limits/load) inside the mega-bullet. Bullet 3 should be about *distinctness and mutator safety only*. Optional: it is a merge, not a word saving.
+
+**T4 — conditional.** The graph-maintenance example spends ~30 words on `sub_goals`, but no Strategy bullet ever tells the planner when to create or delete one. Live behavior is therefore either "never used" or "invented per run." If your engagement logs show it never fires, delete the `sub_goals` clause from the example (not from the schema).
+
+**Checked and load-bearing, keep as-is:** DECIDE's `read` clause (rarely fires, but it is the only thing guarding goal completion on a truncated Fact); DECIDE "Leverage existing assets" (the `from`-citation half is covered by bullet 8, but the "prefer capability-backed steps" half prevents re-deriving known access — do not cut); EXECUTE "(isolate temp paths/runners/tunnels by step ID; no broad `pkill`)" (binds exactly in the parallel campaigns bullet 3 permits).
+
+---
+
+## (c) Exact wording, ranked by expected value
+
+**1. Fix the priority example** — `decide.md`, Output Format.
+> For `priority`, use an integer where **higher runs first** (default `0`; e.g., `10` = urgent, `-5` = deprioritized).
+
+**2. A1 — new decision heuristic** — `decide.md`, insert after "Depth first, with concurrent breadth".
+> - **Disambiguate before deepening**: when a Fact admits competing interpretations (service role, protocol, auth model, code path), one cheap discriminating probe beats deep investment in a guess.
+
+**3. T2 — trim EXECUTE intro** — `execute.md`, after the `# Execute` block.
+> Drive every weakness to **verified, reusable impact**—never stop at a half-verified probe.
+>
+> *(delete the following sentence: "Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context.")*
+
+**4. A2 — append to "Adapt fast"** — `execute.md`.
+> - **Adapt fast**: validate signal with fast, bounded probes before long scans or wordlists; extract signal from errors, status codes, headers, stack traces, or timing, and pivot or conclude `not_observed` promptly if the surface lacks signal rather than grinding dead ends; name any cited Fact your step disproves.
+
+**5. T3 (optional) — remove the load clause from bullet 3** — `decide.md`.
+> - **Treat `# Worker capacity` as a ceiling, not a quota**: propose only distinct, non-overlapping Steps (up to idle capacity / `{max_steps}`)—avoid duplicates of recent/open Steps, parallel mutators on one resource, or destructive/credential-resetting Steps while siblings rely on that access; distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid. When `# Liveness` flags silence with idle workers, branch an untouched surface or alternate angle.
+
+**6. T4 (conditional) — graph-maintenance example** — `decide.md`.
+> ```json
+> {"accepted": true, "data": {"step_updates": [{"id": "s002", "priority": 5}, {"id": "s003", "action": "abandon"}]}}
+> ```
+
+Changes 1–4 total roughly **+15 words net** after T2's deletion; 5 and 6 reduce further. Nothing else met the bar.

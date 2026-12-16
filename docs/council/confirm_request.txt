@@ -1,0 +1,33 @@
+FINAL confirmation round. Two strategy prompts for an autonomous multi-agent security assessment system (authorized HackTheBox-style labs only). Author's philosophy, verbatim: "Don't over-constrain the model. Give the model maximum freedom, with only light shackles that steer it in the right direction." Design principle adopted from the last round: "shackle the warrant, never the verdict space."
+
+Background (one paragraph): a worker's Fact headline once asserted an untested definitive negative while its structured `test_result` correctly said `inconclusive`; root causes were a planner-written step escape hatch ("identify as benign → close"), and a time-limit wrap-up prompt that never said an interrupted tool call is not negative evidence. Two prior council rounds produced the four lightened edits below — word blacklists, blanket inconclusive-bans, mandated phrases, and "trust the fields" were all cut. This is the last look before shipping.
+
+For each edit: final verdict (SHIP / REJECT), plus any wording refinement that increases clarity WITHOUT adding constraint. Also confirm the set is minimal (nothing removable without reopening the failure mode).
+
+EDIT 1 — tasks/execute.py, time-limit wrap-up prompt. Replace the final instruction sentence:
+CURRENT: 'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed, else "inconclusive": '
+FINAL:   'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed; otherwise use "inconclusive" and state what remains undetermined. An interrupted call or missing result is not, by itself, evidence against a hypothesis: '
+
+EDIT 2 — execute.md, Output Format section, new bullet (after the "Record routine recon…" paragraph):
+"- **Match prose certainty to tested evidence**: every negative or benign claim in `description` must name the tested conditions that failed—scoped negatives are strong, reusable results, and an unscoped definitive is valid only for a hypothesis this step actually tested. A Step constraint or an interrupted/unreturned tool call is not evidence of absence—leave the untested question open as a live lead."
+
+EDIT 3 — decide.md, "Write boundary-scoped, autonomous Steps" bullet. Replace the segment:
+CURRENT: "...target surface, a success criterion decidable either way, and `from` Fact IDs—let Execute choose concrete commands."
+FINAL:   "...target surface, a success criterion decidable either way under the Step's own methods (it describes what the Fact will contain, not that the surface is closed), and `from` Fact IDs—let Execute choose concrete commands."
+
+EDIT 4 — decide.md, "Evidence hierarchy" bullet. Replace the tail:
+CURRENT: "A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; `inconclusive` rules out nothing."
+FINAL:   "A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; an `inconclusive` label alone rules out nothing. Prose never upgrades `test_result`, and a `description` that names no tested condition closes nothing."
+
+Questions:
+1. Per edit: SHIP or REJECT, one line. Optional micro-refinement of wording (must not add constraint).
+2. Is the set minimal — can any edit be dropped without reopening: (i) untested closure in prose, (ii) planner closure escape hatches, (iii) interrupted-results-becoming-negatives?
+3. Any residual cage-risk in the final wording? Say so plainly.
+
+=== CURRENT decide.md ===
+{DECIDE_MD}
+
+=== CURRENT execute.md ===
+{EXECUTE_MD}
+
+Answer in English. Be decisive and brief.

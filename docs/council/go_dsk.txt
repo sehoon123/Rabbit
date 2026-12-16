@@ -1,0 +1,16 @@
+**1. Per edit**
+
+- **EDIT 1 — SHIP.** The control-condition escape hatch is self-limiting (no control run → falls back to `inconclusive`), and "interrupted call is not evidence against" only removes a false negative, it never licenses `supported`. No fatal flaw.
+- **EDIT 2 — SHIP.** Scopes negatives to what was tested; "actually tested and observed" is tighter than "conditions that failed" and doesn't mandate follow-up. No fatal flaw.
+- **EDIT 3 — SHIP.** The parenthetical ("what the Fact will contain") explicitly admits `inconclusive` content, so the recorded dissent doesn't materialize. The alternative — undecidable criteria — guarantees re-proposal loops. No fatal flaw.
+- **EDIT 4 — SHIP.** Purely directional (prose with no tested condition has no closure force); no field overrides evidenced subresults. No fatal flaw.
+
+**2. New interaction risk as a set**
+
+One, non-fatal: **compounding conservatism toward micro-Steps.** Edit 3 narrows criteria to the Step's own methods, Edit 2 scales claims to tested evidence, and Edit 4 denies closure to unscoped prose — each defensible alone, but together they make narrow, cheaply-settleable Steps the path of least resistance for Decide. The only counterweights are "highest-impact next Steps" and Execute's "verified, reusable impact," neither of which is in the same bullet neighborhood as the new scoping language. This is drift, not a contradiction — nothing here forbids a broad Step; it just stops rewarding one.
+
+Secondary, minor: Edits 1+2 both instruct recording open questions, which can mildly inflate the unknown surface Decide must triage. Harmless given "as a live lead" was already dropped.
+
+**3. Final answer**
+
+**Yes — ship the set.** All four edits remove false negatives or add directional scoping; none grant label authority, mandate phrasing, or ban a legitimate result. The only set-level effect worth watching post-ship is Step-granularity drift toward the trivially decidable.

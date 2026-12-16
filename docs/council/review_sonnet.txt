@@ -1,0 +1,63 @@
+## (a) Missing: one addition clears the bar
+
+**A1. Negative-control gate (Execute, extend "Adapt fast").**
+- **Problem:** the worker is told to "conclude `not_observed` promptly" if a surface lacks signal. Nothing requires checking that the probe could have seen the thing.
+- **Why it matters across domains:**
+  - Web: a WAF or normalizer returns the same 200 for everything.
+  - AD: the wrong protocol or realm makes every auth attempt fail.
+  - Network: filtered ports look closed.
+  - Reversing: the tool silently fails to parse.
+  - Cloud: missing IAM permissions look like absent resources.
+- **Planner side:** it already says `not_observed` "only rules out the exact conditions tested", so a sloppy `not_observed` poisons later planning.
+- **Not overfitting:** it stands on general grounds and doesn't mention unidentified services.
+- **Cost:** about 20 words, in an existing bullet.
+
+Drop-in. Replace the tail of "Adapt fast", `pivot or conclude \`not_observed\` promptly if the surface lacks signal rather than grinding dead ends`, with:
+
+> `pivot promptly if the surface lacks signal rather than grinding dead ends, but conclude \`not_observed\` only after a known-good control or baseline shows the probe could have detected it (otherwise \`inconclusive\`)`
+
+**Considered and rejected:**
+- **"Replay every new credential across all known surfaces."** This is already implied by "Reuse known context", "accounts/tenants" in Depth first, and the handoff "map of the unlocked surface". Adding it also pushes against lockout and health protection.
+- **"Cheapest discriminating test first."** This is covered by "fast, bounded probes" and "highest-impact".
+- **Anything about unidentified services.** It is covered by "correlate live clues" and "confirm a prior Step tested its core question".
+
+Beyond A1, nothing is worth adding.
+
+## (b) Trim
+
+**T1. Handoff is stated three times in Execute (intro, Guideline 1, Guideline 4).** Guideline 4 is the operative one, and the intro carries the rationale ("fresh context"). Cut the duplicate from Guideline 1.
+
+Replace:
+> `on other live vulns, prove reusable impact and hand off at major boundaries rather than swallowing multi-stage chains into discovery`
+
+with:
+> `on other live vulns, prove reusable impact, then hand off`
+
+**T2. Redundancy in the Planner's "Verify before completing".**
+- "Never complete on speculative/unverified artifacts" restates "confirm … directly in cited Fact text".
+- "Alternate-boundary Steps" is vague jargon.
+
+Replace:
+> `never complete on speculative/unverified artifacts—especially while contradictory Facts or alternate-boundary Steps remain in flight.`
+
+with:
+> `hold completion while contradictory Facts or unresolved in-flight Steps remain.`
+
+**T3. Intro/guideline tension in Execute.** "Drive **every** weakness to verified, reusable impact" invites the multi-stage chain-swallowing that Guideline 1 prohibits. Replace `Drive every weakness` with `Drive each weakness you pursue`.
+
+**T4. Filler.** In "Use the environment freely", cut `use tools, wordlists, workspace files, and \`tmux\`;` to `use wordlists, workspace files, and \`tmux\`;`. "Use tools" binds nothing. This is the only trim that is purely cosmetic, and it can be skipped.
+
+**Leave alone, despite apparent overlap:**
+- Planner "Evidence hierarchy" vs Execute "Direct evidence". The planner decides which claims to build on and the worker decides what to label `supported`, so the roles differ.
+- Planner "Protect target health" vs the capacity bullet's bottleneck clause. One reacts to observed damage and the other prevents stacking, so both bind.
+- The capacity bullet is overloaded, but splitting it would be restructuring, so I don't recommend it.
+
+## (c) Ranking by expected value
+
+1. **A1** (negative-control gate). It is the only change that fixes a real failure mode, and it resolves the tension between the worker's "conclude `not_observed` promptly" and the planner's "re-test under different conditions".
+2. **T1** (dedupe handoff). It is a net word reduction and removes an instruction the worker reads three times.
+3. **T3** (intro "every weakness"). It is a two-word fix for a genuine conflict.
+4. **T2** (Verify bullet). It is a modest tightening, and the bullet is high-stakes, so the author may prefer the redundancy as emphasis. It is safe to skip.
+5. **T4**. Cosmetic.
+
+Net effect: one clause added and about 30 words removed.

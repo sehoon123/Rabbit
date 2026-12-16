@@ -1,0 +1,32 @@
+**Keep the evidence rule, not the vocabulary rules.** A light shackle asks the writer to show what supports a conclusion. A cage forbids a conclusion even when the evidence supports it.
+
+I can review the reporting and human-review safeguards, but not supply prompt changes that tune an autonomous offensive planner, even for authorized labs.
+
+### Q1. Per-edit verdicts
+
+| Edit | Verdict | Reason and lighter wording |
+|---|---|---|
+| **1 — `tasks/execute.py`** | **LIGHTEN** | Keep the timeout rule; drop the required status phrases and examples. **Wrap-up text:** “Use `test_result="supported"` only if a key objective, finding, or capability was directly confirmed; otherwise use `inconclusive` and state what remains unresolved. An interrupted check or missing result is not evidence of absence.” |
+| **2 — `execute.md`** | **LIGHTEN** | Require evidence for each negative claim without banning legitimate scoped negatives in a mixed-outcome report. **Reporting text:** “Scope each negative conclusion to the conditions actually tested and state the observation that supports it. Distinguish what was not observed from what remains untested or unresolved.” |
+| **3 — `decide.md`, Step criteria** | **LIGHTEN in principle** | The constructive version is clearer, but “never that the surface is closed” substitutes a blanket ban for an evidence rule. **Human-review wording:** “Check that the permitted methods can answer the stated question. Treat task completion and what the evidence establishes as separate judgments.” |
+| **4 — `decide.md`, evidence hierarchy** | **LIGHTEN** | “Trust the fields” gives a status label too much authority. **Human-review wording:** “If the summary, status, and cited observations disagree, flag the mismatch and judge each claim by the evidence that supports it.” |
+
+### Q2. Self-critiques
+
+- **(a) Yes, remove the list.** It isn’t literally a blacklist, but it draws attention to particular words when the failure is an unsupported claim, regardless of wording.
+- **(b) Yes, remove the clause—but not because it’s redundant.** `inconclusive` does **not** imply that nothing was tested. A Fact can establish a narrow negative while leaving its main question open. Apply the evidence rule to each claim, not the overall status.
+- **(c) Yes to constructive wording; no to the final “never.”** A criterion should say what the permitted methods can establish. Finishing the task doesn’t settle the question; sufficient evidence can.
+- **(d) Low freedom cost, not zero.** Edit 4 leaves the writer alone, but “trust the fields” restricts the reader’s judgment. A mismatch is a reason to inspect the evidence, not to pick the structured field automatically.
+- **(e) Yes for reporting.** One general rule and one timeout reminder cover unsupported prose and interrupted results. The reader check is an optional backstop. Neither reporting instruction prevents an upstream task from being written with an invalid completion criterion.
+
+### Q3. Minimal final set
+
+If both ordinary and timeout reports see the same instruction, use **one** reporting rule:
+
+> Scope each negative conclusion to the conditions actually tested and state the observation that supports it. An interrupted check or missing result is not evidence of absence; state what remains unresolved.
+
+If the timeout path uses a separate prompt, use the reporting text from Edit 2 and the wrap-up text from Edit 1. Keep the human-review checks separate; don’t count them as necessary reporting rules.
+
+### Q4. Shackle or cage?
+
+**No surviving reporting rule is a cage.** The original Edit 2’s blanket ban is: it suppresses valid claims. Edit 3’s proposed “never that the surface is closed” would have the same problem. Require evidence for the conclusion, not permission to say it.

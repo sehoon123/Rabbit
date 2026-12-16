@@ -1,0 +1,10 @@
+**1. Per edit:**
+
+- **EDIT 1 — SHIP.** Cites the existing control rule verbatim in spirit, closes the wrap-up binary gap, and the interrupted-call clause is correct evidentiary hygiene. No conflict with the control standard already in "Adapt fast."
+- **EDIT 2 — SHIP.** "Actually tested and observed" is the right fix — failed probes and benign conclusions are correctly disentangled. Dropping "as a live lead" correctly avoids mandating follow-up per unknown.
+- **EDIT 3 — SHIP.** The parenthetical ("describes what the Fact will contain, not a claim that the surface is closed") adequately answers the recorded dissent; the majority rationale (undecidable criteria → re-proposal loop) is sound.
+- **EDIT 4 — SHIP.** "Label **alone** rules out nothing" plus the provenance-anchored closure sentence is directional without field authority. Consistent with the folded refinement.
+
+**2. Interaction risk as a set:** One overlap, no conflict. EDIT 2 (Execute side) and EDIT 4 (Decide side) enforce the same tested-condition provenance rule bidirectionally — writer and reader now apply identical evidence semantics, which is coherence, not drift. EDIT 1's wrap-up `not_observed` uses the same control standard as execute.md's runtime rule, and EDIT 3's decidable criterion feeds cleanly into EDIT 4's closure semantics (decidable criterion → Fact names tested conditions → closure inference is licensed). The set closes the loop: proposal (E3) → execution recording (E1/E2) → interpretation (E4) all anchor on the same tested-condition provenance. No edit grants prose or labels authority the others deny.
+
+**3. Final: SHIP — yes.**

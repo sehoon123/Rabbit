@@ -1,0 +1,50 @@
+## 1. Is the proposal a good idea?
+
+The diagnosis is partly right, but the sentence as drafted is risky.
+
+**What's right:** The planner had the evidence (a full sweep listing) and didn't act on it. A nudge toward "unexplained things deserve attention" targets a real gap.
+
+**What's questionable:** I think the root cause is probably not a missing "understand first" heuristic. It's more likely an **attention and salience problem**. The planner anchored on well-explored regions because they have rich graph structure: many nodes, many edges, and obvious next variations. The unidentified signature was a single leaf entry buried in a long listing. LLMs under-act on items that are low-salience and have no "pull" (no open question attached). A general principle in the strategy section competes with that gravity but doesn't remove it. Test this before committing: re-run the failing scenario with the sentence added. If the planner still doesn't pick up the signature, the cause is salience, not missing doctrine.
+
+**New failure modes the sentence could introduce:**
+
+1. **Identification sprawl.** "Every detected feature is actually understood" is an exhaustive quantifier. A sweep may list dozens of features, and most are irrelevant (rocks, known terrain, noise). The planner may spend its step budget characterizing everything, which is breadth without prioritization and the opposite of your current problem.
+2. **Completionism loops.** "Understood" has no stopping criterion. Composition, extent, and relationships can always be refined, so the planner may re-propose "characterize X further" indefinitely. That's the same redundant-survey failure with a new justification.
+3. **Conflict with depth-first.** If it reads as a precondition ("before judging which findings matter"), it can block depth chains on promising leads until every side feature is characterized. That gates depth on breadth.
+4. **Worker-capacity quota creep.** Lots of cheap identification steps can fill the 8 slots, which cuts against "ceiling, not a quota."
+5. **Dismissal ambiguity.** "Before being dismissed" implies dismissal requires identification. But some features can be dismissed cheaply from the sweep data itself (e.g., clearly known terrain).
+6. **Wrong-direction generalization.** In the failing case, the feature was a *separate structure*. The sentence emphasizes composition, extent, and relationships *to surroundings*, which nudges the planner to look near the already-surveyed region. The real miss was that the feature was *unrelated to* the explored area.
+
+## 2. Suggested wording
+
+Key changes: make it a prioritization rule rather than a precondition, scope it to *unexplained* features, bound the cost, and add a stopping condition.
+
+**Option A (one sentence):**
+> "Scan sweep results for unidentified or unexplained features, especially ones outside regions already characterized, and give each credible one a single bounded identification step before returning to variations of surveys already covered."
+
+**Option B (two sentences, tighter on stopping):**
+> "Unidentified features in existing sweeps are open questions: spend one bounded identification step on each that isn't plainly explained, even if it lies outside the current focus area. Once a feature is identified well enough to judge its mission relevance, stop characterizing it."
+
+**Option C (shortest, fits a dense bullet):**
+> "Resolve before repeating: if a sweep contains an unidentified feature, give it one bounded identification step before proposing another variation of an already-characterized region."
+
+I'd go with B or C. "Resolve before repeating" also directly counters the observed behavior (repeating variations over well-characterized areas). It frames the trade-off as *unidentified feature vs. redundant repeat*, not *identification vs. depth*, so it doesn't compete with "Depth first."
+
+Whichever you choose, add a **counter-rule** if you don't already have one, since the redundancy problem is half the failure: *"Do not re-propose a survey whose region and method are already covered unless the goal changed or a new question motivates it."*
+
+## 3. Is a prompt sentence the right mechanism?
+
+It's the cheapest mechanism, but it's the weakest one. I'd treat it as a complement to structural changes.
+
+**Better: explicit per-feature state in the graph.**
+- Give each detected feature a status: `unidentified` / `identification-in-progress` / `characterized` / `dismissed (reason)`.
+- When the planner receives the graph, surface a compact "open questions" block at the top: *unidentified features, source sweep, location, distance from the current focus*. This removes the salience problem, because the signature becomes a first-class item rather than one line in a listing.
+- Make dismissal explicit and recorded. "Dismissed because X" is auditable and prevents both neglect and re-litigation.
+
+**Further improvements:**
+- **Coverage vs. novelty accounting.** Show the planner a summary such as "N surveys on region A, 0 on feature F." Repetition becomes visible, which counters the anchoring on dense regions.
+- **Deterministic pre-pass.** Have a cheap non-planner step (code or a small classifier) diff the sweep listing against known/characterized features and emit "unmatched detections." The planner then reasons over the diff, not the raw listing. This is the most robust fix because it doesn't depend on the LLM noticing.
+- **Reserve a slot, not a mandate.** For example: "if unresolved features exist, at least one of the proposed steps should address the highest-priority one, or state why not." Requiring a stated justification forces the planner to look at the list. This is cheaper than a quota and avoids sprawl.
+- **Ranking cue.** Prioritize unidentified features by mission-goal proximity signals (e.g., the goal mentions "structures," and the feature is a separate structure), not just by novelty.
+
+**Bottom line:** Add the prompt line (Option B or C), but make the graph state and "unresolved features" block do the real work. Then verify with a regression test on the failing scenario, plus a counter-test with a sweep containing 30 irrelevant features to confirm the planner doesn't sprawl.

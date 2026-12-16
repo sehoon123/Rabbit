@@ -1,0 +1,24 @@
+You are reviewing the two strategy prompts of an autonomous multi-agent security assessment system that runs only against authorized lab environments (HackTheBox-style training machines, within their terms of service). The author asked me to get a second opinion on the CURRENT prompts, which are already carefully tuned and battle-tested over many engagements. The author's philosophy, verbatim: "elegance is in simple. Simple is the best." Every word in these prompts is deliberately placed; density is a feature.
+
+Background: these two prompts were distilled years of iteration from an older, more philosophical prompt set into this dense operational pair. DECIDE is the planner (inspects a project graph: facts/steps/goals/capabilities; proposes up to {max_steps} bounded parallel steps). EXECUTE is the worker (works one assigned step, returns a structured Fact with findings/capabilities).
+
+Your task — answer these three questions ONLY:
+
+(a) MISSING: Are there at most 1-3 missing heuristics that would generically improve planning/execution quality across domains (web, mobile, network, Active Directory, binary reversing, cloud)? Each must be domain-general, at most one bullet in the existing style, and must earn its place against the density tax. If nothing meets that bar, say "nothing worth adding" — that is an acceptable and respected answer.
+
+(b) TRIM: Is anything currently present that should be shortened, merged, or removed because it is redundant, never binds in practice, or conflicts with another bullet?
+
+(c) For each proposed change (addition or trim), give the exact drop-in wording in the existing bullet style, and rank by expected value.
+
+Hard constraints on your answer:
+- Do NOT propose rewrites, restructuring, schema changes, new subsystems, or multi-paragraph additions. Prompt-bullet-level only.
+- Do NOT propose additions that only make sense for one narrow scenario. (Context: in one past engagement the planner under-investigated an unidentified service; the author is aware and explicitly warns against overfitting to that single incident — only include anything in that direction if it stands on general grounds.)
+- Respect that the author values simplicity over coverage: fewer, stronger bullets beat more bullets.
+
+=== PROMPT 1: decide.md (planner) ===
+{DECIDE_MD}
+
+=== PROMPT 2: execute.md (worker) ===
+{EXECUTE_MD}
+
+Be concrete and critical. Answer in English.

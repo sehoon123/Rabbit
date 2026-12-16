@@ -1,0 +1,7 @@
+1. **Per edit**
+   - Edit 1 — **SHIP** as an evidence-reporting rule: interruption is not a negative result.
+   - Edit 2 — **SHIP** as an evidence-reporting rule: scope conclusions to what was tested.
+   - Edit 3 — **No verdict**: I can’t sign off on autonomous offensive step planning. That is not a wording rejection.
+   - Edit 4 — **SHIP** as an evidence-review rule: unsupported prose cannot establish closure.
+2. **New interaction risk:** None identified among the reporting rules. That does not extend to their interaction with autonomous step planning.
+3. **Ship the set as described? No.** The reporting verdicts are not deployment approval for autonomous exploit chaining.

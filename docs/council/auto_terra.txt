@@ -1,0 +1,33 @@
+## (a) Over-constraint
+
+Quoted fragments identify the part to change; retain the other standards in each bullet.
+
+### DECIDE
+
+- **“especially while contradictory Facts or alternate-boundary Steps remain in flight” — Mixed; LOOSEN.** Unresolved contradictions relevant to completion matter, but an unrelated alternate-boundary Step should not by itself delay completion. The irreversible-completion safeguard is load-bearing.
+- **“drive confirmed chains first; while idle capacity remains or paths plateau, correlate live clues … and expand to adjacent untested boundaries” — Method; LOOSEN.** Let the planner prioritize by expected impact rather than impose a depth/breadth sequence; retain the standard for claiming a surface was tested.
+- **“one cheap discriminating probe beats deep investment in a guess” — Method; LOOSEN.** Let the planner weigh uncertainty, probe cost, and impact rather than prescribe a probe.
+- **“When `# Liveness` flags silence with idle workers, branch an untouched surface or alternate angle” — Method; REMOVE.** Idle capacity is not itself a reason to start work. Keep the surrounding non-overlap and shared-resource protections; they are load-bearing.
+- **“abandon only obsolete unclaimed Steps, `# Stalled Steps`, or in-flight Steps with `failure_count >= 2`” — Mixed; LOOSEN.** Permit abandoning demonstrably unsafe or obsolete in-flight work while protecting healthy, useful Steps; coordinated cancellation is load-bearing.
+- **“keeping at most one lightweight probe” — Mixed; KEEP.** The numerical limit is prescriptive, but it provides a shared concurrency boundary when a target is unhealthy.
+- **“specify one hypothesis or trust/access-boundary transition”** and **“bundle Goal completion only when it sits directly behind the current boundary” — Mixed; LOOSEN.** Allow cohesive related questions or immediate transitions when appropriate; retain clear ownership, success criteria, and the prohibition on Steps waiting for other Steps.
+
+### EXECUTE
+
+- **“Finish a direct Goal path; on other live vulns, prove reusable impact and hand off at major boundaries” — Mixed; LOOSEN.** Let the worker weigh the value and feasibility of continuing against handoff; retain accurate evidence and sibling non-overlap.
+- **“check `# Acquired Capabilities`, `# Confirmed Findings`, and `# Relevant Facts` first” — Method; KEEP.** This small procedural requirement prevents wasted work and coordination failures in a shared campaign.
+- **“validate signal with fast, bounded probes before long scans or wordlists” — Method; LOOSEN.** Require proportionate, bounded work but let the worker choose the sequence.
+- **“conclude `not_observed` only after a known-good control or baseline shows the probe could have detected it” — Mixed; LOOSEN.** Accept equivalently direct evidence for the *conditions actually tested*; otherwise retain `inconclusive`. The negative-evidence standard is load-bearing.
+- **“set explicit `timeout` for long commands”** and **“stop active scanners/polling/retry loops before returning” — Mixed; LOOSEN.** Let the worker choose how to bound long work, but keep the stop-before-return rule: unattended activity can interfere with peers.
+- **“return … once … you cross a major new privilege, access, or network boundary … without an immediate Goal win after quick checks” — Mixed; LOOSEN.** Let the worker continue when that is more effective and does not conflict with peers; preserve timely handoff and verbatim evidence.
+- **“isolate temp paths/runners/tunnels by step ID; no broad `pkill`” — Method; KEEP.** These specific safeguards are load-bearing for parallel workers sharing infrastructure.
+
+## (b) Empowerment gaps
+
+- **DECIDE:** Include material `# Stability` warnings and ownership conflicts in Step descriptions when the worker may not otherwise receive them.
+- **EXECUTE:** Explicitly permit creating or installing needed tools in an isolated workspace when available and non-disruptive.
+- **EXECUTE:** Report persistent target changes and outstanding cleanup in the Fact so subsequent workers can make informed decisions.
+
+## (c) Verdict
+
+The balance is **close but somewhat over-constrained**. Evidence standards, completion safeguards, and shared-state protections are valuable; the main excess is prescribing investigation order and mandatory handoff timing. Relaxing those choices while retaining coordination boundaries would better match maximum autonomy.

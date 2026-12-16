@@ -1,0 +1,104 @@
+**Recommendation: LIGHTEN edits 1–3; omit edit 4 as an additional rule.** The right invariant is **“conclusions cannot outrun their evidence,”** not “certain words are forbidden” or “one status controls every sentence.”
+
+## Q1. Per-edit verdicts
+
+| Edit | Verdict | Reason |
+|---|---|---|
+| **1 — timeout wrap-up** | **LIGHTEN** | The interruption reminder is a shackle; the parenthetical reporting menu and prohibited conclusions are unnecessary. Preserve conclusions supported by observations obtained before interruption. |
+| **2 — worker prose** | **LIGHTEN** | Evidence provenance is a shackle; the status-based ban is a cage that suppresses valid scoped negatives in mixed-outcome Facts. |
+| **3 — planner criteria** | **LIGHTEN** | Requiring criteria answerable within permitted methods directly fixes the escape hatch; the long parenthetical can become one short clarification. |
+| **4 — reader hierarchy** | **REJECT as an additional rule** | Reader-side evidence discipline is legitimate, but “trust the fields” gives a coarse label too much authority. Existing hierarchy plus edits 1–3 makes this addition unnecessary for the stated failures. |
+
+Exact lighter wording for edits 1–3 appears in Q3.
+
+## Q2. Self-critiques
+
+### (a) Remove edit 2’s word list?
+
+**Yes.** Illustrative examples are not automatically a blacklist, but this list contributes little and encourages lexical rather than evidentiary compliance. “Non-actionable” can make the same unsupported assertion without using any listed word.
+
+Regulate the **inference**, not its vocabulary.
+
+### (b) Remove edit 2’s final blanket clause?
+
+**Yes—but reject your subsumption argument.**
+
+`inconclusive` does **not** imply “no tested conditions.” It can mean that some conditions were tested conclusively while the overall question remains unresolved.
+
+For example:
+
+> The controlled check found no exposure at endpoint A; endpoint B remains untested.
+
+That is a legitimate scoped negative inside an overall inconclusive Fact. The blanket clause is therefore **stronger than, and sometimes conflicts with, the provenance rule**—not merely redundant.
+
+The existing `decide.md` phrase “`inconclusive` rules out nothing” also needs this interpretation: **the label alone rules out nothing; it does not erase evidenced subresults.**
+
+### (c) Is the constructive edit 3 better?
+
+**The first half is better; reject “never that the surface is closed.”**
+
+A Step that actually tests the relevant question may legitimately establish a scoped negative. Do not prohibit that outcome categorically.
+
+Require an answerable criterion, then distinguish Step completion from resolution of questions it did not test. No enumeration of identification-only cases is necessary.
+
+### (d) Does edit 4 have zero freedom cost?
+
+**No. Reader constraints still constrain judgment.** That can be appropriate: preventing unsupported inference is a shackle, even when applied downstream.
+
+The problem is not its audience. It is **“trust the fields.”** Neither `supported` nor `inconclusive` settles every proposition in a Fact. Cited observations establish scope; labels summarize it imperfectly.
+
+If you want reader-side cleanup, replace the existing phrase:
+
+> `inconclusive` rules out nothing.
+
+with:
+
+> An `inconclusive` label alone rules out nothing.
+
+That is preferable to appending edit 4.
+
+### (e) Is there a smaller sufficient set?
+
+**Yes: three short changes at the three failure-producing locations.**
+
+1. **Worker output:** require evidence-scoped conclusions, including the headline.
+2. **Planner criteria:** forbid criteria that the permitted methods cannot resolve.
+3. **Forced wrap-up:** explicitly distinguish interruption from evidence against a hypothesis.
+
+Drop the additional reader sentence. The timeout reminder overlaps the worker rule intentionally: it applies that rule at the exact transition where the failure occurred.
+
+## Q3. Minimal recommended final set
+
+### 1. `tasks/execute.py` — replace the final instruction sentence
+
+```text
+Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed; otherwise use "inconclusive" and state what remains undetermined. An interrupted call or missing result is not, by itself, evidence against a hypothesis: 
+```
+
+“By itself” matters: valid observations received before interruption remain usable.
+
+### 2. `execute.md` — add one Output Format bullet
+
+```markdown
+- **Match conclusions to evidence**: ground conclusions throughout `description`, including its headline, in observed evidence. For negative conclusions, identify the test and conditions supporting their scope; leave untested exploitability open.
+```
+
+This permits strong negatives, mixed outcomes, concise headlines, and any wording—provided the evidence supports the claim.
+
+### 3. `decide.md` — replace only the opening sentence of “Write boundary-scoped, autonomous Steps”
+
+Leave the remainder of the existing bullet unchanged.
+
+```markdown
+- **Write boundary-scoped, autonomous Steps**: specify one hypothesis or trust/access-boundary transition, target surface, a success criterion decidable using the methods the Step permits, and `from` Fact IDs—let Execute choose concrete commands. Step completion does not resolve untested exploitability.
+```
+
+**Do not append edit 4.** The small hierarchy clarification discussed above is optional cleanup, not another necessary safeguard for this failure.
+
+This is the **practical minimum** I recommend. If the ordinary Execute instructions are guaranteed to remain active during forced wrap-up, the timeout reminder is logically redundant—but retaining that short local reminder is justified by the observed failure.
+
+## Q4. Does any surviving edit fail the shackle test?
+
+**No.** The final set leaves hypotheses, tools, methods, prioritization, and expression free. It constrains only unsupported inference.
+
+The clear cage in the original proposals is **edit 2’s blanket ban on definitive negative language whenever the overall status is inconclusive or execution-error**. Your proposed alternative in critique (c)—“never that the surface is closed”—would introduce another blanket restriction. Neither should survive.

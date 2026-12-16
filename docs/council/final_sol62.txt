@@ -1,0 +1,6 @@
+I can adjudicate the wording for defensive verification and reporting, but not tune an autonomous workflow for chaining exploits or handing off acquired access, even in an authorized lab.
+
+1. **R6 — APPLY for defensive verification.** “Every” makes a standard of evidence sound like a requirement to investigate every lead. Scope the standard to findings the worker actually evaluates, and require untested leads to be recorded as such. That preserves thorough reporting without making each lead a new assignment.
+2. **R6 alternative:** “Verify each finding you report.” List untested leads separately from findings.
+3. **R1 — REJECT deletion in the defensive rewrite.** Keep one sentence up front that states when to stop and report.
+4. **R2 — APPLY with a narrower trigger.** “Do not repeat a completed check unless current evidence contradicts its recorded result or shows it is stale.”

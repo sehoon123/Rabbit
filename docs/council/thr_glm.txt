@@ -1,0 +1,75 @@
+# Council Consultation: Pipeline Starvation in the Multi-Agent Assessment System
+
+## Q1 — Ranking the constraints
+
+**Verdict: peak==8 proves D1 binds the *ceiling*, but D2 is the primary cause of *starvation*. They bind different quantiles of the utilization curve.**
+
+Ranking:
+
+1. **D2 (refill gating) — primary.** The evidence is in your own numbers: 81 decides against 137 executes means refills fire constantly (~0.6 decides per execute), yet running sits at 2–8. Frequency of refill is not the problem; *content and timing* of refill are. Steps co-launched in a batch conclude in clusters; each conclusion starts a decide (median 155–219s, p90 355–475s); during that serialized decide the pool collapses; the decide's proposals were sized against the occupancy snapshot from when it *started*, so it under-proposes; by dispatch, occupancy has dropped further. Repeat.
+2. **D1 (cap 8) — co-primary for the peak only.** Exact-cap peaks in 3/3 projects is the signature of a hard clamp, not natural saturation (behavioral constraints produce variable peaks: 6, 7, 8...). But a cap alone would show sustained 8 with brief dips — not time-average 2–8. D1 pins the max; D2+D5 depress the mean.
+3. **D5 (under-proposal) — amplifier.** "Ceiling, not a quota" + a stale snapshot ⇒ proposals of 1–2 against capacity that no longer exists. Observed directly (initial round proposing 1).
+4. **D3 (max_steps 8) — latent.** Only binds after the cap rises to 12: one round can never fill 12, and today it prevents over-proposing a queue buffer to absorb decide latency.
+5. **D4 (worker contention) — latent, not binding today.** Arithmetic: at cap 8 with 12 workers, `worker_idle = 4`, so decide always has a slot. It becomes binding *the moment* S1 is applied alone.
+
+**The "2 concurrent" valleys** are the compound event: co-launched step cohorts conclude together → occupancy collapses during an in-flight slow decide → that decide proposes stale-snapshot counts → dispatch under-fills → next (b) fire repeats the cycle. The deepest valleys (near 0) are (a)-trigger total drains followed by a serial 3–10 minute decide bubble with zero parallelism.
+
+**One checkable bug worth confirming in logs:** condition (b) keys on "no *dispatchable* unclaimed steps." If a round over-proposes and steps sit pending-but-capped, `dispatchable == 0` while the queue is non-empty; a conclusion fires (b); the decide runs; the capacity line computes `8 − occupied − pending = 0`; it proposes nothing. That's a 3-minute no-op decide — pure churn, and it likely accounts for a chunk of the 81. Count decides that returned 0–2 proposals or fired with `pending > 0` to confirm.
+
+## Q2 — Solutions verdicts
+
+| # | Verdict | One line |
+|---|---|---|
+| S1 | **MODIFY — bundle only** | Raises the peak, not the mean; alone it activates D4 (12 executes ⇒ zero workers for decide ⇒ even (a)-drain refills stall) and is capped at 8-per-round by D3. Ship only with S2 + S4. |
+| S2 | **APPLY** | Necessary with S1; go to 12 minimum, 14–16 only if you add queue-invalidation (stale pending steps vs. newer facts). The capacity line already subtracts `pending`, so over-proposal is metered and safe. |
+| S3 | **MODIFY — ship debounced** | The historical loop was *unchanged-graph* churn; the signature-changed guard already blocks that. Top-up on *changed* graphs with a cooldown ≥ p90 decide latency (~480s) and a low-water threshold is a different, safe animal. Without the debounce you re-create the 81-decide churn at higher frequency. |
+| S4 | **APPLY** | Cheapest D4 kill, config-only. Prefer a 13th worker (`max_workers: 13`, one worker `task_types: [decide]`) so the execute ceiling stays 12; remove `decide` from the other 12 or keep it as fallback with lower priority. |
+| S5 | **REJECT** | The starvation timer is a backstop for "nothing is happening," not a refill mechanism. With 20-min steps, facts land well before 900s, so it rarely binds; lowering it induces unchanged-graph decides — the exact old pathology. |
+| S6 | **REJECT as framed** | Quota pressure produces low-value busywork steps and contradicts the author's own principle. The fix is the model's *information*, not its instructions: evaluate the capacity line at commit time and expose "steps nearing expected completion." Data, not exhortation. |
+| S7 | **SPLIT** | Decide-exempt-from-worker-slots: **APPLY** if a code change is acceptable — it's the cleanest fix and subsumes S4. Concurrent decides with merge: **REJECT** — merging parallel plans amplifies the duplicate-step pathology and breaks the single-lease-per-project invariant that already fixed a known bug. |
+
+## Q3 — The refill policy I'd ship
+
+Two semantic changes, everything else intact:
+
+1. **Key refill on the unclaimed queue, not "dispatchable"** — pending steps become a buffer that absorbs conclusion clusters and decide latency, and (b) can no longer fire no-op decides against a full queue.
+2. **Add a debounced top-up (e)** — fires while the queue still has a couple of steps, overlapping drain with the next decide.
+
+```
+# per-project state: decide_in_flight, last_decide_end, signature, breakthrough
+# queue(p) = proposed-but-unclaimed steps (pending + dispatchable)
+
+needs_decide(p):
+  if decide_in_flight(p):            return False
+  if active_open_steps(p) == 0:      return True                    # (a) drain floor — unchanged
+  if breakthrough(p):                return True                    # (c) — unchanged
+  if (now - last_signature_change(p) >= 900s                        # (d) backstop — unchanged
+      and now - last_decide_end(p) >= 600s): return True
+  if signature_changed_since_last_decide(p):
+      if queue(p) == 0:              return True                    # (b) queue-empty refill
+      if queue(p) <= 2 and now - last_decide_end(p) >= 480s:        # (e) NEW: debounced top-up
+                                      return True                   #     480s ≈ p90 decide latency
+  return False
+```
+
+**Loop prophylaxis invariant:** a decide fires only if (signature changed OR drain OR starvation) AND none in flight AND cooldown satisfied. The cooldown is what the old fix lacked; the signature guard is what it had — keep both. **Mandatory companion:** dispatcher-side dedup of proposals against active + pending steps (reject exact duplicates, log them), so aggressive refill can't re-create duplicate-step churn.
+
+## Q4 — Target health at 12-way
+
+**Worker concurrency ≠ target concurrency, and that conflation is the gap.** The existing "Protect target health" rule (as a principle) covers authorization and non-destructiveness for HTB-style labs, but 12 concurrent workers on one box introduces *operational* failures it doesn't cover:
+
+- **Self-interference:** one worker's brute-force/auth step trips fail2ban or account lockout and silently fails three other workers' auth checks — cross-agent contamination of findings.
+- **Result validity:** target saturation causes mass timeouts that look like closed ports/flaky services — false findings, the worst failure mode for an assessment tool.
+- **Timeout masking:** load-induced slowness pushes steps past `execute.timeout: 1200s`, which manifests as worker starvation but is actually *target* starvation.
+
+Ship with S1: a per-target-host concurrency gate (e.g., ≤4 heavy steps per host, exclusive locks on shared credentials/services for destructive steps), and treat clustered timeouts as a backoff signal, not findings. Practically: keep 8 as the per-target fan-out default and let 12 be the pool size that helps with multi-host or multi-project load. This *is* "maximum freedom, light shackles" — freedom in the pool, one light shackle at the target.
+
+## Q5 — Minimal change set, ranked by expected value
+
+1. **Code (small): the Q3 `needs_decide` condition set + dispatcher dedup.** Fixes the valleys (D2/D5) *independent of the cap*. Testable immediately; the in-flight lease already exists.
+2. **Config: dedicated decide lane (S4).** `max_workers: 13`, one worker `task_types: [decide]`, others `[execute]`. Kills D4 for ~zero cost. If you'll take a code change, prefer S7-lite (decide dispatch exempt from worker `max_running`) — one mechanism instead of headcount.
+3. **Config: `max_project_workers: 12` + `max_steps: 12` (S1+S2, together, after 1–2).** Raises the ceiling; unsafe before 2, ineffective before 3.
+4. **Code (small): capacity line evaluated at commit time, plus "steps nearing completion" in decide context.** Fixes snapshot staleness; can fold into change 1.
+5. **Reject:** S5, S6 as framed, S7-merge.
+
+**Ordering and measurement:** ship 1+2, then 3. Track time-average `running/cap` (the metric that matters — peak==cap was never in doubt), decides-per-execute (target ≤ ~0.3, down from 0.59), and valley depth. If average running hits ≥10/12, stop; if decide count explodes, your debounce is too short; if timeouts climb after S1, the per-target gate from Q4 is the missing piece, not more workers.

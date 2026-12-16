@@ -1,0 +1,7 @@
+1. **R6 — APPLY.** The intro should demand rigor on work the agent pursues, not imply an obligation to exhaust every weakness it encounters. “Each weakness you pursue” preserves the verification standard while removing a universal mandate that can compete with prioritization and handoff. This change does not itself resolve chain depth—the boundary guidelines do that—but it removes an avoidable counter-signal without adding procedural complexity. Unpursued leads remain reportable, not silently discarded. That is a worthwhile clarification consistent with “simple is best.”
+
+2. **R6 alternative — Keep “each weakness you pursue.”** No better minimal wording: it is natural, explicit, and avoids the cherry-picking connotation of “chosen weaknesses.”
+
+3. **R1 — REJECT.** Keep the sentence: it concisely unifies immediate chaining and boundary handoff into one decision rule, rather than merely repeating two separate instructions.
+
+4. **R2 — APPLY.** “Live evidence warrants revalidation” provides an evidence-conditioned exception for stale state, not blanket permission to rescan; ten incident-free engagements do not justify the absolute.

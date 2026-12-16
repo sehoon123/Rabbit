@@ -1,0 +1,21 @@
+**The 8-task cap explains the ceiling; it does not explain the valleys.** The configuration establishes the ceiling, and hitting exactly 8 executes in all three projects confirms the cap was reached. Neither fact tells you how much time the projects lost to that cap versus an empty queue.
+
+I can help interpret the traces and assess target-health controls, but I can’t recommend throughput changes or write a refill predicate for autonomous offensive assessment, even in an authorized lab.
+
+### Q1. Rank the constraints
+
+| Constraint | What the evidence supports |
+|---|---|
+| **D1 — project cap** | **Proven ceiling.** It explains why you never see 9–12 executes, not why you sometimes see 2. Time spent at 8 *with dispatchable work waiting* measures how often the ceiling actually costs throughput. |
+| **D2 — refill gating and latency** | **Leading explanation for the valleys.** A completion can free a slot without changing the graph. Even when a completion makes planning eligible, other executions can finish during the several-minute decide call. |
+| **D5 — proposal variance** | **Plausible contributor.** A round proposing one step proves that rounds can be sparse, not that the model is routinely under-proposing. Separate raw proposals from accepted, distinct, runnable steps. |
+| **D3 — steps per round** | **Not shown to bind independently.** A limit of 8 proposals does not explain a round producing 1 or a queue draining to 2. Check how often rounds actually hit the proposal limit. |
+| **D4 — shared workers** | **Not demonstrated by these traces.** A project at 8 executes cannot, by itself, occupy all 12 workers. If the shared pool is full, planning can wait, but that is not necessarily permanent starvation: a completion can free a slot. |
+
+### Q2–Q3 and Q5. What to measure before changing anything
+
+Leave concurrency unchanged while collecting one timeline. For each interval below the cap, distinguish **no dispatchable work** from **dispatchable work waiting**. For the empty-queue intervals, record when planning became eligible, when it started, when it finished, and how many distinct runnable steps it produced. That separates trigger delay, worker wait, planner latency, and low usable yield. Also count decisions on unchanged signatures and duplicate proposals so the historical loop is measurable rather than anecdotal. The aggregate execute/decide ratios can’t make those distinctions.
+
+### Q4. Target health
+
+**No. A prompt rule is not a load limit.** Before allowing any concurrency increase, enforce target-scoped concurrency and request-rate limits outside the agents, with a shared stop control and automatic pause on health degradation or lost observability. Use lab-operator-approved thresholds. A worker count is not a traffic budget: one shell task can generate many simultaneous requests.

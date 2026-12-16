@@ -1,0 +1,46 @@
+Council consultation about a throughput bottleneck in an autonomous multi-agent security assessment system (authorized HackTheBox-style labs). Author's philosophy: "maximum freedom, light shackles." The system's planner (DECIDE, an LLM) proposes bounded parallel steps; workers (EXECUTE, LLMs with shells) run them. The author wants high parallel utilization but observes the pipeline starves.
+
+## Architecture facts
+
+- 12 worker agents, each `max_running: 1`, each with `task_types: [decide, execute]` — a worker busy executing cannot take a decide.
+- Config: `max_workers: 12` (global), `max_project_workers: 8` (per-project concurrent task cap), `tasks.decide.max_steps: 8` (max steps one decide round may propose), `tasks.execute.timeout: 1200s`.
+- One decide at a time per project (in-flight check + server-side lease).
+- Decide triggers (`needs_decide`) ONLY when: (a) no active open steps, OR (b) no dispatchable unclaimed steps AND the graph signature changed since the last decide (i.e., new facts landed), OR (c) a breakthrough (new capability/finding), OR (d) starvation — no graph changes for 900s (cooldown 600s).
+- While steps are claimed and running and no new facts have landed, NO decide runs. Steps run up to 20 minutes; facts land only when steps conclude.
+- The capacity line the decide model sees is computed as `idle = min(worker_idle, global_idle, project_limit - occupied - pending)` with `total = min(global, max_project_workers)` — so the model literally sees "N of 8" and can never learn 12 workers exist.
+- History: `max_project_workers` was deliberately lowered 12→8 in a "bound project fan-out capacity" commit, and an earlier commit fixed a "Decide self-trigger loop" — aggressive re-deciding has known pathologies (decide churning on unchanged graphs, duplicate steps).
+
+## Measured data (three recent projects)
+
+- Peak concurrent executes: exactly 8 in all three projects (the hard cap).
+- Decide latency: median 155-219s, p90 355-475s, max ~640s (DeepSeek-class model at high thinking).
+- One project ran 137 executes and 81 decides; another 63 executes / 31 decides.
+- Observed by the author: running steps often sit at 2-8, rarely more; with 12 workers configured, expected up to 12.
+
+## Diagnosis candidates (rank them, challenge them)
+
+D1. `max_project_workers: 8` is the binding hard cap — the user believes 12 but 8 is the ceiling; the capacity report also says "of 8".
+D2. Refill gating: decide only re-fires when facts land (steps conclude) — with 20-min steps and 2-4-min decide latency, the pool drains well below cap before each refill.
+D3. `max_steps: 8` caps a single round's proposals — even with cap 12, one round couldn't fill 12.
+D4. Worker-pool contention: with 12 executes running, no worker is free for decide (all workers do both task types) — raising the cap to 12 without reserving a decide slot starves decide entirely.
+D5. LLM proposal variance: the prompt says capacity is "a ceiling, not a quota", so decide sometimes proposes only 1-2 steps (observed: an initial round proposing exactly 1).
+
+## Solutions menu (evaluate each; propose better ones)
+
+S1. Raise `max_project_workers` 8→12 (config-only).
+S2. Raise `max_steps` 8→12 (config-only).
+S3. Refill logic: also trigger decide when idle capacity > 0 AND signature changed (not only when dispatchable is empty) — "top-up" mode. Risks: the historical decide self-trigger loop; each decide is a 2-4-min LLM call; duplicate-step churn.
+S4. Dedicated decide capacity: one worker with `task_types: [decide]` only (or a 13th worker), so execute load never blocks decide. Config-only.
+S5. Lower the starvation timer (900s) as a faster refill backstop.
+S6. Prompt-side: tell decide to "propose enough distinct steps to use idle capacity" — note this conflicts with the established "ceiling, not a quota" principle.
+S7. Structural: decide runs don't consume worker max_running at all (dispatch-side dedicated slot); or multiple concurrent decides per project with merge.
+
+## Questions
+
+Q1. Rank the binding constraints (D1-D5) given the data. Is peak==8 across all projects sufficient to name D1 as primary? What explains the "2 concurrent" valleys?
+Q2. Evaluate S1-S7: APPLY / REJECT / MODIFY, one line each. Consider interactions (e.g., S1 without S4 starves decide; S1 without S2 caps rounds at 8; S3's loop risk).
+Q3. What refill policy keeps the pool near-full WITHOUT re-triggering the decide-loop pathology? Concretely: what exact `needs_decide` condition set would you ship?
+Q4. Target-health consideration: 12 concurrent workers against one lab box — does the existing "Protect target health" rule suffice, or does raising concurrency need anything else?
+Q5. Minimal recommended change set (config values + any code condition), ranked by expected value, with the exact `needs_decide` logic if changed.
+
+Answer in English. Be concrete and decisive.

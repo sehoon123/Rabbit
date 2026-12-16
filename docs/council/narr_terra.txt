@@ -1,0 +1,59 @@
+## Q1. Diagnosis
+
+**The central failure is evidence promotion across a handoff:** a conclusion about one question—service identity—was promoted into a conclusion about a different question—exploitability. The structured result preserved the distinction; the headline did not, and consumers gave the headline decision-making weight.
+
+- **A is the missing invariant**, rather than a proven root cause: every claim, including a headline, must be no broader than its supporting evidence.
+- **B is a plausible trigger and amplifier.** The missing result created uncertainty, while the prompts gave conflicting pressure about finishing. One case does not establish how much that pressure caused the wording.
+- **C is a contributing planning defect.** The criteria blurred identification, impact and closure. But “capture an admin action” and “no exploit payloads” are not necessarily contradictory: an action might be observable without a payload. The actual defect is that the criterion did not establish how its claimed conclusion could be supported within the constraint. A benign conclusion is not inherently invalid if independently supported.
+
+## Q2. F1–F7
+
+| Fix | Verdict | Reason |
+|---|---|---|
+| **F1** | **MODIFY** | Apply evidence scope to *all claims*, including headlines. Don’t require every negative to come from a failed test: other direct evidence may support one. A failed probe alone also may not justify a broad negative. |
+| **F2** | **REJECT as written** | A mixed Fact can be inconclusive overall yet contain valid scoped negatives. Require the headline to distinguish confirmed outcomes from unresolved questions, not to suppress those negatives. |
+| **F3** | **APPLY** | Record what is known about issuance, interruption, returned or partial output, and execution state. “No result returned” does not prove the command stopped—or that the target hypothesis failed. |
+| **F4** | **MODIFY** | A constraint preventing a test cannot itself establish safety. Record the remaining question as open where unresolved; don’t require *every* identification-only step to create the same exploitability lead regardless of existing evidence. |
+| **F5** | **MODIFY** | Require criteria achievable within constraints and closure justified by evidence. Permit identification-only success; don’t equate completing that step with resolving every downstream question. |
+| **F6** | **MODIFY** | Repeat the interruption and scoped-claim rules at wrap-up, but don’t ban all negative language in inconclusive Facts. Retain confirmed partial evidence even when the core question is unresolved. |
+| **F7** | **REJECT as a blocking regex** | It cannot reliably distinguish an unsupported broad negative from a scoped result, quotation or negation. An advisory lint may be useful, but needs human review and measurement. |
+
+F1 and F2 are not equivalent: status consistency alone cannot validate a broad claim in a `supported` Fact, and a single status cannot describe every subtest in a mixed Fact. These are evidence rules, not method prescriptions.
+
+## Q3. Prompt versus state
+
+Use **prompt rules at both production and consumption**, with the wrap-up repetition justified by its unusual interruption context. The existing planner rule is close, but needs to say explicitly that a headline is not independent evidence.
+
+State can prevent treating an `inconclusive` **core result** as a conclusive negative for that same question. But the present scalar `test_result` cannot establish which claim a status applies to, whether a `supported` conclusion is justified, or which scoped subtests succeeded within a mixed Fact. It is also optional. Therefore, neither the field nor a prose regex can fully enforce claim–evidence alignment. Don’t discard confirmed partial findings merely because the overall result is inconclusive.
+
+## Q4. Minimal change set, ranked
+
+### 1. `tasks/execute.py` — append to the wrap-up prompt
+
+> For each material unfinished tool call, report what is known: not issued, issued with no result returned by the deadline, or interrupted if confirmed, plus any partial output and whether its execution state is known. A missing result alone is not evidence that the target-side hypothesis failed. Regardless of `test_result`, distinguish confirmed outcomes from unresolved questions in `description`, including its headline.
+
+This is deliberately local repetition at the failure point. Preserve the existing instruction to emit confirmed partial findings and capabilities.
+
+### 2. `execute.md` — add one Operating Guidelines bullet
+
+> - **Scope every claim to its evidence**: in `description`, including the headline, distinguish confirmed outcomes from untested or inconclusive questions. State negatives only as broadly as the evidence and tested conditions support; identification, a method constraint, or a missing result alone does not establish safety or absence of impact.
+
+A suitable headline for the example would be: **“Internal message bus identified; exploitability untested; probe result not returned by deadline.”**
+
+### 3. `decide.md` — replace the existing Evidence hierarchy bullet
+
+> - **Evidence hierarchy**: direct target observations outweigh third-party notes or tags—never drive multi-step campaigns from unverified external claims. Check headlines against the Fact’s status and supporting text: `not_observed` rules out only the conditions tested; `inconclusive` does not resolve the Step’s core question, though a completed subtest may support its own scoped conclusion.
+
+### 4. Report generator prompt — add where its instructions are defined
+
+The report prompt was not provided, so the path is unknown. If it independently consumes Facts, add:
+
+> Treat headlines as summaries, not independent evidence. Scope every conclusion to the supporting Fact text and tested conditions; distinguish confirmed observations from unresolved questions, regardless of `test_result`.
+
+Without a consumer-side rule there, fixing only the planner leaves the other identified handoff exposed.
+
+### 5. `decide.md` — append to **Write boundary-scoped, autonomous Steps**
+
+> Make success and negative criteria achievable with evidence obtainable under the stated constraints. Identification alone does not establish safety or close an untested question; record unresolved questions as open leads.
+
+I would not add F7 machinery initially. Test these changes against mixed Facts, scoped negatives, missing results and broad claims under both `inconclusive` and `supported`; add advisory validation only if measured failures justify it.

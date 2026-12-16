@@ -1,0 +1,48 @@
+## Q1. Classification
+
+| Edit | Decision | Reason |
+|---|---|---|
+| 1 | **LIGHTEN** | Keep the interruption safeguard, but avoid prescribing a phrase list or treating partial evidence from an interrupted call as invalid. |
+| 2 | **LIGHTEN** | Keep evidence provenance and scope; remove the word list and blanket ban on negatives in inconclusive Facts. |
+| 3 | **LIGHTEN** | Require criteria to be decidable with permitted methods and distinguish identification from closure, without enumerating cases. |
+| 4 | **REJECT as drafted** | Structured labels are not infallible, and `description` can contain direct evidence—not merely unsupported prose. The current reader rule already guards the specific inconclusive-closure failure. |
+
+Exact lighter wording for edits 1–3 is in Q3.
+
+## Q2. Self-critiques
+
+**(a) Yes, remove the list.** It can be read as illustrative rather than a blacklist, but the provenance rule does the work without inviting synonym-shopping.
+
+**(b) Yes, remove the blanket clause—but the stated logic is wrong.** An `inconclusive` or `execution_error` Fact can contain valid partial observations. For example, “the authenticated request returned 403; other access paths remain untested” is a legitimate scoped result even when the overall question is inconclusive. The provenance rule permits it; the blanket clause forbids it.
+
+**(c) Constructive is better, but not quite that version.** “Never that the surface is closed” would also prohibit evidence-backed closure. Requiring the criterion to describe Fact content is unnecessary. The Q3 wording instead forbids treating identification *alone* as ruling out exploitability.
+
+**(d) Challenge.** A reader constraint still costs freedom if it tells the planner to disregard valid observations because a label is wrong or incomplete. An `inconclusive` label should not itself close the overall question, but independently supported partial observations remain usable. On a genuine conflict, inspect the evidence and flag or resolve the discrepancy.
+
+**(e) Yes: three targeted changes.** Keep the wrap-up, worker provenance, and planner criterion changes; omit the proposed reader addition. The existing reader hierarchy already says `inconclusive` rules out nothing. Read that as a statement about the overall result, not a ban on using evidenced partial observations.
+
+## Q3. Minimal final set
+
+These three changes address the three failure points without relying on an assumption that the wrap-up always inherits the normal worker prompt. Prompt instructions reduce risk; they do not guarantee compliance.
+
+### 1. `tasks/execute.py` — replace the wrap-up’s final instruction
+
+```text
+Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed, else "inconclusive". State what remains undetermined and, if known, whether pending checks ran, returned output, or were interrupted; interruption or an unreturned call is not itself negative evidence:
+```
+
+### 2. `execute.md` — add under Output Format
+
+```text
+- **Ground conclusions in evidence**: scope negative or benign conclusions to the conditions supported by evidence, and leave untested questions open. An interrupted or unreturned call is not itself negative evidence.
+```
+
+### 3. `decide.md` — replace the specified phrase
+
+```text
+...target surface, a success criterion decidable either way using methods the Step permits, and `from` Fact IDs—let Execute choose concrete commands. Identifying a surface alone does not rule out its exploitability.
+```
+
+## Q4. Shackle test
+
+**None of the three surviving edits is a cage.** Each constrains an evidentiary boundary while leaving method and expression open. The original edit 2’s blanket language ban and edit 4’s instruction to trust fields over prose cross that line.

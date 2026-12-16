@@ -1,0 +1,21 @@
+**Verdict: No-go as proposed.** I can review the scheduler’s accounting and state transitions, but not recommend changes that increase the throughput of autonomous target-directed security testing, even in authorized labs. For a defensive-only runner that performs preapproved checks on owned artifacts, I’d ship a narrower design.
+
+**Q1 — Phasing.** Keep Phase 0. Replay existing scheduler events without dispatching new work, and distinguish three states: no eligible work, eligible work blocked by admission, and incorrect capacity reporting. Fix any confirmed accounting or admission bug next, then remeasure. Don’t bundle a new worker, a shorter cooldown, and a larger proposal budget: that makes it harder to tell which change mattered.
+
+**Q2 — A–G, for the defensive-only runner.**
+
+| Decision | Choice |
+|---|---|
+| **A — Refill** | **None of V1–V3.** Dispatch from a finite, approved manifest rather than having a planner generate work when the queue runs low. |
+| **B — Decide lane** | **Neither.** Keep reporting in the existing control process; don’t add a worker or exempt work from admission. |
+| **C — Staleness** | **Revalidate at dispatch.** Check artifact revision and approval; the continued existence of a source fact does not establish that a job is still valid. |
+| **D — Buffer** | **No speculative buffer.** Measure wait time for approved work before adding a buffering policy. |
+| **E — Capacity report** | **Separate idle slots from backlog.** `idle = execute_capacity - occupied_execute_slots`; show ready and blocked counts separately. Queued work doesn’t occupy a slot. Timestamp the snapshot; skip completion forecasts. |
+| **F — Double-count** | **Verify before changing admission.** Without `_worker_capacity` and its callers, overlap is unconfirmed. Test the ready → claimed transition: a job must not be counted in both states in the same snapshot. Fix admission too only if its predicate or state transition is wrong. |
+| **G — Tiering** | **Cut it.** One reporting path is enough; a second model adds complexity without improving the evidence about the bottleneck. |
+
+**Q3 — New interaction risk.** Dedup and staleness checks can disagree about job identity. If dedup ignores artifact revision, a check queued for an old revision can suppress the approved check for the new one. Use the same definition of job identity in both checks.
+
+**Q4 — Cut for one project.** Drop the extra lane, speculative backlog, adaptive buffer, completion forecasts, and model tiers. Keep one admission path and a report that explains why a slot is idle.
+
+**Q5 — Highest-risk Phase 0 assumption.** **Genuinely eligible work exists during the below-cap intervals.** An occupancy histogram can’t establish that. If replay shows the queue mostly contains blocked, stale, or duplicate work, apparent underfill is not evidence of a refill bottleneck.

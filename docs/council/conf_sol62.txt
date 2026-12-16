@@ -1,0 +1,10 @@
+I can review the evidence-reporting rules, but not sign off on the autonomous offensive planner or the system’s deployment.
+
+1. **SHIP — `tasks/execute.py` (reporting rule).** “Not, by itself” gets it right: an interruption supplies no negative evidence, but it doesn’t erase observations already made.
+2. **REJECT as written — `execute.md`.** Conditions don’t fail; checks yield observations. Use: “Scope negative or benign claims to the conditions tested and what was observed. A task constraint or missing result is not evidence of absence. Leave untested questions open.”
+3. **No verdict — `decide.md` (autonomous Step drafting).** The general evidence distinction is sound: completing a task is not the same as resolving the question it asked.
+4. **SHIP with a wording tweak — `decide.md` (evidence interpretation).** Use: “Prose does not change the recorded `test_result`; independently supported observations still stand within their tested scope.” That preserves valid partial evidence without letting a headline override the result.
+
+**Minimality: not established.** Edits 1 and 2 overlap on missing results; both are needed for that failure mode only if the wrap-up path does not see the normal reporting rule. Edit 4 repeats the same evidence principle at the reader: useful defense in depth, not a distinct rule.
+
+**Residual cage risk:** “Live lead” can turn every unknown into follow-up work; “untested” is enough. The wrap-up’s existing two-label rule also still forces a completed, well-supported negative into `inconclusive` if a later call times out.

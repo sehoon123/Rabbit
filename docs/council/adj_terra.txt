@@ -1,0 +1,13 @@
+- **P1 — APPLY:** The intro and Handoff bullet already cover direct wins and boundary handoffs.
+- **P2 — APPLY:** Remove the re-test nudge; the existing `inconclusive` wording also needs correction, noted below.
+- **P3 — APPLY:** Keep the health constraint without prescribing the planner’s alternative work.
+- **P4 — REJECT:** A success criterion can support a scoped negative; demanding refutation is too strong for every boundary transition.
+- **P5 — APPLY:** Explicit prerequisites make findings and assets usable by peers with only graph context.
+- **P6 — REJECT:** “Any state” and exact locations are too broad; disclose known, material changes and cleanup status instead.
+- **P7 — APPLY:** The prohibition on stacking load stands without prescribing a recovery tactic.
+- **P8 — REJECT:** Correlating earlier Facts is a useful graph-use standard, not a prescribed test method.
+- **P9 — REJECT:** Citing assets is not the same as building on them; the rewrite also ambiguously demands citations for all Findings.
+
+**Ranked net set:** P5, P1, P2, P3, P7.
+
+**Separate correction for P2:** An `inconclusive` Fact establishes no negative; scope `not_observed` to the conditions tested.

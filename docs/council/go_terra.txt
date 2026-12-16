@@ -1,0 +1,9 @@
+1. Per edit:
+   - Edit 1: **SHIP**
+   - Edit 2: **SHIP**
+   - Edit 3: **SHIP**
+   - Edit 4: **SHIP**
+
+2. No new material interaction risk. A criterion decidable in principle does not require a definite result when execution is interrupted.
+
+3. **Yes, ship the set.**

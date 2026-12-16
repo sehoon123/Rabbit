@@ -1,0 +1,23 @@
+Design review of two strategy prompts for an autonomous multi-agent security assessment system (authorized HackTheBox-style labs only). This is the FINAL screening round, and it uses a specific lens — the author's design philosophy, verbatim: "keep the prompt SIMPLE and give the agent MAXIMUM AUTONOMY."
+
+What that means concretely: the prompts should set goals, boundaries, and evidence standards — and let the LLM decide methods itself. A good bullet states WHAT must hold (a boundary, a standard, a coordination rule); a bad bullet prescribes HOW to work (method micromanagement) or does the agent's thinking for it.
+
+CONTEXT: DECIDE is the planner (inspects a project graph; proposes up to 8 bounded parallel steps). EXECUTE is the worker (works one step; returns a structured Fact). Multiple workers run in parallel against shared lab infrastructure. The author has ALREADY REJECTED (do not re-propose): scope-enforcement bullets, "investigate unidentified services" bullets, open-ended revalidation exceptions, and all schema/subsystem changes.
+
+Answer these questions ONLY:
+
+(a) OVER-CONSTRAINT: which current bullets micromanage method rather than setting boundaries/standards? For each candidate: quote it, classify it (boundary / method / mixed), and say REMOVE, LOSEN, or KEEP with one-line reasoning. Note: method guidance that prevents inter-agent coordination failures or irreversible damage may still be load-bearing — flag it as such.
+
+(b) EMPOWERMENT GAPS: is anything missing that would increase the agents' effective autonomy (information they need to make their own good decisions, permissions they lack, decisions currently made for them that they could make themselves)? Maximum 3, one bullet each.
+
+(c) VERDICT: given the maximum-autonomy philosophy, is the current balance right? One short paragraph. If the prompt set is already well-balanced, say so plainly — that is a respected answer.
+
+Hard constraints: prompt-bullet-level changes only; respect density; no machinery, no schemas, no multi-paragraph additions.
+
+=== PROMPT 1: decide.md (planner, current) ===
+{DECIDE_MD}
+
+=== PROMPT 2: execute.md (worker, current) ===
+{EXECUTE_MD}
+
+Answer in English. Be concrete and critical.

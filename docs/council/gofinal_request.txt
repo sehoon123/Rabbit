@@ -1,0 +1,35 @@
+LAST council pass before shipping four prompt edits. System: autonomous multi-agent security assessment (authorized HackTheBox-style labs). Author's philosophy: "maximum freedom, light shackles that steer" / "shackle the warrant, never the verdict space." Two prior rounds cut all blacklists, blanket bans, mandated phrases, and field-authority rules; a confirmation round folded in three refinements (noted below). This is the final go/no-go.
+
+The four FINAL edits:
+
+EDIT 1 — tasks/execute.py, time-limit wrap-up prompt. Replace the final instruction sentence:
+CURRENT: 'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed, else "inconclusive": '
+FINAL:   'Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed; otherwise use "inconclusive"—or `not_observed` only where a known-good control showed the probe could have detected it—and state what remains undetermined. An interrupted call or missing result is not, by itself, evidence against a hypothesis: '
+(Refinement folded: the old binary supported/inconclusive split banned legitimate controlled negatives on the wrap-up path; this cites the existing control rule instead.)
+
+EDIT 2 — execute.md, Output Format section, new bullet:
+"- **Match prose certainty to tested evidence**: ground negative or benign conclusions in what was actually tested and observed—scoped negatives are strong, reusable results, and an unscoped definitive is valid only for a hypothesis this step actually tested. A Step constraint or an interrupted/unreturned tool call is not evidence of absence—leave the untested question open."
+(Refinements folded: "conditions that failed" → "actually tested and observed" (benign claims don't come from failed probes); dropped "as a live lead" (risked mandating follow-up work for every unknown).)
+
+EDIT 3 — decide.md, "Write boundary-scoped, autonomous Steps" bullet. Replace the segment:
+CURRENT: "...target surface, a success criterion decidable either way, and `from` Fact IDs—let Execute choose concrete commands."
+FINAL:   "...target surface, a success criterion decidable either way under the Step's own methods (it describes what the Fact will contain, not a claim that the surface is closed), and `from` Fact IDs—let Execute choose concrete commands."
+(Refinement folded: noun-phrase form. Known dissent on record: one reviewer worried "decidable either way" pressures binary outcomes; majority held that an undecidable criterion can never be settled and reopens a re-proposal loop.)
+
+EDIT 4 — decide.md, "Evidence hierarchy" bullet. Replace the tail:
+CURRENT: "A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; `inconclusive` rules out nothing."
+FINAL:   "A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; an `inconclusive` label alone rules out nothing. Do not infer closure from prose that names no tested condition."
+(Refinement folded: dropped "Prose never upgrades `test_result`" (label-authority risk); the surviving sentence is directional — unprovenanced prose has no closure force — without making fields override evidenced subresults.)
+
+Questions — answer ONLY these:
+1. Per edit: SHIP or REJECT (one line). A REJECT needs a fatal flaw, not a preference — after three rounds, wording preferences have been exhausted.
+2. Is there any NEW interaction risk between the four edits as a set (not visible per-edit)?
+3. Final answer: ship the set, yes or no.
+
+=== CURRENT decide.md ===
+{DECIDE_MD}
+
+=== CURRENT execute.md ===
+{EXECUTE_MD}
+
+Answer in English. Be brief and decisive.

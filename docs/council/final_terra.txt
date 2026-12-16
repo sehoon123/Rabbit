@@ -1,0 +1,7 @@
+1. **R6 — APPLY.** “Every weakness” can suggest ownership of all discovered leads, even where the operational rules call for a handoff. “Each weakness you pursue” better scopes the mandate to the worker’s chosen work without excusing half-verified work on that path. It does not, by itself, resolve every possible tension with “never stop,” but the explicit boundary-handoff rule remains the controlling operational guidance.
+
+2. **R6 alternative:** No better minimal wording; use “each weakness you pursue.”
+
+3. **R1 — REJECT.** Keep the sentence: it concisely reconciles immediate chaining with boundary handoff before the detailed rules.
+
+4. **R2 — APPLY.** Live evidence is a reasonable threshold for revalidation; the absence of an observed incident does not make stale assets impossible.

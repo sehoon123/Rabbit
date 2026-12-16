@@ -1,0 +1,17 @@
+I'm designing the planning prompt for an autonomous assessment agent used in authorized, isolated security training labs (HackTheBox-style). This is a tooling/prompt-engineering design question about how a planner LLM allocates its next investigation steps. The system runs only against lab environments within their terms of service, and my question is about a generic software-assurance principle, not about any specific technique.
+
+The planner (an LLM) inspects a project knowledge graph (recorded facts, completed steps, goals) and proposes the next bounded investigation steps (up to 8 in parallel), balancing depth-first chains with concurrent breadth.
+
+Observed failure mode: in one lab exercise, the agents had characterized a web application and captured the host's full listening-port listing, but never followed up on an unidentified high TCP port belonging to another deployed service's internal component — which was the intended next step of the exercise. Instead the planner kept re-proposing credential-reuse and password-guessing hypotheses against already-known surfaces, wasting hours.
+
+My hypothesis: the planner lacks an explicit "understand the deployed services first" heuristic. In any domain (web, mobile, network, directory services, binary analysis), an analyst must understand what a service is and how it works (version, architecture, internal interfaces, adjacent processes) before judging where its weaknesses might be.
+
+Proposal: add ONE concise sentence to the planner prompt's strategy section, e.g.:
+"Before judging where weaknesses lie, ensure every deployed service/technology is actually understood (version, architecture, internal interfaces); unidentified surfaces such as unknown listening ports or processes deserve a bounded characterization step before being dismissed."
+
+Questions:
+1. Is this a good idea? Critique it. What new failure modes could it introduce (redundant recon loops, wasted step budget, conflicting with depth-first strategy)?
+2. Propose the best concise wording (one or two sentences max — it must fit a dense strategy bullet list that already has bullets like "Depth first, with concurrent breadth" and "Treat worker capacity as a ceiling, not a quota").
+3. Is a prompt sentence the right mechanism, or is there a better design (e.g., tracking a per-service "characterized" state in the graph so the planner sees which surfaces are still unexplained)?
+
+Be concrete and critical. Answer in English.

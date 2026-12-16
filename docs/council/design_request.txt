@@ -1,0 +1,47 @@
+Design review round: a throughput-fix plan for an autonomous multi-agent security assessment system (authorized HTB-style labs) has been drafted from your prior input. Now debate the DESIGN itself — validate, find holes, converge. Author's philosophy: "maximum freedom, light shackles" (model freedom; harness machinery is acceptable).
+
+## Recap of the diagnosed problem (agreed last round)
+
+12 workers configured, but per-project cap is 8 and the decide refill pipeline sawtooths: batch-co-launched steps conclude together → a serialized 2-8min decide proposes against a stale occupancy snapshot → under-fill → repeat. Also: the capacity line shown to decide reports the same "of 8" as the hard cap; pending steps may double-count in idle computation; condition (b) (no dispatchable steps + signature changed) can fire no-op decides when steps are pending-but-capped.
+
+## The proposed design (debate this)
+
+PHASE 0 — Measure before committing: occupancy histogram (time-at-cap vs below), per-decide proposed-vs-dispatchable counts (to rule out narrow actionable frontier, D6), no-op decide count (fired with pending>0 or returned 0-2 proposals).
+
+PHASE 1 — Config-only: add a 13th worker with `task_types: [decide]` only (12 remain `[execute]`); `max_workers: 13`; `tasks.decide.max_steps: 16`; decide cooldown 600→60s with exponential backoff on low-yield rounds. Keep `max_project_workers: 8` for now.
+
+PHASE 2 — Scheduler code: backlog + low-watermark refill; capacity report fix; commit-time dedup.
+
+PHASE 3 — Config: raise `max_project_workers` to 12 (only after Phases 1-2).
+
+PHASE 4 — Optional depth: per-target-host semaphore (4-6 heavy steps/host) + rate budget + health-signal backoff; two-tier decide (fast cheap model for routine top-up refills; deep planner for drain/breakthrough/starvation).
+
+## Open design decisions (converge on one each)
+
+DECISION A — Refill predicate. Three variants emerged last round:
+  V1 (level-triggered, no signature gate): `needs_decide = !in_flight && cooldown_ok && (drain || breakthrough || queue < LOW_WATER(3) || starvation(900s))`; low-yield rounds back off exponentially (60→120→240→480→900). Proposal target shown to decide: `capacity + BUFFER(4) - running - queue`.
+  V2 (signature-gated debounce): keep current conditions; add top-up `(signature_changed && queue <= 2 && now - last_decide_end >= 480s)`.
+  V3 (revision-versioned): maintain a monotonic "meaningful revision" (new facts/capabilities/findings/outcomes only — NOT step claims or scheduler bookkeeping); snapshot-and-consume revision at decide START (empty results consume it); `supply_low = running + ready < capacity + buffer` triggers when revision is fresh.
+  Which ships? Consider: loop-safety, refill latency, no-op churn, implementation complexity in the existing scheduler (which already tracks signatures, last_decided, starvation, breakthrough).
+
+DECISION B — Dedicated decide lane: 13th config worker vs code-level exemption (decide tasks don't consume worker max_running). Config is instant but costs headcount and admission-layer subtleties (does the decide worker count against max_project_workers?); code exemption is cleaner but touches the worker-selection core. Which?
+
+DECISION C — Backlog staleness: queued steps proposed against an older graph may be invalidated by newer facts. Options: (i) revalidate queued steps at dispatch time (cheap: check from-facts still exist?), (ii) let decide prune/replace stale queued steps each round (it already can via step_updates abandon), (iii) ignore — steps are hypothesis-scoped and mostly still valid. Which?
+
+DECISION D — Buffer sizing: is `BUFFER=4` / `LOW_WATER=3` sane for 20-min steps, ~3min decide median, batch-cohort conclusions? Should the buffer instead be computed from measured completion rate × decide p90?
+
+DECISION E — Capacity report: show `total` = execute-eligible capacity (excluding decide lane), `idle = capacity - running - queue` with running/queue/pending disjoint, evaluated at commit time, plus queue depth. Anything missing (e.g., "steps nearing expected completion" to fix stale snapshots)?
+
+DECISION F — The pending double-count: verify whether `occupied` (claimed steps) and `pending_steps` (dispatchable) can overlap in the current `_worker_capacity` computation, and whether the fix belongs in the report only or in dispatch admission too.
+
+DECISION G — Tiered decide (Phase 4): worth it? It splits the planner brain (fast model may propose worse steps). Alternative: keep one model but reduce its latency only for top-ups by feeding a smaller context (recent facts only). Or reject tiering entirely?
+
+## Questions
+
+Q1. Is the phasing right? Would you reorder, merge, or cut phases (complexity budget vs the author's simplicity taste)?
+Q2. Decide A-G. One answer each, one line of reasoning.
+Q3. Any NEW interaction risk in the design as a whole (e.g., backlog + dedup + raised cap interacting; decide lane + multi-project behavior)?
+Q4. What would you cut as over-engineering for a system that typically runs ONE project at a time against ONE lab box?
+Q5. Final verdict: ship this design (with your A-G choices), yes/no, and the single highest-risk assumption to validate in Phase 0.
+
+Answer in English. Be decisive.

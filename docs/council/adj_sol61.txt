@@ -1,0 +1,19 @@
+P1 — **APPLY**: The intro and Handoff bullet already preserve direct wins and boundary handoffs; this middle sentence adds repetition, not a distinct obligation.
+
+P2 — **APPLY**: Preserve the scoped-negative standard without a redundant directive encouraging re-testing.
+
+P3 — **APPLY**: The health boundary and probe ceiling suffice; choosing alternative work belongs to the planner.
+
+P4 — **REJECT**: Coverage already requires testing the core question, not success; mandatory “refutation” risks overstating what scoped negatives establish.
+
+P5 — **APPLY**: Reproduction prerequisites are essential handoff information, distinct from verbatim evidence and availability constraints.
+
+P6 — **APPLY**: Target mutations affect peers’ baselines, and preserving shared state does not itself require disclosing those changes.
+
+P7 — **APPLY**: Remove prescribed recovery tactics; the remaining rule prohibits stacked load, not every individual heavy action.
+
+P8 — **REJECT**: Cross-Fact correlation is an evidence-integration standard that prevents graph amnesia, not a prescribed investigative technique.
+
+P9 — **REJECT**: Using existing assets is a substantive obligation; citing their provenance is not an equivalent replacement.
+
+**Ranked net set, highest value first:** P5 → P6 → P1 → P2 → P3 → P7.

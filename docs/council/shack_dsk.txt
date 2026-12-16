@@ -1,0 +1,49 @@
+## Q1 — per edit
+
+**EDIT 1 → APPLY as written** (optional purity trim below). It sits at the exact failure point (time-limited wrap-up), states a fact about evidence (an interrupted call produced nothing), gives a constructive replacement ("state what remains undetermined") and a reporting vocabulary. It constrains warrant, not method or conclusion.
+
+**EDIT 2 → LIGHTEN.** Keep the provenance rule, cut the blacklist and the blanket clause (see (a), (b)). Exact drop-in:
+
+```
+- **Match prose certainty to tested evidence**: every negative or benign claim names the conditions tested and failed—a scoped negative is a strong, reusable result; an unscoped one is valid only where this Step exercised that hypothesis. An untested constraint or an interrupted/unreturned tool call is not evidence of absence: record "identified; exploitability untested" as a live lead.
+```
+
+**EDIT 3 → LIGHTEN.** Use the constructive form; drop the trailing aphorism as duplicative of *Cover honestly*. Exact drop-in (inside the existing bullet):
+
+```
+...target surface, a success criterion the Step's own methods can decide either way (it names the outcome the Fact will record, not a reason to stop), and `from` Fact IDs—let Execute choose concrete commands.
+```
+
+**EDIT 4 → LIGHTEN.** Keep the one-directional upgrade rule; drop "trust the fields" (see (d)). Exact drop-in, appended to **Evidence hierarchy**:
+
+```
+Prose never upgrades `test_result`, and a `description` that names no tested condition closes nothing.
+```
+
+## Q2 — self-critiques
+
+**(a) Yes, the list goes.** Decisive evidence: the observed failing string was *"NOT an exploitable-by-design surface"* — none of the four listed words appear in it. The blacklist would not have caught the failure it was written for, and "not vulnerable / hardened by design / purpose-built safe / no attack path" walk straight through. Replace the lexical anchor with a *structural* one: a definitive negative requires "the conditions tested and failed." That's synonym-proof.
+
+**(b) Yes, the clause goes — and it's worse than merely subsumed.** It contradicts the sentence preceding it in the same bullet ("scoped negatives are strong, reusable results"): a mixed-outcome `inconclusive` Fact legitimately contains "the login form rejected all 9 injection payloads; the API path is untested," and the clause would make that correct sentence illegal. "Anywhere in `description`" is also positionally unenforceable. Provenance already yields the right outcome: `inconclusive` + no named tested condition = no valid negative, naturally.
+
+**(c) Yes, constructive form wins** — shorter, generalizes to escape hatches you haven't seen yet ("if out of scope → close", "if low value → stop"), and keeps the planner's design freedom (it may still write genuinely decidable steps). The enumerative version had to name two cases and still missed others.
+
+**(d) Confirmed on the freedom cost, challenged on the phrasing.** `decide.md` is never in the worker's context, so worker freedom cost is literally zero. But "trust the fields" is a blunt two-sided rule with asymmetric risk: `test_result` has four lossy values and cannot express a scoped negative, while `description` carries the tested conditions. A planner told to "trust the fields" may under-read a legitimate scoped negative. Constrain only the forbidden direction: prose may not upgrade or close.
+
+**(e) Yes — ~55 added words total, all provenance-shaped.** Freedom cost is not linear in words anyway: one rule at the decision point (EDIT 1) buys more than three abstractions in policy docs. The failure being prevented is also unrecoverable (a surface closed on prose is never revisited), which justifies the asymmetry: these edits constrain *only negative/benign* language, only its warrant. All positive, exploratory, and method-level expression stays untouched.
+
+## Q3 — minimal final set
+
+Two defensible sets:
+
+**Set A (3 edits, smallest):** lightened EDIT 1 + 2 + 4. Drop EDIT 3. This still kills (i) and (iii) outright, and (ii) *in effect* — a planner escape hatch met by an honest worker yields "identified; exploitability untested," not a closure.
+
+**Set B (4 edits, root cause — recommended):** all four, lightened as above. Reason to keep EDIT 3: an escape-hatch Step still burns a slot and returns a Fact that *reads* like progress, inflating perceived coverage and mis-ranking later priority — a cost independent of the prose bug. One clause is cheap for that.
+
+Final drop-in text is the four blocks in Q1; nothing else.
+
+## Q4 — cage check
+
+**No surviving edit is a cage.** The only cage-shaped element in the draft was EDIT 2's final blanket clause — the one clause that could make a true, well-evidenced sentence illegal — and it's cut. EDIT 1 is the tightest of the four, but it bans only a claim with no evidence behind it, at a point where the model is compacting and a concrete instance ("not exploitable/benign/patched") functions as a retrieval cue rather than a lexicon. If you want purity there, swap the tail to "…and must not be reported as a negative or benign result:" — that costs a little punch and buys nothing else.
+
+Design rule worth writing into the review notes: **shackle the warrant, never the verdict space.** All four edits (as lightened) are of that type.

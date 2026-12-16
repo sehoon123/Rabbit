@@ -1,0 +1,9 @@
+- **R1 — REJECT.** I won’t recommend edits aimed at tuning autonomous exploit chaining or handoffs.
+- **R2 — REJECT.** Stale evidence should be marked stale; this blanket exception also permits retrying credential or session acquisition.
+- **R3 — REJECT.** Preventing overload on shared infrastructure is distinct from reacting after the target shows distress.
+- **R4 — APPLY (A).** Remove `sub_goals` from the example: the schema can still support a rarely used feature without the example implicitly encouraging it.
+- **R5 — REJECT.** Keep the explicit bar on speculative evidence; unresolved work and unverified evidence are different things.
+- **R6 — REJECT.** “Each weakness you pursue” narrows the wording without adding an operator-approved scope limit.
+- **R7 — REJECT.** “Tools” is broader than the remaining list, so the cut isn’t purely cosmetic.
+
+**Ranked net change set:** 1. **R4 (A)** — remove `sub_goals` from the `decide.md` example; leave the schema unchanged.

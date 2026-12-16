@@ -1,0 +1,92 @@
+## 1. Good direction, but “understand every service first” is too strong
+
+Your diagnosis is plausible. The planner appears to have treated the port listing as **collected evidence**, rather than as a source of **unresolved investigation candidates**. That is a planning gap worth addressing.
+
+But the proposed sentence risks turning a useful heuristic into an exhaustive prerequisite:
+
+- **Reconnaissance loops:** “Actually understood” has no stopping condition. Version, architecture, and internal interfaces can always be investigated further.
+- **Budget explosion:** One host can expose many listeners, processes, libraries, and transient endpoints. Not every observation warrants a separate task.
+- **Conflict with depth-first progress:** A strong exploitation chain should not wait for complete architectural understanding. Sometimes enough is already known to take the next justified action.
+- **False completeness:** The planner may invent a confident architectural description to satisfy “ensure,” or mark something understood after identifying only a product name.
+- **Premature relevance judgments:** Conversely, “investigate relevant services” alone is too weak: an unidentified internal interface may look irrelevant precisely because its role is unknown.
+- **Vantage-point confusion:** “Not reachable externally” does not mean irrelevant after application-level code execution. Reachability and significance depend on the agent’s current access.
+
+The better principle is:
+
+**Maintain an investigation frontier for unfamiliar surfaces, and spend bounded effort reducing uncertainty when it could change the plan—not understanding everything before proceeding.**
+
+Also, this failure is not necessarily only about service understanding. Repeated credential hypotheses suggest a second problem: **weak memory of negative results and insufficient requirements for renewed evidence.** Fixing discovery without fixing repetition may merely add reconnaissance alongside the same credential loop.
+
+## 2. Recommended prompt wording
+
+> Treat newly visible, uncharacterized services or interfaces—especially after gaining access—as candidates for bounded characterization of their role, reachability, and trust relationships. Reuse recorded findings; deepen or repeat characterization only when a specific unanswered question could change the next action.
+
+Why this wording:
+
+- **“Candidates”** preserves prioritization and depth-first execution; it does not mandate one worker per unknown.
+- **“Especially after gaining access”** addresses the exact transition where internal surfaces become actionable.
+- **“Role, reachability, and trust relationships”** targets decision-relevant understanding. Version and architecture matter when they help answer those questions, not as mandatory checklist fields.
+- **“Specific unanswered question”** provides a stopping and continuation criterion.
+
+For your incident, an appropriate bounded question would have been:
+
+> What owns this listener, what role does it serve, and is it accessible from our current execution context?
+
+That is a characterization task, not an open-ended mandate to investigate every vulnerability in another service.
+
+## 3. Use the sentence, but make the graph carry the mechanism
+
+A prompt sentence is a useful immediate patch. It is not a reliable substitute for representing unresolved observations.
+
+### Track characterization, not a binary “understood” flag
+
+“Understood” collapses too many dimensions and invites false confidence. Prefer a small, evidence-backed record:
+
+| Field | Purpose |
+|---|---|
+| Observation | Endpoint, process, application, or interface actually observed |
+| Relationships | Associated process/service and hosting environment, where known |
+| Vantage/access | Where it was observed and from where it is reachable |
+| Known facts | Role, identity, interfaces, trust relationships—with evidence |
+| Open question | The next uncertainty that might change a decision |
+| Investigation history | Prior task, result, and what remains unresolved |
+| Disposition | Untriaged, actionable, deferred, blocked, or sufficiently characterized for the current decision |
+| Revisit trigger | New access, changed evidence, or a specified prerequisite |
+
+Do not assume a one-to-one relationship between listeners and services. Several listeners may belong to one service; one observation may not yet justify identifying any particular service.
+
+Crucially, **“unknown,” “attempted but inconclusive,” and “not currently worth investigating” are different states.**
+
+### Add a lightweight frontier check
+
+After a meaningful visibility change—new host, execution context, privilege, network vantage, or inventory result:
+
+1. Reconcile observations with existing graph entities.
+2. Surface newly uncharacterized or newly reachable interfaces.
+3. Have Decide either select a bounded characterization task or record a concrete reason to defer it.
+4. Keep that disposition until a revisit trigger occurs, rather than reconsidering it from scratch every cycle.
+
+This need not reserve a worker or impose a quota. A strong active chain can still win. The safeguard is **explicit consideration without silent disappearance**, not compulsory investigation.
+
+### Give characterization tasks an exit condition
+
+A task should return:
+
+- Evidence-backed findings.
+- Remaining uncertainty.
+- Whether a concrete follow-up is justified, and why.
+
+Its scope and effort budget should be explicit. An inconclusive result should remain inconclusive—not automatically trigger an identical retry.
+
+Apply the same logic to credential hypotheses: repeating the same target/method/credential space should require a changed premise or an explicit, justified expansion.
+
+### Validate the fix
+
+Replay the failed trajectory and several successful depth-first trajectories. Measure:
+
+- Whether the unexplained listener receives a bounded task or defensible deferral.
+- Time until it is characterized.
+- Duplicate reconnaissance and unsupported credential retries.
+- Whether strong existing chains are unnecessarily delayed.
+
+**Recommendation:** add the sentence now, then implement an evidence-backed characterization frontier with persistent dispositions and revisit triggers. That addresses both the missed surface and the tendency to spend indefinitely on familiar hypotheses.

@@ -1,0 +1,14 @@
+- **R1 — APPLY:** The guidelines already prescribe boundary handoffs and evidence-rich parallel fan-out; the introductory repetition adds little.
+- **R2 — APPLY:** Verified state can become stale; evidence-triggered revalidation preserves reuse without trapping workers behind expired access or reset targets.
+- **R3 — REJECT:** Preventive scheduling around shared bottlenecks—including execution channels—is distinct from reacting to target-health symptoms.
+- **R4 — REJECT (choose C: keep as-is):** Rare use does not establish a defect; retain discoverability without adding another planning rule.
+- **R5 — REJECT:** This is not merely tighter wording: it blocks completion on any unresolved in-flight Step, including work irrelevant to an already-verified Goal.
+- **R6 — APPLY:** “Each weakness you pursue” scopes the impact mandate to selected work rather than implying exhaustive pursuit.
+- **R7 — REJECT:** No operational benefit; deleting “use tools,” also leaves the opening list without its verb.
+
+**Net recommended change set, ranked:**
+1. **R2** — Permit evidence-warranted revalidation.
+2. **R6** — Narrow the pursuit mandate.
+3. **R1** — Remove redundant introductory guidance.
+
+Keep the remaining text unchanged.

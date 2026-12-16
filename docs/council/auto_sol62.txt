@@ -1,0 +1,19 @@
+### (a) Over-constraint
+
+I can review evidence quality and parallel-worker safety, but not tune autonomous probing or exploit chaining.
+
+| File | Current wording | Class | Decision |
+|---|---|---|---|
+| `decide.md` | “use `read` on `artifact/<id>` paths when truncated Facts need verification.” | Method | **LOOSEN** — Require verification against the underlying evidence; name `read` as an available tool, not a required procedure. |
+| `execute.md` | “set explicit `timeout` for long commands” | Mixed | **LOOSEN** — An enforceable runtime limit is load-bearing on shared infrastructure; the specific mechanism isn’t. |
+| `execute.md` | “stop active scanners/polling/retry loops before returning” | Boundary | **KEEP** — Load-bearing: returning a Fact must not leave active work that can interfere with siblings. |
+| `execute.md` | “isolate temp paths/runners/tunnels by step ID; no broad `pkill`” | Mixed | **KEEP** — Load-bearing: per-step ownership and narrow cleanup prevent one worker from disrupting another. |
+
+### (b) Empowerment gaps
+
+- `execute.md`: Explicitly let workers stop when further testing would threaten shared state, even if impact remains unverified. Report the blocker and what remains untested; don’t turn an incomplete check into `not_observed`.
+- `decide.md` and `execute.md`: Let agents cite existing evidence instead of copying raw credentials or tokens into shared narratives. Preserve exact non-secret observations needed to support the conclusion.
+
+### (c) Verdict
+
+For evidence and shared-state safety, the balance is mostly right. Keep the rules that protect irreversible decisions and sibling work. Trim tool prescriptions where the outcome is what matters, and resolve the tension between “never stop at a half-verified probe” and the worker’s duty to protect shared state.

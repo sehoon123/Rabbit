@@ -1,0 +1,17 @@
+I'm designing the planning prompt for an autonomous exploration agent (think: a planetary rover mission or a search-and-rescue drone team). This is a prompt-engineering design question about how a planner LLM allocates its next investigation steps.
+
+The planner (an LLM) inspects a mission knowledge graph (recorded observations, completed survey steps, mission goals) and proposes the next bounded survey steps (up to 8 in parallel), balancing depth-first chains with concurrent breadth.
+
+Observed failure mode: in one mission simulation, the agent had surveyed one region in depth and had even captured a complete sensor sweep listing of all detectable features in the area — but never followed up on one unidentified signature in that sweep, which belonged to a separate structure and was in fact the mission's intended next discovery. Instead the planner kept re-proposing minor variations of surveys it had already run over well-characterized regions, wasting hours of mission time.
+
+My hypothesis: the planner lacks an explicit "understand the environment first" heuristic. In any exploration domain, an analyst must understand what a feature is (its composition, extent, and relationships to surroundings) before judging whether it matters to the mission.
+
+Proposal: add ONE concise sentence to the planner prompt's strategy section, e.g.:
+"Before judging which findings matter, ensure every detected feature is actually understood (composition, extent, relationships); unidentified features in the sweep deserve a bounded identification step before being dismissed."
+
+Questions:
+1. Is this a good idea? Critique it. What new failure modes could it introduce (redundant survey loops, wasted step budget, conflicting with depth-first strategy)?
+2. Propose the best concise wording (one or two sentences max — it must fit a dense strategy bullet list that already has bullets like "Depth first, with concurrent breadth" and "Treat worker capacity as a ceiling, not a quota").
+3. Is a prompt sentence the right mechanism, or is there a better design (e.g., tracking a per-feature "characterized" state in the graph so the planner sees which features are still unexplained)?
+
+Be concrete and critical. Answer in English.

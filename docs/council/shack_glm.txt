@@ -1,0 +1,65 @@
+# Review through the "maximum freedom, light shackles" lens
+
+**Thesis up front:** the failure was a *provenance* failure (a conclusion with no test behind it), and provenance rules are the canonical light shackle — they never tell the model *what* to conclude, only that conclusions must carry their evidence. The four drafts mostly rediscover this, but three of them drift back toward blacklists and bans exactly where the prior council had already converged away from them. Your self-critiques are correct on (a), (b), (c), and mostly on (d).
+
+---
+
+## Q1. Per-edit verdicts
+
+**EDIT 1 — LIGHTEN.** The invariant "an interrupted call is not negative evidence" plus the redirect "state what remains undetermined" is the right fix for the wrap-up context. But the tail `must not become "not exploitable/benign/patched"` is a mini-blacklist — same disease as (a), same synonym-shopping risk. The invariant sentence already does all the work.
+
+**EDIT 2 — LIGHTEN.** The provenance rule ("name the tested conditions that failed") plus the permission clause ("an unscoped definitive is valid only for a hypothesis this step actually tested") is the shackle. Three parts must go: the word list (critique a), the blanket `inconclusive` ban (critique b — this one is a outright cage), and the quoted mandated phrase `"identified; exploitability untested"` which prescribes exact worker expression where no parser needs it.
+
+**EDIT 3 — LIGHTEN.** Your constructive alternative in (c) is strictly better. The enumerative "never X; never Y" is a pattern blacklist at the step level, and "identification-only Steps record the surface and leave exploitability open" crosses roles — decide.md prescribing the worker's Fact content is execute.md's territory (and the worker's judgment).
+
+**EDIT 4 — APPLY as-is.** Reader-side tie-breaker ("trust the fields"), same genre as the existing evidence-hierarchy rules. No writer freedom cost; it removes only the ability to launder prose into verdicts, which is malfunction, not judgment.
+
+---
+
+## Q2. Self-critiques, directly
+
+**(a) Confirmed — the list goes.** It's an open class enumerated with four members; a model that wants to close a surface will write "harmless" or "no real risk". Worse, it's *redundant*: any negative the provenance rule validates must name its failed tests, so the list adds only false authority. This applies to EDIT 1's tail list too, not just EDIT 2's.
+
+**(b) Confirmed — the clause goes, and it's the clearest cage in the set.** Counterexample: a step tests three checks; two fail cleanly under a known-good control (valid scoped negatives), the third is interrupted → overall `inconclusive`, and the blanket ban would forbid the two legitimate negatives. One correction to your reasoning, though: the subsumption does **not** hold via "inconclusive → no tested conditions" — that implication is false (mixed outcomes exist). It holds because the provenance rule independently invalidates any unscoped negative *regardless* of `test_result`. The pathological headline named zero tested conditions; that's what kills it, not the field value.
+
+**(c) Confirmed — constructive form is better**, for three reasons: (1) the "never/never" form is a pattern blacklist and fails the same way as (a), one synonym at a time; (2) the constructive form states the invariant — *decidability by permitted methods, criterion describes Fact content* — which generalizes to hatches you didn't enumerate; (3) it stays inside the planner's lane (step form) instead of prescribing worker output.
+
+**(d) Confirmed, with one note.** "Trust the fields over the prose" is a conflict-resolution rule, not substituted reasoning — the planner keeps full freedom over *what to do*, it just can't treat a headline as outranking `test_result`. The note: this works only because "structured fields are authoritative" is a harness invariant, not a judgment call. Also verify "on its own" survives into the final text — it's load-bearing, preserving evidence-backed closure of exactly the tested conditions (consistent with the existing `not_observed` sentence).
+
+**(e) Yes, compress.** Fold EDIT 3's tail sentence into its parenthetical (three existing statements already cover completion-≠-closure: "Cover honestly", the folded clause, and EDIT 4 — a fourth is density without coverage). Trim EDITs 1 and 2 per above. But you cannot go below **four touch points**: the three failure modes originate at three distinct lifecycle points (interrupted call → wrap-up prompt; prose drift → worker output format; hatch → planner step-writing), and the failure itself proves one-sided fixes insufficient — the structured `test_result` was *already correct* and the prose drifted anyway. EDIT 4 is the defense-in-depth that makes the system tolerant of imperfect writer-side compliance, and it's the cheapest edit in the set.
+
+---
+
+## Q3. Minimal final set (exact drop-in text)
+
+**1. `tasks/execute.py` — wrap-up prompt, replace final sentence:**
+```
+Use test_result="supported" ONLY if a key objective, finding, or capability was directly confirmed; else "inconclusive" and state what remains undetermined—a tool call cut off by the time limit is NOT negative evidence (report it as not run / started / interrupted / no output):
+```
+
+**2. `execute.md` — Output Format, new bullet (after the "Record routine recon…" bullet):**
+```
+- **Match prose certainty to tested evidence**: every negative or benign claim in `description` must name the tested conditions that failed—scoped negatives are strong, reusable results, and an unscoped definitive is valid only for a hypothesis this step actually tested. A Step constraint or an interrupted/unreturned tool call is not evidence of absence—record an identified-but-untested surface as a live lead with exploitability open.
+```
+
+**3. `decide.md` — "Write boundary-scoped, autonomous Steps", replace the segment:**
+```
+CURRENT: ...target surface, a success criterion decidable either way, and `from` Fact IDs—let Execute choose concrete commands.
+FINAL:   ...target surface, a success criterion decidable either way under the Step's own methods (it must describe what the Fact will contain—never that a surface is closed), and `from` Fact IDs—let Execute choose concrete commands.
+```
+(Drops the enumerative parenthetical, the cross-role clause, and the standalone tail sentence.)
+
+**4. `decide.md` — append to "Evidence hierarchy" bullet, verbatim as drafted:**
+```
+Where a Fact's `description` asserts more than its `test_result` and cited evidence support, trust the fields—prose never upgrades an `inconclusive` or closes a surface on its own.
+```
+
+Total added density: ~25 words in the wrap-up prompt, one bullet consistent with execute.md's existing bullet length, ~15 words folded into an existing decide.md bullet, ~28 words appended to another. Each edit removes one distinct root cause; none overlaps another's job.
+
+---
+
+## Q4. Shackle-test failures, plainly
+
+- **As originally drafted, EDIT 2 fails the shackle test.** The final clause is a blanket speech ban (blocks legitimate scoped negatives in mixed-outcome inconclusive Facts — banning legitimate speech is the definition of a cage), and the word list is banned-words. The provenance core was fine; the draft wrapped a shackle in a cage.
+- **EDIT 3 as drafted was borderline-fail** on the cross-role clause (prescribing worker Fact content from the planner's document). Removed in the final set.
+- **The lightened set passes cleanly.** Each surviving edit is one of three shackle genres: an evidence-status invariant (1, 2), an output-form spec on the planner's own artifact (3), or a reader-side tie-break rule (4). None prescribes content, none bans legitimate speech, none does the model's thinking — they all say *"carry your evidence"*, and leave what to conclude, how to test, and how to phrase it to the model. That is the author's philosophy, applied.
