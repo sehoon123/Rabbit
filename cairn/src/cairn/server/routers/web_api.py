@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
 import time
@@ -21,6 +22,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.runtime.session_export import is_safe_session_segment
 from cairn.server import db, librarian, reporting
 from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
 from cairn.server.routers.projects import (
@@ -341,22 +343,22 @@ def _event_base(line_number: int, content_index: int, data: dict, message: dict 
 
 
 def _is_safe_session_segment(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and value not in {"", ".", ".."}
-        and _WORKER_NAME_RE.fullmatch(value) is not None
-        and Path(value).name == value
-    )
+    return is_safe_session_segment(value)
 
 
 def _resolve_session_dir(relative_parts: tuple[str, ...]) -> tuple[Path, Path] | None:
     if not relative_parts or not all(_is_safe_session_segment(part) for part in relative_parts):
         return None
     session_root = _pi_session_root()
-    session_dir = session_root.joinpath(*relative_parts)
+    current = session_root
     try:
         root_resolved = session_root.resolve()
-        session_dir_resolved = session_dir.resolve()
+        for part in relative_parts:
+            current = current / part
+            entry_stat = os.lstat(current)
+            if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(entry_stat.st_mode):
+                return None
+        session_dir_resolved = current.resolve()
         if (
             session_dir_resolved == root_resolved
             or not session_dir_resolved.is_relative_to(root_resolved)
@@ -364,25 +366,30 @@ def _resolve_session_dir(relative_parts: tuple[str, ...]) -> tuple[Path, Path] |
             return None
     except OSError:
         return None
-    if not session_dir.is_dir():
-        return None
-    return session_dir, session_dir_resolved
+    return current, session_dir_resolved
 
 
 def _latest_session_file(session_dir: Path, session_dir_resolved: Path) -> Path | None:
     candidates: list[tuple[int, str, Path]] = []
     try:
-        for file in session_dir.glob("*.jsonl"):
-            try:
-                if file.is_symlink():
+        with os.scandir(session_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.endswith(".jsonl") or name.startswith("."):
                     continue
-                resolved = file.resolve()
-                if not resolved.is_relative_to(session_dir_resolved) or not resolved.is_file():
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    path = Path(entry.path)
+                    entry_stat = os.lstat(path)
+                    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
+                        continue
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(session_dir_resolved):
+                        continue
+                except OSError:
                     continue
-                stat = resolved.stat()
-            except OSError:
-                continue
-            candidates.append((stat.st_mtime_ns, file.name, resolved))
+                candidates.append((entry_stat.st_mtime_ns, name, resolved))
     except OSError:
         return None
     if not candidates:

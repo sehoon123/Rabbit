@@ -166,23 +166,21 @@ class ContainerConfig(BaseModel):
     )
     extra_hosts: dict[str, str] = Field(default_factory=dict)
     workspace_dir: str | None = None
-    sessions_volume: str | None = None
-    sessions_mount_path: str | None = None
 
-    @field_validator("sessions_mount_path")
+    @model_validator(mode="before")
     @classmethod
-    def _validate_sessions_mount_path(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = value.replace("\\", "/").strip().rstrip("/")
-        if (
-            not normalized
-            or not normalized.startswith("/")
-            or normalized == "/"
-            or ".." in PurePosixPath(normalized).parts
-        ):
-            raise ValueError("sessions_mount_path must be a non-root absolute POSIX path without '..'")
-        return normalized
+    def drop_legacy_sessions_mount_keys(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        legacy = sorted({
+            key for key in ("sessions_volume", "sessions_mount_path") if key in value
+        })
+        if legacy:
+            LOG.warning(
+                "ignoring legacy container sessions mount config keys: %s; worker sessions are container-local",
+                ", ".join(legacy),
+            )
+        return {key: item for key, item in value.items() if key not in {"sessions_volume", "sessions_mount_path"}}
 
 
 class LocalConfig(BaseModel):

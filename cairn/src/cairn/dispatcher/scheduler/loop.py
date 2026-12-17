@@ -20,6 +20,7 @@ from cairn.server.models import is_informational_finding_kind
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
+from cairn.dispatcher.runtime.session_export import retry_pending_exports
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.tasks.decide import run_decide_task
 from cairn.dispatcher.tasks.execute import run_execute_task
@@ -471,6 +472,11 @@ class DispatcherLoop:
             LOG.exception("post-claim decide release failed project=%s", project_id)
 
     def _dispatch_projects(self) -> None:
+        if getattr(getattr(getattr(self, "config", None), "runtime", None), "execution", None) == "container":
+            try:
+                retry_pending_exports(self.manager)
+            except Exception:
+                LOG.exception("pending session export retry failed")
         projects = self.client.list_projects()
         known_project_ids = {summary.id for summary in projects}
         cleaned_inactive = getattr(self, "_cleaned_inactive_projects", None)

@@ -15,6 +15,12 @@ from cairn.dispatcher.output_parser import (
 )
 from cairn.dispatcher.prompting import load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import ExecuteIdentity
+from cairn.dispatcher.runtime.session_export import (
+    PENDING_STATE_ACTIVE,
+    canonical_container_session_dir,
+    complete_task_export,
+    write_pending,
+)
 from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
 from cairn.dispatcher.workers.base import invoke_driver_build
 from cairn.dispatcher.workers.registry import get_driver
@@ -310,6 +316,7 @@ def _run_pi_finalize_step(
     log_label: str,
     narrative_prefix: str | None = None,
     allow_repair: bool = False,
+    writer_state: dict | None = None,
 ) -> tuple[str, dict | None] | None:
     """Run a bounded read-only Pi finalize turn on the active session to repair or salvage output."""
     extract_session = getattr(driver, "extract_session", None)
@@ -324,8 +331,6 @@ def _run_pi_finalize_step(
         return None
     try:
         build_fn = getattr(driver, "build_finalize", driver.build_decide)
-        mount_fn = getattr(manager, "sessions_mount_path", None)
-        session_root = mount_fn() if callable(mount_fn) else None
         fin_cmd = invoke_driver_build(
             build_fn,
             worker,
@@ -333,8 +338,15 @@ def _run_pi_finalize_step(
             session_id,
             project_id=project_id,
             execution_id=execution_id,
-            session_root=session_root,
         )
+        if (
+            getattr(driver, "type_name", None) == "pi"
+            and getattr(driver, "local", None) is False
+            and execution_id is not None
+        ):
+            expected_session_dir = canonical_container_session_dir(project_id, execution_id)
+            if getattr(fin_cmd, "session_dir", None) != expected_session_dir:
+                raise ValueError("finalize session path mismatch")
         for file_path, file_content in (getattr(fin_cmd, "files", None) or {}).items():
             manager.write_text_file(container, file_path, file_content)
         fin_env = {**env, **(getattr(fin_cmd, "env", None) or {})}
@@ -350,8 +362,26 @@ def _run_pi_finalize_step(
         fin_proc = manager.build_exec_process(container, fin_env, fin_cmd.argv, **fin_kwargs)
         if cancellation is not None:
             cancellation.attach_process(fin_proc)
-        fin_proc.start()
-        fin_res = fin_proc.communicate(timeout=timeout_seconds + 15)
+        if writer_state is not None:
+            writer_state["confirmed"] = False
+        try:
+            fin_proc.start()
+            try:
+                fin_res = fin_proc.communicate(timeout=timeout_seconds + 15)
+            except Exception:
+                try:
+                    fin_proc.kill()
+                except Exception:
+                    pass
+                raise
+        except Exception:
+            try:
+                fin_proc.kill()
+            except Exception:
+                pass
+            raise
+        if writer_state is not None:
+            writer_state["confirmed"] = True
         if fin_res.cancelled or (cancellation is not None and cancellation.is_cancelled):
             return "cancelled", None
         if fin_res.returncode == 0 and not fin_res.timed_out:
@@ -391,6 +421,7 @@ def _run_pi_finalize_step(
                         log_label=f"{log_label} json repair",
                         narrative_prefix=None,
                         allow_repair=False,
+                        writer_state=writer_state,
                     )
                     if repaired is not None:
                         return repaired
@@ -436,6 +467,7 @@ def _parse_or_recover_execute_answer(
     step_id: str,
     *,
     execution_id: str | None = None,
+    writer_state: dict | None = None,
 ) -> tuple[str, dict | None]:
     initial_exc: Exception | None = None
     try:
@@ -484,6 +516,7 @@ def _parse_or_recover_execute_answer(
         command, result, repair_prompt, heartbeat, cancellation,
         project_id, step_id, execution_id=execution_id,
         timeout_seconds=60, log_label="session format repair",
+        writer_state=writer_state,
     )
     if repaired is not None:
         return repaired
@@ -585,6 +618,7 @@ def _salvage_timed_out_execute(
     *,
     execution_id: str | None = None,
     reason: str = "timeout",
+    writer_state: dict | None = None,
 ) -> tuple[str, dict | None] | None:
     """Salvage confirmed work when a long-running Execute worker is interrupted.
 
@@ -643,6 +677,7 @@ def _salvage_timed_out_execute(
         log_label=f"{reason} session wrap-up",
         narrative_prefix=narrative_prefix,
         allow_repair=True,
+        writer_state=writer_state,
     )
     if salvaged_wrapup is not None:
         return salvaged_wrapup
@@ -679,14 +714,20 @@ def _salvage_timed_out_execute(
 def run_execute_task(config, client, manager, project, graph, step, worker, cancellation=None, *, identity: ExecuteIdentity) -> str:
     finished_successfully = False
     failure_reason: str | None = "process_error"
+    container_mode = config.runtime.execution == "container"
+    ledger_enabled = container_mode and bool(getattr(manager, "supports_session_ledger", False))
+    container_name: str | None = None
+    container_id: str | None = None
+    pending_written = False
+    export_completed = False
+    writer_state: dict = {"confirmed": True}
+    container: str | None = None
     try:
         prompt = render_prompt(load_prompt(config.runtime.prompt_group, "execute.md"), {
             "graph_yaml": graph, "step_id": step.id, "step_description": step.description,
         })
         LOG.info("cost component=prompt size=%d duration_ms=0", len(prompt.encode("utf-8")))
         driver = get_driver(worker.type, config.runtime.execution)
-        mount_fn = getattr(manager, "sessions_mount_path", None)
-        session_root = mount_fn() if callable(mount_fn) else None
         command = invoke_driver_build(
             driver.build_execute,
             worker,
@@ -694,9 +735,34 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
             driver.prepare_session(),
             project_id=project.project.id,
             execution_id=identity.execution_id,
-            session_root=session_root,
         )
-        container = manager.ensure_running(project.project.id)
+        if container_mode and getattr(driver, "type_name", None) == "pi" and getattr(driver, "local", None) is False:
+            expected_session_dir = canonical_container_session_dir(
+                project.project.id, identity.execution_id,
+            )
+            if getattr(command, "session_dir", None) != expected_session_dir:
+                LOG.warning(
+                    "execute session path mismatch project=%s step=%s execution=%s",
+                    project.project.id, step.id, identity.execution_id,
+                )
+                return "failed"
+        if ledger_enabled:
+            container_name = manager.container_name(project.project.id)
+            with manager.container_interlock(container_name):
+                manager.ensure_running(project.project.id)
+                container_id = manager.inspect_container_id(container_name)
+                write_pending(
+                    project.project.id,
+                    identity.execution_id,
+                    container_name,
+                    container_id,
+                    state=PENDING_STATE_ACTIVE,
+                )
+                pending_written = True
+            container = container_id
+            writer_state["confirmed"] = True
+        else:
+            container = manager.ensure_running(project.project.id)
         for file_path, file_content in (getattr(command, "files", None) or {}).items():
             manager.write_text_file(container, file_path, file_content)
 
@@ -715,6 +781,8 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         watch_dir = getattr(command, "watch_dir", None)
         stdin_text = getattr(command, "stdin_text", None)
         env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
+        env.pop("CAIRN_PI_SESSION_ROOT", None)
+        env.pop("CAIRN_PI_SESSION_VOLUME", None)
         env.setdefault("CAIRN_API_BASE_URL", "http://127.0.0.1:8000")
         env["CAIRN_PROJECT_ID"] = project.project.id
         env["CAIRN_STEP_ID"] = step.id
@@ -746,10 +814,21 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         model_started = time.perf_counter()
         if cancellation is not None:
             cancellation.attach_process(process)
-        process.start()
-        result = process.communicate(
-            timeout=step_timeout + 15 if step_timeout is not None else None
-        )
+        if ledger_enabled:
+            writer_state["confirmed"] = False
+        try:
+            process.start()
+            result = process.communicate(
+                timeout=step_timeout + 15 if step_timeout is not None else None
+            )
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+            raise
+        if ledger_enabled:
+            writer_state["confirmed"] = True
         model_duration_ms = int((time.perf_counter() - model_started) * 1000)
         result_size = len((result.stdout + result.stderr).encode("utf-8"))
         LOG.info("cost component=model size=%d duration_ms=%d", result_size, model_duration_ms)
@@ -804,6 +883,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         project.project.id, step.id,
                         execution_id=identity.execution_id,
                         reason=salvage_reason,
+                        writer_state=writer_state if ledger_enabled else None,
                     )
                     if salvaged_timeout is not None and salvaged_timeout[0] == "cancelled":
                         failure_reason = None
@@ -839,6 +919,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                                 project.project.id, step.id,
                                 execution_id=identity.execution_id,
                                 reason="provider_error",
+                                writer_state=writer_state if ledger_enabled else None,
                             )
                         if salvaged_error is not None:
                             kind, data = salvaged_error
@@ -858,6 +939,7 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                             command, result, answer, heartbeat, cancellation,
                             project.project.id, step.id,
                             execution_id=identity.execution_id,
+                            writer_state=writer_state if ledger_enabled else None,
                         )
                 if kind == "cancelled" or (cancellation is not None and cancellation.is_cancelled):
                     failure_reason = None
@@ -983,6 +1065,22 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     client, project, step, published.data.id, acquired_items,
                 )
 
+                if (
+                    ledger_enabled
+                    and pending_written
+                    and not export_completed
+                    and container_id
+                    and container_name is not None
+                ):
+                    complete_task_export(
+                        manager,
+                        project.project.id,
+                        identity.execution_id,
+                        container_name,
+                        container_id,
+                        termination_confirmed=bool(writer_state.get("confirmed")),
+                    )
+                    export_completed = True
                 finish_key = "finish-" + uuid.uuid4().hex
                 finished = _retry_transient(
                     lambda: client.finish_step(
@@ -1024,6 +1122,21 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         LOG.exception("execute task failed project=%s step=%s", project.project.id, step.id)
         return "failed"
     finally:
+        if (
+            ledger_enabled
+            and pending_written
+            and not export_completed
+            and container_id
+            and container_name is not None
+        ):
+            complete_task_export(
+                manager,
+                project.project.id,
+                identity.execution_id,
+                container_name,
+                container_id,
+                termination_confirmed=bool(writer_state.get("confirmed")),
+            )
         if not finished_successfully:
             try:
                 client.release_step(

@@ -18,6 +18,7 @@ class DriverResult:
     files: dict[str, str] | None = None
     env: dict[str, str] | None = None
     stdin_text: str | None = None
+    session_dir: str | None = None
 
 
 def invoke_driver_build(

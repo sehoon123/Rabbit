@@ -7,6 +7,12 @@ import re
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
 from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import DecisionIdentity
+from cairn.dispatcher.runtime.session_export import (
+    PENDING_STATE_ACTIVE,
+    canonical_container_session_dir,
+    complete_task_export,
+    write_pending,
+)
 from cairn.dispatcher.tasks.process_diagnostics import log_nonzero_process_result
 from cairn.dispatcher.workers.base import invoke_driver_build
 from cairn.dispatcher.workers.registry import get_driver
@@ -272,14 +278,20 @@ def _dedupe_step_proposals(mutations: dict, project) -> dict:
 
 
 def _invoke(
-    manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
+    manager, project_id, container, worker, command, timeout, heartbeat_callback, cancellation=None,
+    *, writer_state: dict | None = None,
 ):
-    container = manager.ensure_running(project_id)
+    if container is None:
+        container = manager.ensure_running(project_id)
+    if writer_state is not None:
+        writer_state["confirmed"] = True
     for file_path, file_content in (getattr(command, "files", None) or {}).items():
         manager.write_text_file(container, file_path, file_content)
     watch_dir = getattr(command, "watch_dir", None)
     stdin_text = getattr(command, "stdin_text", None)
     env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
+    env.pop("CAIRN_PI_SESSION_ROOT", None)
+    env.pop("CAIRN_PI_SESSION_VOLUME", None)
     exec_kwargs: dict[str, object] = {
         "timeout_seconds": timeout,
         "heartbeat_callback": heartbeat_callback,
@@ -297,8 +309,20 @@ def _invoke(
     )
     if cancellation is not None:
         cancellation.attach_process(process)
-    process.start()
-    return process.communicate(timeout=timeout + 15 if timeout is not None else None)
+    if writer_state is not None:
+        writer_state["confirmed"] = False
+    try:
+        process.start()
+        result = process.communicate(timeout=timeout + 15 if timeout is not None else None)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        raise
+    if writer_state is not None:
+        writer_state["confirmed"] = True
+    return result
 
 
 def run_decide_task(
@@ -306,6 +330,13 @@ def run_decide_task(
     identity: DecisionIdentity, commit_stats: dict | None = None,
 ) -> str:
     release_status = "failed"
+    container_mode = config.runtime.execution == "container"
+    ledger_enabled = container_mode and bool(getattr(manager, "supports_session_ledger", False))
+    container_name: str | None = None
+    container_id: str | None = None
+    container_ref: str | None = None
+    pending_written = False
+    writer_state: dict = {"confirmed": True}
     try:
         active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
         open_steps = [
@@ -336,8 +367,6 @@ def run_decide_task(
             "max_steps": str(config.tasks.decide.max_steps),
         })
         driver = get_driver(worker.type, config.runtime.execution)
-        mount_fn = getattr(manager, "sessions_mount_path", None)
-        session_root = mount_fn() if callable(mount_fn) else None
         command = invoke_driver_build(
             driver.build_decide,
             worker,
@@ -345,8 +374,34 @@ def run_decide_task(
             driver.prepare_session(),
             project_id=project.project.id,
             execution_id=identity.execution_id,
-            session_root=session_root,
         )
+        if container_mode and getattr(driver, "type_name", None) == "pi" and getattr(driver, "local", None) is False:
+            expected_session_dir = canonical_container_session_dir(
+                project.project.id, identity.execution_id,
+            )
+            if getattr(command, "session_dir", None) != expected_session_dir:
+                LOG.warning(
+                    "decide session path mismatch project=%s execution=%s",
+                    project.project.id, identity.execution_id,
+                )
+                return "failed"
+        if ledger_enabled:
+            container_name = manager.container_name(project.project.id)
+            with manager.container_interlock(container_name):
+                manager.ensure_running(project.project.id)
+                container_id = manager.inspect_container_id(container_name)
+                write_pending(
+                    project.project.id,
+                    identity.execution_id,
+                    container_name,
+                    container_id,
+                    state=PENDING_STATE_ACTIVE,
+                )
+                pending_written = True
+            container_ref = container_id
+            writer_state["confirmed"] = True
+        else:
+            container_ref = None
 
         def heartbeat() -> None:
             response = client.heartbeat_decide(project.project.id, identity)
@@ -361,11 +416,13 @@ def run_decide_task(
         result = _invoke(
             manager,
             project.project.id,
+            container_ref,
             worker,
             command,
             config.tasks.decide.timeout,
             heartbeat,
             cancellation,
+            writer_state=writer_state if ledger_enabled else None,
         )
         log_nonzero_process_result(
             LOG,
@@ -493,6 +550,15 @@ def run_decide_task(
         LOG.exception("decide task failed project=%s", project.project.id)
         return "failed"
     finally:
+        if ledger_enabled and pending_written and container_id and container_name is not None:
+            complete_task_export(
+                manager,
+                project.project.id,
+                identity.execution_id,
+                container_name,
+                container_id,
+                termination_confirmed=bool(writer_state.get("confirmed")),
+            )
         try:
             try:
                 client.release_decide(

@@ -56,7 +56,6 @@ services:
       CAIRN_PROJECT_CONTEXT_ROOT: "/cairn/.rabbit/context"
       CAIRN_RUNTIME_ROOT: "/cairn/.runtime"
       CAIRN_PI_SESSION_ROOT: "/cairn/sessions"
-      CAIRN_PI_SESSION_VOLUME: "rabbit-pentest-sessions"
     depends_on:
       pentest-server:
         condition: service_healthy

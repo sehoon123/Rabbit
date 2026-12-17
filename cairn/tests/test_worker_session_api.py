@@ -473,53 +473,72 @@ def test_pi_driver_execution_scoped_session_dir_and_container_sessions_volume(
             "PI_PROVIDER_API": "openai-completions",
         },
     )
-
-    # Container mode with shared sessions volume configured.
+    monkeypatch.setenv("CAIRN_PI_SESSION_ROOT", str(tmp_path / "archive"))
+    # Container mode ignores host/worker env session roots and uses the canonical
+    # container-local per-execution directory.
     monkeypatch.setenv("CAIRN_PI_SESSION_VOLUME", "rabbit-pentest-sessions")
     monkeypatch.setenv("CAIRN_PI_SESSION_ROOT", "/cairn/sessions")
     driver = PiDriver(local=False)
     dec = driver.build_decide(worker, "plan", None, project_id="proj_017", execution_id="exec-dec-1")
     exe = driver.build_execute(worker, "run", None, project_id="proj_017", execution_id="exec-exe-1")
     fin = driver.build_finalize(worker, "wrap", "sid-1", project_id="proj_017", execution_id="exec-exe-1")
-    assert "/cairn/sessions/proj_017/exec-dec-1" in dec.argv
-    assert "/cairn/sessions/proj_017/exec-exe-1" in exe.argv
-    assert "/cairn/sessions/proj_017/exec-exe-1" in fin.argv
+    expected_dec = "/cairn/local-sessions/proj_017/exec-dec-1"
+    expected_exe = "/cairn/local-sessions/proj_017/exec-exe-1"
+    assert dec.session_dir == expected_dec
+    assert exe.session_dir == expected_exe
+    assert fin.session_dir == expected_exe
+    assert expected_dec in dec.argv
+    assert expected_exe in exe.argv
+    assert expected_exe in fin.argv
     assert dec.argv[-1] == "-p"
     assert exe.argv[-1] == "-p"
-    assert 'if ! mkdir -p "$session_dir"' in exe.argv[2]
+    assert "session_dir=\"$agent_dir/sessions\"" not in exe.argv[2]
+    assert "exit 125" in exe.argv[2]
+    assert "mkdir -p \"$agent_dir\"" in exe.argv[2]
 
-    # Traversal segments fall back safely to worker agent sessions dir.
-    bad = driver.build_execute(worker, "run", None, project_id="../evil", execution_id="exec-1")
-    assert "/tmp/rabbit-pi/pi-w1/sessions" in bad.argv
+    # Unsafe segments fail closed instead of silently falling back.
+    with pytest.raises(ValueError, match="unsafe"):
+        driver.build_execute(worker, "run", None, project_id="../evil", execution_id="exec-1")
+    with pytest.raises(ValueError, match="unsafe"):
+        driver.build_execute(worker, "run", None, project_id=".hidden", execution_id="exec-1")
+    with pytest.raises(ValueError, match="unsafe"):
+        driver.build_execute(worker, "run", None, project_id="proj_017", execution_id=".staging-x")
 
-    # Local mode uses CAIRN_PI_SESSION_ROOT/<project_id>/<execution_id> for both --session-dir and watch_dir.
-    local_root = tmp_path / "local-sessions"
-    monkeypatch.setenv("CAIRN_PI_SESSION_ROOT", str(local_root))
+    # Local mode keeps the existing env-root behavior for both --session-dir and watch_dir.
+    monkeypatch.setenv("CAIRN_PI_SESSION_ROOT", str(tmp_path / "local-sessions"))
     local_driver = PiDriver(local=True)
     local_exe = local_driver.build_execute(worker, "run", None, project_id="proj_017", execution_id="exec-local-1")
-    expected_local_dir = str(local_root / "proj_017" / "exec-local-1")
+    expected_local_dir = str(tmp_path / "local-sessions" / "proj_017" / "exec-local-1")
     assert local_exe.watch_dir == expected_local_dir
+    assert local_exe.session_dir == expected_local_dir
     assert expected_local_dir in local_exe.argv
 
-    # ContainerManager mounts sessions volume, exposes sessions_mount_path, and ensures writability.
-    monkeypatch.delenv("CAIRN_PI_SESSION_VOLUME", raising=False)
-    monkeypatch.delenv("CAIRN_PI_SESSION_ROOT", raising=False)
-    with pytest.raises(ValueError, match="sessions_mount_path"):
-        ContainerConfig(
-            image="worker:latest",
-            network_mode="bridge",
-            completed_action="stop",
-            sessions_volume="rabbit-pentest-sessions",
-            sessions_mount_path="/cairn/../etc",
-        )
+    # Legacy sessions_volume/sessions_mount_path YAML keys are warned and dropped.
+    cfg = ContainerConfig(
+        image="worker:latest",
+        network_mode="bridge",
+        completed_action="stop",
+        sessions_volume="rabbit-pentest-sessions",
+        sessions_mount_path="/custom/sessions",
+    )
+    assert "sessions_volume" not in cfg.model_dump()
+    assert "sessions_mount_path" not in cfg.model_dump()
 
     captured_runs: list[dict] = []
-    captured_execs: list[tuple[list[str], dict]] = []
+    monkeypatch.setenv("CAIRN_PI_SESSION_ROOT", str(tmp_path / "archive"))
 
     class _FakeContainer:
-        def exec_run(self, cmd, **kwargs):
-            captured_execs.append((cmd, kwargs))
-            return SimpleNamespace(exit_code=0)
+        def __init__(self) -> None:
+            self.id = "cid-1"
+            self.attrs = {
+                "Mounts": [],
+                "HostConfig": {"Binds": None, "Mounts": None, "Tmpfs": None},
+                "Config": {"Env": ["CAIRN_PI_SESSION_MODE=container"], "Volumes": None},
+                "State": {"Status": "running"},
+            }
+
+        def reload(self) -> None:
+            return None
 
     class _FakeContainers:
         def get(self, name):
@@ -535,35 +554,23 @@ def test_pi_driver_execution_scoped_session_dir_and_container_sessions_volume(
         image="worker:latest",
         network_mode="bridge",
         completed_action="stop",
-        sessions_volume="rabbit-pentest-sessions",
-        sessions_mount_path="/custom/sessions",
     )
     mgr._client = SimpleNamespace(containers=_FakeContainers())
     mgr._ensure_running_locks = {}
     mgr._ensure_running_locks_guard = __import__("threading").Lock()
-    mgr.ensure_running("proj_017")
-    assert mgr.sessions_mount_path() == "/custom/sessions"
-    assert captured_runs[0]["volumes"] == {"rabbit-pentest-sessions": {"bind": "/custom/sessions", "mode": "rw"}}
-    assert captured_execs[0][0] == ["chmod", "1777", "/custom/sessions"]
-    assert captured_execs[0][1]["user"] == "0"
-
-    # YAML-only ContainerConfig mount path propagates into PiDriver even with env vars unset.
-    yaml_only_cmd = invoke_driver_build(
-        driver.build_execute,
-        worker,
-        "run",
-        None,
-        project_id="proj_017",
-        execution_id="exec-yaml-1",
-        session_root=mgr.sessions_mount_path(),
-    )
-    assert "/custom/sessions/proj_017/exec-yaml-1" in yaml_only_cmd.argv
+    mgr._container_owners = {}
+    mgr._container_owners_lock = __import__("threading").Lock()
+    assert mgr.ensure_running("proj_017") == mgr.container_name("proj_017")
+    assert "volumes" not in captured_runs[0]
+    assert "binds" not in captured_runs[0]
+    assert captured_runs[0]["environment"] == {"CAIRN_PI_SESSION_MODE": "container"}
+    assert not hasattr(mgr, "sessions_mount_path")
 
     # invoke_driver_build stays backwards-compatible with 3-arg legacy drivers.
     legacy_calls: list[tuple] = []
     legacy_fn = lambda w, p, s: (legacy_calls.append((w.name, p, s)) or SimpleNamespace(argv=["legacy"]))
     invoke_driver_build(
         legacy_fn, worker, "hi", "s1",
-        project_id="proj_017", execution_id="exec-1", session_root="/custom/sessions",
+        project_id="proj_017", execution_id="exec-1",
     )
     assert legacy_calls == [("pi-w1", "hi", "s1")]

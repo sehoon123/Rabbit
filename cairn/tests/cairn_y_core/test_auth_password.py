@@ -113,7 +113,7 @@ def test_pi_driver_container_mode_stages_models_json_without_argv_secret():
             "PI_API_KEY": "sk-super-secret-do-not-expose",
         },
     })
-    invocation = PiDriver(local=False).build_execute(worker, "run step", None)
+    invocation = PiDriver(local=False).build_execute(worker, "run step", None, project_id="proj_test", execution_id="exec_test")
 
     assert all("sk-super-secret-do-not-expose" not in arg for arg in invocation.argv)
     assert invocation.files is not None

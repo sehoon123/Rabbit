@@ -995,8 +995,8 @@ def test_pi_driver_enables_context_files_on_execute_and_protects_tmux_on_kill() 
         },
     )
     driver = PiDriver(local=False)
-    exec_cmd = driver.build_execute(worker, "attack", None)
-    decide_cmd = driver.build_decide(worker, "plan", None)
+    exec_cmd = driver.build_execute(worker, "attack", None, project_id="proj_test", execution_id="exec_test")
+    decide_cmd = driver.build_decide(worker, "plan", None, project_id="proj_test", execution_id="exec_test")
 
     assert "--no-context-files" not in exec_cmd.argv
     assert "--no-skills" not in exec_cmd.argv
@@ -1958,6 +1958,19 @@ def test_container_manager_passes_init_true_to_reap_zombies() -> None:
 
     captured: list[dict] = []
 
+    class _WorkerContainer:
+        def __init__(self) -> None:
+            self.id = "cid-1"
+            self.attrs = {
+                "Mounts": [],
+                "HostConfig": {"Binds": None, "Mounts": None, "Tmpfs": None},
+                "Config": {"Env": ["CAIRN_PI_SESSION_MODE=container"], "Volumes": None},
+                "State": {"Status": "running"},
+            }
+
+        def reload(self) -> None:
+            return None
+
     class FakeContainers:
         def get(self, name):
             from docker.errors import NotFound
@@ -1965,7 +1978,7 @@ def test_container_manager_passes_init_true_to_reap_zombies() -> None:
 
         def run(self, image, command, **kwargs):
             captured.append(kwargs)
-            return SimpleNamespace(id="cid-1")
+            return _WorkerContainer()
 
     manager = ContainerManager.__new__(ContainerManager)
     manager._config = ContainerConfig(
@@ -2774,8 +2787,8 @@ def test_pi_large_prompt_delivered_via_stdin_without_argv_bloat(tmp_path: Path):
 
     # Container mode: prompt is staged in a unique file and piped via stdin redirect.
     container_driver = PiDriver(local=False)
-    cmd1 = container_driver.build_decide(worker_cfg, large_prompt, None)
-    cmd2 = container_driver.build_execute(worker_cfg, large_prompt, None)
+    cmd1 = container_driver.build_decide(worker_cfg, large_prompt, None, project_id="proj_test", execution_id="exec_test")
+    cmd2 = container_driver.build_execute(worker_cfg, large_prompt, None, project_id="proj_test", execution_id="exec_test")
     for cmd in (cmd1, cmd2):
         assert cmd.stdin_text is None
         assert all(len(arg.encode("utf-8")) < 4096 for arg in cmd.argv)
@@ -3019,7 +3032,7 @@ def test_prompt_overhaul_finalize_no_tools_context_and_goal_cascade(api_client: 
     )
     for is_local in (False, True):
         drv = PiDriver(local=is_local)
-        fin = drv.build_finalize(wcfg, "return json", "sess-1")
+        fin = drv.build_finalize(wcfg, "return json", "sess-1", project_id="proj_test", execution_id="exec_test")
         assert "--no-tools" in fin.argv
         assert "--tools" not in fin.argv
 
@@ -3643,6 +3656,7 @@ def test_truncated_wrapup_falls_back_to_lossless_raw_narrative() -> None:
         None,
         "proj_trunc",
         "s099",
+        execution_id="exec-trunc",
     )
     assert salvaged is not None
     s_kind, s_data = salvaged
@@ -3673,6 +3687,7 @@ def test_truncated_wrapup_falls_back_to_lossless_raw_narrative() -> None:
         None,
         "proj_trunc",
         "s100",
+        execution_id="exec-trunc",
     )
     assert unsalvaged is None
 
@@ -4506,7 +4521,7 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
         (PiDriver(local=True), ("build_execute", "build_decide", "build_finalize")),
     ):
         for method in methods:
-            res = getattr(driver, method)(worker_high, "prompt", "sess-1" if method == "build_finalize" else None)
+            res = getattr(driver, method)(worker_high, "prompt", "sess-1" if method == "build_finalize" else None, project_id="proj_test", execution_id="exec_test")
             idx = res.argv.index("--thinking")
             assert res.argv[idx + 1] == "high"
 
@@ -4532,7 +4547,7 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
             priority=0,
             env={**base_env, **extra_env},
         )
-        assert "--thinking" not in PiDriver(local=False).build_execute(w, "prompt", None).argv
+        assert "--thinking" not in PiDriver(local=False).build_execute(w, "prompt", None, project_id="proj_test", execution_id="exec_test").argv
 
     # Invalid value rejected by config validation and PiDriver directly.
     with pytest.raises(ValidationError, match="PI_THINKING_LEVEL"):
@@ -4546,7 +4561,7 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
         )
     bad_worker = WorkerConfig.model_construct(name="w-bad2", type="pi", env={**base_env, "PI_THINKING_LEVEL": "ultra"})
     with pytest.raises(ValueError, match="PI_THINKING_LEVEL"):
-        PiDriver(local=False).build_execute(bad_worker, "prompt", None)
+        PiDriver(local=False).build_execute(bad_worker, "prompt", None, project_id="proj_test", execution_id="exec_test")
 
     # Repo default dispatch templates configure xhigh thinking level cleanly.
     repo_root = Path(__file__).resolve().parents[2]
@@ -4571,7 +4586,7 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
                 "PI_THINKING_LEVEL": level,
             },
         )
-        c_res = PiDriver(local=False).build_execute(w_ext, "prompt", None)
+        c_res = PiDriver(local=False).build_execute(w_ext, "prompt", None, project_id="proj_test", execution_id="exec_test")
         assert c_res.argv[c_res.argv.index("--thinking") + 1] == expected
         c_models_raw = next(v for k, v in c_res.files.items() if k.endswith("/models.json"))
         c_model = json.loads(c_models_raw)["providers"]["cairn"]["models"][0]
@@ -4624,14 +4639,14 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
         },
     )
     for driver in (PiDriver(local=False), PiDriver(local=True)):
-        dec_res = driver.build_decide(w_split, "prompt", None)
-        exe_res = driver.build_execute(w_split, "prompt", None)
-        fin_res = driver.build_finalize(w_split, "prompt", "sess-1")
+        dec_res = driver.build_decide(w_split, "prompt", None, project_id="proj_test", execution_id="exec_test")
+        exe_res = driver.build_execute(w_split, "prompt", None, project_id="proj_test", execution_id="exec_test")
+        fin_res = driver.build_finalize(w_split, "prompt", "sess-1", project_id="proj_test", execution_id="exec_test")
         assert dec_res.argv[dec_res.argv.index("--thinking") + 1] == "high"
         assert exe_res.argv[exe_res.argv.index("--thinking") + 1] == "xhigh"
         assert fin_res.argv[fin_res.argv.index("--thinking") + 1] == "xhigh"
-    dec_files = PiDriver(local=False).build_decide(w_split, "prompt", None).files
-    exe_files = PiDriver(local=False).build_execute(w_split, "prompt", None).files
+    dec_files = PiDriver(local=False).build_decide(w_split, "prompt", None, project_id="proj_test", execution_id="exec_test").files
+    exe_files = PiDriver(local=False).build_execute(w_split, "prompt", None, project_id="proj_test", execution_id="exec_test").files
     dec_mj = next(v for k, v in dec_files.items() if k.endswith("/models.json"))
     exe_mj = next(v for k, v in exe_files.items() if k.endswith("/models.json"))
     assert dec_mj == exe_mj
@@ -4673,11 +4688,11 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
     )
     dual_model = json.loads(PiDriver._models_json(w_dual_ext))["providers"]["cairn"]["models"][0]
     assert dual_model["thinkingLevelMap"] == {"max": "max", "xhigh": "xhigh"}
-    assert PiDriver(local=False).build_decide(w_dual_ext, "prompt", None).argv[
-        PiDriver(local=False).build_decide(w_dual_ext, "prompt", None).argv.index("--thinking") + 1
+    assert PiDriver(local=False).build_decide(w_dual_ext, "prompt", None, project_id="proj_test", execution_id="exec_test").argv[
+        PiDriver(local=False).build_decide(w_dual_ext, "prompt", None, project_id="proj_test", execution_id="exec_test").argv.index("--thinking") + 1
     ] == "xhigh"
-    assert PiDriver(local=False).build_execute(w_dual_ext, "prompt", None).argv[
-        PiDriver(local=False).build_execute(w_dual_ext, "prompt", None).argv.index("--thinking") + 1
+    assert PiDriver(local=False).build_execute(w_dual_ext, "prompt", None, project_id="proj_test", execution_id="exec_test").argv[
+        PiDriver(local=False).build_execute(w_dual_ext, "prompt", None, project_id="proj_test", execution_id="exec_test").argv.index("--thinking") + 1
     ] == "max"
 
     # Invalid role-specific values rejected by both config validation and PiDriver directly.
@@ -4696,7 +4711,7 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
             )
         bad_role_worker = WorkerConfig.model_construct(name="w-bad-role2", type="pi", env={**base_env, role_key: "extreme"})
         with pytest.raises(ValueError, match=role_key):
-            getattr(PiDriver(local=False), method)(bad_role_worker, "prompt", None)
+            getattr(PiDriver(local=False), method)(bad_role_worker, "prompt", None, project_id="proj_test", execution_id="exec_test")
 
 
 def test_decision_context_stability_header_and_recent_execution_error_visibility() -> None:
@@ -4946,6 +4961,7 @@ def test_timeout_wrapup_repairs_unescaped_quote_json_and_preserves_findings() ->
         None,
         "proj_rep",
         "s058",
+        execution_id="exec-repair",
     )
     assert salvaged is not None
     kind, data = salvaged
@@ -4974,6 +4990,7 @@ def test_timeout_wrapup_repairs_unescaped_quote_json_and_preserves_findings() ->
         None,
         "proj_rep",
         "s058",
+        execution_id="exec-repair",
     )
     assert fallback is not None
     assert mgr_fail.calls == 2  # Strictly bounded to 1 repair turn.
