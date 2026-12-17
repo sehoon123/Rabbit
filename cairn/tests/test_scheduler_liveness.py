@@ -653,7 +653,8 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
     s = snap([step("s1", worker="w1")])
     assert s.report_total == 2 and s.free == 2 and s.project_limit == 8
 
-    # Admission check helper values: occupied + running_decide vs project_limit.
+    # Phase 1 lane: running decide is informational only and does not reduce
+    # execute admission (occupied excludes decide tasks).
     loop.config.runtime.max_workers = 12
     loop.futures = {
         "d1": RunningTask("proj_a", "decide", "w1", TaskCancellation()),
@@ -661,7 +662,38 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
     }
     s = snap([step("s1", worker="w2")])
     assert s.running_decide == 1 and s.occupied == 1
-    assert s.occupied + s.running_decide < s.project_limit
+    assert s.free == 7  # 8 workers - 1 occupied execute; decide does not consume the quota
+
+    # Dedicated-lane config anchor: 12 execute workers + 1 decide-only worker,
+    # max_workers=13. All execute workers busy (worker_idle 0) -> free 0, and a
+    # running decide leaves execute capacity unchanged; report stays 'of 8'.
+    lane_workers = [
+        SimpleNamespace(
+            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
+        )
+        for i in range(1, 13)
+    ] + [
+        SimpleNamespace(
+            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
+        )
+    ]
+    loop.config = SimpleNamespace(
+        runtime=SimpleNamespace(
+            max_workers=13, max_project_workers=8, max_running_projects=4,
+            interval=3, execution="local", prompt_group="default",
+        ),
+        workers=lane_workers,
+    )
+    loop.futures = {
+        f"x{i}": RunningTask("proj_a", "execute", f"execute-{i}", TaskCancellation(), step_id=f"xs{i}")
+        for i in range(1, 13)
+    }
+    s = snap([])
+    assert s.report_total == 8 and s.free == 0 and s.occupied == 12
+    del loop.futures["x12"]
+    loop.futures["d1"] = RunningTask("proj_a", "decide", "decide-1", TaskCancellation())
+    s = snap([])
+    assert s.running_decide == 1 and s.free == 0 and s.report_total == 8  # 11 executes, quota 8 full
 
 
 def test_execute_dispatch_respects_project_limit_within_one_cycle(monkeypatch) -> None:
@@ -713,9 +745,14 @@ def test_decide_blocked_by_project_slot_reports_no_project_slot(monkeypatch, cap
     )
     loop = _loop(project, task_type="decide")
     loop.config.runtime.max_workers = 4
-    loop.config.runtime.max_project_workers = 2
-    # A breakthrough capability bypasses the supply gate, then the project-slot
-    # admission check must block the decide with the dedicated reason.
+    loop.config.runtime.max_running_projects = 1
+    # Another running project fills the max_running_projects budget -> decide
+    # waits with no_project_slot. (Execute occupancy never blocks decide.)
+    loop.futures["other"] = RunningTask(
+        "other-project", "execute", "x-worker", TaskCancellation(), step_id="x1",
+    )
+    # A breakthrough capability bypasses the supply gate, then the running-project
+    # admission check blocks decide with the dedicated reason.
     loop.client.list_capabilities = lambda project_id: [
         SimpleNamespace(id="cap1", type="credential")
     ]
@@ -768,3 +805,186 @@ def test_supply_gate_suppresses_decide_and_keeps_signature_pending(monkeypatch) 
     assert loop._decide_gate_state.get("project-1") is True
     assert loop._decide_gate_suppressed.get("project-1") == 1
     assert "project-1" not in loop._decide_waiting
+
+
+def test_decide_runs_when_execute_quota_is_full(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker="other-worker", priority=1,
+                created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+            )
+            for idx in range(1, 9)
+        ],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 13
+    loop.config.runtime.max_project_workers = 8
+    loop.config.workers = [
+        SimpleNamespace(
+            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
+        )
+        for i in range(1, 13)
+    ] + [
+        SimpleNamespace(
+            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
+        )
+    ]
+    # 8/8 claimed steps fill the project execute quota; a breakthrough capability
+    # bypasses the supply gate and decide must still be admitted on its own lane.
+    loop.client.list_capabilities = lambda project_id: [
+        SimpleNamespace(id="cap1", type="credential")
+    ]
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 1
+
+
+def test_running_decide_does_not_reduce_execute_quota(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker=("w" if idx <= 7 else None),
+                priority=1, created_at="2026-01-01T00:00:00Z",
+                failure_count=None, failure_reason=None,
+            )
+            for idx in range(1, 9)
+        ],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="execute")
+    loop.config.runtime.max_workers = 13
+    loop.config.runtime.max_project_workers = 8
+    loop.config.workers = [
+        SimpleNamespace(
+            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
+        )
+        for i in range(1, 13)
+    ] + [
+        SimpleNamespace(
+            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
+        )
+    ]
+    for idx in range(1, 8):
+        loop.futures[f"e{idx}"] = RunningTask(
+            "project-1", "execute", f"execute-{idx}", TaskCancellation(), step_id=f"s00{idx}",
+        )
+    loop.futures["d1"] = RunningTask("project-1", "decide", "decide-1", TaskCancellation())
+
+    loop._dispatch()
+
+    # 7 executes + 1 running decide -> occupied 7 < project_limit 8: the 8th
+    # execute is admitted because decide no longer consumes the execute quota.
+    assert loop.client.step_claims == 1
+
+
+def _lane_workers():
+    return [
+        SimpleNamespace(
+            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
+        )
+        for i in range(1, 13)
+    ] + [
+        SimpleNamespace(
+            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
+        )
+    ]
+
+
+def test_decide_fits_last_global_slot_with_twelve_executes_running(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker="other-worker", priority=1,
+                created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+            )
+            for idx in range(1, 13)
+        ],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 13
+    loop.config.runtime.max_project_workers = 8
+    loop.config.runtime.max_running_projects = 4
+    loop.config.workers = _lane_workers()
+    for idx in range(1, 13):
+        loop.futures[f"e{idx}"] = RunningTask(
+            "project-1", "execute", f"execute-{idx}", TaskCancellation(), step_id=f"s00{idx}",
+        )
+    loop.client.list_capabilities = lambda project_id: [
+        SimpleNamespace(id="cap1", type="credential")
+    ]
+
+    loop._dispatch()
+
+    # 12 executes occupy the execute lane; the 13th global slot belongs to the
+    # dedicated decide lane -> decide admitted.
+    assert loop.client.decide_claims == 1
+    assert loop.client.step_claims == 0
+    assert len(loop.futures) == 13
+
+
+def test_no_global_slot_at_thirteen_futures_blocks_decide(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 13
+    loop.config.runtime.max_project_workers = 8
+    loop.config.runtime.max_running_projects = 4
+    loop.config.workers = _lane_workers()
+    # 13 futures intentionally exceed the 12 execute workers: the test exercises
+    # the global max_workers capacity gate (capacity == 0), not lane routing.
+    for idx in range(1, 14):
+        loop.futures[f"e{idx}"] = RunningTask(
+            "project-1", "execute", f"execute-{idx}", TaskCancellation(), step_id=f"s00{idx}",
+        )
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 0
+    assert loop._decide_waiting["project-1"]["reason"] == "no_worker"
+
+
+def test_busy_decide_lane_reports_no_worker(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="f001", description="initial fact")],
+        steps=[],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+    )
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.max_workers = 13
+    loop.config.runtime.max_project_workers = 8
+    loop.config.runtime.max_running_projects = 2
+    loop.config.workers = _lane_workers()
+    # Another project holds the single dedicated decide worker.
+    loop.futures["d_other"] = RunningTask(
+        "other-project", "decide", "decide-1", TaskCancellation(),
+    )
+
+    loop._dispatch()
+
+    assert loop.client.decide_claims == 0
+    assert loop._decide_waiting["project-1"]["reason"] == "no_worker"

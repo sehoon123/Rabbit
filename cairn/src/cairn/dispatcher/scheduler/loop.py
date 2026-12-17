@@ -42,8 +42,10 @@ class CapacitySnapshot:
     (observability only — never discounted: lease sweeping is authoritative).
     ``report_total`` is the header ceiling (min of global and project limits);
     ``free`` and admission use the raw ``project_limit`` so the two constraints
-    stay separate. Recompute at each consumer point — never reuse across
-    dispatches.
+    stay separate. ``project_limit`` is an EXECUTE-only project quota: decide
+    does not consume it, so ``running_decide`` is observability only — execute
+    admission checks ``occupied >= project_limit`` without it. Recompute at each
+    consumer point — never reuse across dispatches.
     """
 
     project_id: str
@@ -357,6 +359,12 @@ class DispatcherLoop:
                 "worker_capacity": {
                     "total": self.config.runtime.max_workers,
                     "busy": len(self.futures),
+                    "busy_execute": sum(
+                        1 for task in self.futures.values() if task.task_type == "execute"
+                    ),
+                    "busy_decide": sum(
+                        1 for task in self.futures.values() if task.task_type == "decide"
+                    ),
                 },
             }
             result = self.client.report_scheduler_state(state)
@@ -490,12 +498,9 @@ class DispatcherLoop:
         self, summary, capacity: int, running_project_ids: set[str],
     ) -> int:
         project_tasks = [task for task in self.futures.values() if task.project_id == summary.id]
-        scheduling_allowed = (
-            len(project_tasks) < self.config.runtime.max_project_workers
-            and (
-                summary.id in running_project_ids
-                or len(running_project_ids) < self.config.runtime.max_running_projects
-            )
+        project_slot_allowed = (
+            summary.id in running_project_ids
+            or len(running_project_ids) < self.config.runtime.max_running_projects
         )
         decide_in_flight = any(task.task_type == "decide" for task in project_tasks)
         project = self.client.get_project(summary.id)
@@ -676,82 +681,75 @@ class DispatcherLoop:
                 if worker is None or capacity <= 0:
                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
                     entry["reason"] = "no_worker"
+                elif not project_slot_allowed:
+                    entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_project_slot"})
+                    entry["reason"] = "no_project_slot"
                 else:
-                    decide_admit = self._capacity_snapshot(
-                        summary.id, open_steps=open_steps, dispatchable=dispatchable
+                    reserved_snap = self._capacity_snapshot(
+                        summary.id, open_steps=open_steps, dispatchable=dispatchable,
+                        reserved_worker_name=worker.name,
                     )
-                    if (
-                        decide_admit.occupied + decide_admit.running_decide >= decide_admit.project_limit
-                        or not scheduling_allowed
-                    ):
-                        entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_project_slot"})
-                        entry["reason"] = "no_project_slot"
+                    execute_capacity = (reserved_snap.proposal_target, reserved_snap.report_total)
+                    graph = build_decision_context(
+                        project,
+                        capabilities=capabilities,
+                        worker_capacity=execute_capacity,
+                        graph_age_seconds=now - signature_times.get(summary.id, now),
+                        recovery_attempts=recovery_attempts,
+                    )
+                    claim = self.client.claim_decide(
+                        summary.id, worker.name, "initial" if not project.steps else "graph",
+                    )
+                    if not claim.ok:
+                        entry = waiting.setdefault(
+                            summary.id, {"since": now, "reason": "in_flight"},
+                        )
+                        entry["reason"] = "in_flight"
                     else:
-                        reserved_snap = self._capacity_snapshot(
-                            summary.id, open_steps=open_steps, dispatchable=dispatchable,
-                            reserved_worker_name=worker.name,
-                        )
-                        execute_capacity = (reserved_snap.proposal_target, reserved_snap.report_total)
-                        graph = build_decision_context(
-                            project,
-                            capabilities=capabilities,
-                            worker_capacity=execute_capacity,
-                            graph_age_seconds=now - signature_times.get(summary.id, now),
-                            recovery_attempts=recovery_attempts,
-                        )
-                        claim = self.client.claim_decide(
-                            summary.id, worker.name, "initial" if not project.steps else "graph",
-                        )
-                        if not claim.ok:
-                            entry = waiting.setdefault(
-                                summary.id, {"since": now, "reason": "in_flight"},
+                        identity = DecisionIdentity.from_headers(claim.headers)
+                        try:
+                            cancellation = TaskCancellation()
+                            LOG.info(
+                                "cost component=graph size=%d duration_ms=0",
+                                len(graph.encode("utf-8")),
                             )
-                            entry["reason"] = "in_flight"
-                        else:
-                            identity = DecisionIdentity.from_headers(claim.headers)
-                            try:
-                                cancellation = TaskCancellation()
-                                LOG.info(
-                                    "cost component=graph size=%d duration_ms=0",
-                                    len(graph.encode("utf-8")),
-                                )
-                                future = self.executor.submit(
-                                    run_decide_task, self.config, self.client, self.manager, project, graph,
-                                    worker, cancellation, identity=identity,
-                                )
-                            except Exception:
-                                self._release_decide_claim(summary.id, worker.name, identity)
-                                raise
-                            decide_task = RunningTask(
-                                summary.id, "decide", worker.name, cancellation,
+                            future = self.executor.submit(
+                                run_decide_task, self.config, self.client, self.manager, project, graph,
+                                worker, cancellation, identity=identity,
                             )
-                            self.futures[future] = decide_task
-                            project_tasks.append(decide_task)
-                            running_project_ids.add(summary.id)
-                            waiting.pop(summary.id, None)
-                            if not hasattr(self, "_pending_decide_signatures"):
-                                self._pending_decide_signatures = {}
-                            self._pending_decide_signatures[summary.id] = signature
-                            if not hasattr(self, "_pending_decide_breakthrough"):
-                                self._pending_decide_breakthrough = {}
-                            self._pending_decide_breakthrough[summary.id] = breakthrough_sig
-                            if not hasattr(self, "_decide_dispatched_state"):
-                                self._decide_dispatched_state = {}
-                            if not hasattr(self, "_decide_dispatched_at"):
-                                self._decide_dispatched_at = {}
-                            if not hasattr(self, "_decide_backlog"):
-                                self._decide_backlog = {}
-                            self._decide_dispatched_state[summary.id] = {
-                                step.id for step in project.steps if step.to is not None
-                            }
-                            self._decide_dispatched_at[summary.id] = now
-                            self._decide_backlog[summary.id] = 0
-                            if starving:
-                                if not hasattr(self, "_pending_starvation_prev"):
-                                    self._pending_starvation_prev = {}
-                                self._pending_starvation_prev[summary.id] = starvation_times.get(summary.id)
-                                starvation_times[summary.id] = now
-                            capacity -= 1
+                        except Exception:
+                            self._release_decide_claim(summary.id, worker.name, identity)
+                            raise
+                        decide_task = RunningTask(
+                            summary.id, "decide", worker.name, cancellation,
+                        )
+                        self.futures[future] = decide_task
+                        project_tasks.append(decide_task)
+                        running_project_ids.add(summary.id)
+                        waiting.pop(summary.id, None)
+                        if not hasattr(self, "_pending_decide_signatures"):
+                            self._pending_decide_signatures = {}
+                        self._pending_decide_signatures[summary.id] = signature
+                        if not hasattr(self, "_pending_decide_breakthrough"):
+                            self._pending_decide_breakthrough = {}
+                        self._pending_decide_breakthrough[summary.id] = breakthrough_sig
+                        if not hasattr(self, "_decide_dispatched_state"):
+                            self._decide_dispatched_state = {}
+                        if not hasattr(self, "_decide_dispatched_at"):
+                            self._decide_dispatched_at = {}
+                        if not hasattr(self, "_decide_backlog"):
+                            self._decide_backlog = {}
+                        self._decide_dispatched_state[summary.id] = {
+                            step.id for step in project.steps if step.to is not None
+                        }
+                        self._decide_dispatched_at[summary.id] = now
+                        self._decide_backlog[summary.id] = 0
+                        if starving:
+                            if not hasattr(self, "_pending_starvation_prev"):
+                                self._pending_starvation_prev = {}
+                            self._pending_starvation_prev[summary.id] = starvation_times.get(summary.id)
+                            starvation_times[summary.id] = now
+                        capacity -= 1
         for step in sorted(dispatchable, key=lambda item: (-item.priority, item.created_at)):
             if time.monotonic() < step_retry_times.get((summary.id, step.id), 0.0):
                 continue
@@ -760,8 +758,8 @@ class DispatcherLoop:
             )
             if (
                 capacity <= 0
-                or not scheduling_allowed
-                or loop_snap.occupied + loop_snap.running_decide >= loop_snap.project_limit
+                or not project_slot_allowed
+                or loop_snap.occupied >= loop_snap.project_limit
             ):
                 break
             worker = self._worker("execute")

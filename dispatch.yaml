@@ -11,9 +11,9 @@ runtime:
   execution: local
   # Concurrency knobs (also settable via environment):
   # CAIRN_MAX_WORKERS — total concurrent tasks
-  # CAIRN_MAX_PROJECT_WORKERS — per-project concurrent tasks
+  # CAIRN_MAX_PROJECT_WORKERS — per-project concurrent execute tasks (decide lane excluded)
   # CAIRN_MAX_RUNNING_PROJECTS — max active projects
-  max_workers: 12
+  max_workers: 13
   max_project_workers: 8
   max_running_projects: 4
   interval: 3
@@ -46,28 +46,91 @@ workers:
 - name: worker-1
   type: pi
   enabled: true
-  task_types: [decide, execute]
+  task_types: [execute]
   max_running: 1
   priority: 0
   env: {}
 - name: worker-2
   type: pi
   enabled: true
-  task_types: [decide, execute]
+  task_types: [execute]
   max_running: 1
   priority: 1
   env: {}
 - name: worker-3
   type: pi
   enabled: true
-  task_types: [decide, execute]
+  task_types: [execute]
   max_running: 1
   priority: 2
   env: {}
 - name: worker-4
   type: pi
   enabled: true
-  task_types: [decide, execute]
+  task_types: [execute]
   max_running: 1
   priority: 3
+  env: {}
+- name: worker-5
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 4
+  env: {}
+- name: worker-6
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 5
+  env: {}
+- name: worker-7
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 6
+  env: {}
+- name: worker-8
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 7
+  env: {}
+- name: worker-9
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 8
+  env: {}
+- name: worker-10
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 9
+  env: {}
+- name: worker-11
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 10
+  env: {}
+- name: worker-12
+  type: pi
+  enabled: true
+  task_types: [execute]
+  max_running: 1
+  priority: 11
+  env: {}
+- name: decide-1
+  type: pi
+  enabled: true
+  task_types: [decide]
+  max_running: 1
+  priority: 0
   env: {}
