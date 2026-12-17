@@ -1,0 +1,56 @@
+Based on the stated code, I’d ship the quota split, with one important check on `CapacitySnapshot`’s global-idle calculation.
+
+### Q1–Q2. Admission and project limits
+
+**Drop the decide occupancy check.** Full execute occupancy should not block a breakthrough replan. Keep the existing trigger, single-flight, worker, global-capacity, and project eligibility checks. For triggers whose *only* purpose is filling execute capacity, avoid repeated no-op decisions when `proposal_target == 0`; don’t impose that restriction on breakthrough replans.
+
+Conceptually, recomputed against current state as dispatches are submitted:
+
+```python
+project_ok = (
+    project_id in running_project_ids
+    or len(running_project_ids) < max_running_projects
+)
+
+decide_ok = project_ok and capacity > 0 and decide_worker_available
+execute_ok = (
+    project_ok
+    and capacity > 0
+    and execute_worker_available
+    and execute_project_task_count < max_project_workers
+    and snapshot.occupied < snapshot.project_limit
+)
+```
+
+Retain the other existing guards and claim handling. Ensure the execute count and snapshot are refreshed as needed inside the loop, and update the running-project set after submissions so multiple projects cannot take the last slot in one cycle.
+
+Apply `max_running_projects` to both types: a decide-only project consumes a running-project slot, too. For the waiting reason, **keep `no_project_slot` in Phase 1** if consumers already depend on it, but document its narrowed meaning. Otherwise rename it `no_running_project_slot` and migrate metrics/tests.
+
+### Q3. Global capacity
+
+**`max_workers: 13` is right** for 12 execute slots plus one decide slot. It is a global task-concurrency ceiling, not necessarily a worker-count equality requirement.
+
+Check one subtlety in `CapacitySnapshot`: actual global idle should account for all running tasks against **13**, while execute-worker idle accounts for execute-capable worker availability. In particular, don’t subtract all futures from the execute-only `global_total` of 12: at 11 executes plus one decide, that would incorrectly report zero global idle despite one available execute slot.
+
+### Q4. `max_steps`
+
+**Keep 8 for Phase 1.** With project execute capacity and `proposal_target` bounded at 8, 16 does not create a useful capacity buffer by itself. Revisit alongside Phase 2’s backlog design and measurements.
+
+### Q5. Fixtures and tests
+
+Shared-worker configurations should remain valid, but **do not gain a reserved decide lane**: a busy shared worker or full global cap still blocks decide. A decide-only fixture may have `report_total == 0`; that must not itself prevent decide admission.
+
+Add tests for:
+
+- 8 executes plus a decide admitted, but no ninth execute.
+- 7 executes plus a decide still allowing the eighth execute.
+- 11 global executes plus a decide leaving one usable execute slot.
+- `max_running_projects`, including two projects competing in one cycle.
+- A single shared worker, global-cap exhaustion, and `max_project_workers > max_workers`.
+
+### Q6. Coherence
+
+- Confirm worker selection and deployed configuration actually make the new decide worker exclusive; mixed-capability configurations can still starve decide.
+- Drain or safely reconcile in-flight tasks during worker reconfiguration; preserve unique worker names.
+- Monitor decide wait time and trigger, zero-target decisions, execute concurrency, and block reasons. One decide worker serializes decisions across projects.
+- The report’s **“of 8” remains correct** as the per-project execute limit. Phase 1 does not enable more than eight simultaneous executes for a single project; that remains Phase 3.

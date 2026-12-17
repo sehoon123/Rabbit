@@ -1,0 +1,11 @@
+In Windows CMD, `$P$G` formats the prompt as the current path followed by `>`:
+
+```text
+C:\Users\sehun0519\Rabbit>
+```
+
+Set it with:
+
+```cmd
+prompt $P$G
+```

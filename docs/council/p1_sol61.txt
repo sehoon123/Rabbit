@@ -1,0 +1,112 @@
+**Verdict: approve the dedicated decide lane and execute-only project quota.** Keep Phase 1 focused: preserve the existing decide triggers and supply gate, and keep `max_steps: 8` for now.
+
+### Q1. Remove decide’s project-occupancy check?
+
+**Yes.** Project execute occupancy should not block decide. Otherwise the dedicated lane cannot perform its intended full-capacity replanning.
+
+Condition-(a)/(d) decides are not inherently harmful at 8/8 occupancy, provided:
+- Their existing triggers justify planning independently of available execute slots.
+- Completing a decide consumes/acknowledges its trigger, rather than immediately repeating indefinitely.
+- A context with `proposal_target == 0` still supports useful replanning—or safely produces no new proposals.
+
+Keep single-flight, worker availability, global task capacity, and running-project admission. **Do not replace these with another execute-occupancy gate.** Preserve the Phase 0a condition-(b) supply gate unchanged.
+
+### Q2. Exact scheduling split
+
+In `loop.py`, I would preserve both existing execute safeguards, but separate their meanings:
+
+```python
+project_slot_allowed = (
+    summary.id in running_project_ids
+    or len(running_project_ids) < max_running_projects
+)
+
+decide_scheduling_allowed = project_slot_allowed
+
+# Recompute from current futures when evaluating execute admission.
+execute_scheduling_allowed = (
+    project_slot_allowed
+    and len(execute_project_tasks) < max_project_workers
+)
+```
+
+Decide admission uses `decide_scheduling_allowed`, **without** checking `occupied`, `running_decide`, or execute-task count.
+
+Execute-loop admission remains:
+
+```python
+if (
+    capacity <= 0
+    or not execute_scheduling_allowed
+    or loop_snap.occupied >= loop_snap.project_limit
+):
+    break
+```
+
+Ensure both the execute count and snapshot reflect current dispatches; do not retain a stale pre-loop count.
+
+**Apply `max_running_projects` identically to both task types.** A decide-only project counts as active. Update `running_project_ids` after successful submissions so later projects in the same cycle cannot over-admit.
+
+For Phase 1, **keep `"no_project_slot"` for compatibility**, with a structured detail such as `limit="max_running_projects"`. Rename only alongside migration of consumers/tests.
+
+### Q3. Is `max_workers: 13` correct?
+
+**Yes.** It is the total concurrent-task budget: 12 execute slots plus one decide slot. Worker count need not equal this value generally; worker `max_running` values determine their aggregate capacity.
+
+The important snapshot audit is:
+
+```python
+global_idle = max(0, max_workers - len(futures))
+free = max(0, min(worker_idle, global_idle, project_limit - occupied))
+```
+
+Do **not** calculate global idle as:
+
+```python
+global_total - len(futures)
+```
+
+With `global_total == 12`, that would incorrectly subtract decide from the 12-execute capacity, allowing only 11 executes while decide runs.
+
+`global_total == 12` remains correct as an **execute-capacity** figure.
+
+### Q4. `max_steps`: 8 or 16?
+
+**Keep 8 in Phase 1.**
+
+With project cap 8 and no backlog, 16 provides no additional useful proposal capacity if the existing `proposal_target` bound is enforced. Raising it now adds another experimental variable.
+
+Sixteen is safe only if proposal admission remains bounded independently, but it is unnecessary for this phase.
+
+### Q5. Fixture and alternate-config implications
+
+Mixed-worker fixtures remain valid: changing the project quota does not bypass worker task-type eligibility or `max_running`.
+
+Important cases:
+
+- **One shared worker, `max_workers=1`:** decide and execute still cannot overlap. Expected.
+- **Decide-only fixture:** decide must remain admissible even when execute capacity and `proposal_target` are zero.
+- **Execute-only fixture:** lack of a decide worker remains a normal unavailable-worker outcome.
+- **`max_project_workers > max_workers`:** global capacity and worker availability must still bound admission.
+- Avoid introducing mandatory new attributes into `__new__` fixtures; use existing task-type and configuration fields.
+
+### Q6. Remaining coherence checks
+
+For **`dispatch.local.yaml`** and tracked **`dispatch.yaml`**:
+
+- Use `decide-1`: clearer than `worker-13`, assuming worker names are opaque identifiers.
+- Verify every routing path, including `choose_worker`, enforces `task_types`; priority alone must not provide isolation.
+- Confirm deployment actually starts the thirteenth worker and reloads the mounted configuration.
+
+For **`loop.py`** and tests:
+
+- Verify `occupied` excludes decide while preserving existing execute claim/reservation accounting.
+- Keep `running_decide` observational; remove it from all execute-project-quota arithmetic.
+- Add regressions for:
+  1. Eight executes plus one decide in the same project.
+  2. A running decide not reducing the eight-execute quota.
+  3. Twelve executes plus one decide across admitted projects.
+  4. Global-task and running-project limits still holding.
+  5. Existing condition-(b) supply-gate behavior remaining unchanged.
+
+The report should still show **“of 8”**, but label it **execute capacity**. Show decide separately. Phase 1 removes decide starvation; it deliberately does **not** raise the single-project execute ceiling above eight.

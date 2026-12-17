@@ -1,0 +1,34 @@
+**Verdict: FAIL against the stated configuration requirement; the scheduler admission change itself looks correct.** The blocker is that `dispatch.yaml` contains **4 execute workers + 1 decide worker**, not the agreed **12 + 1**.
+
+1. **Admission split — correct in the shown diff.**
+   - Decide is bounded by an available decide worker, global capacity, and `max_running_projects`, independently of execute occupancy.
+   - Execute remains bounded by global capacity, project admission, and execute-only `occupied`.
+   - Computing `project_slot_allowed` once is safe in a serial project cycle: admitting this same project does not invalidate its permission.
+   - With 12 single-slot execute workers and `max_workers: 13`, execution cannot consume the dedicated decide lane’s global slot. Decide can still wait on another decide or existing supply-gate rules; this is not a general fairness guarantee.
+
+2. **Capacity accounting — no new issue apparent.**
+   - At 12 futures, capacity 1 → submit decide → capacity 0 is correct.
+   - Cross-project accounting remains correct **provided the outer loop uses the returned remaining capacity**, as before. The supplied diff does not show that handoff.
+   - Failed claims do not decrement capacity; successful submissions do. Removing the project-quota check does not change that accounting.
+
+3. **Tests — the two behavioral regressions are encoded correctly, but configuration coverage is insufficient.**
+   - Full execute quota + breakthrough tests the removed decide restriction.
+   - Seven executes + one decide tests execute’s eighth-slot admission.
+   - The rewritten running-project-limit test targets the narrowed `no_project_slot` meaning correctly.
+   - In `cairn/tests/test_audit_regressions.py`, this is tautological:
+     ```python
+     all(w.task_types == ["execute"] for w in execute_only)
+     ```
+     Assert **12 execute-only workers, 1 decide-only worker named `decide-1`, and 13 total workers**. Also assert `max_steps == 8`.
+   - Add the explicit **12 local executes across projects → one decide → no further submission** boundary test.
+   - The overloaded snapshot anchor proves saturation, not unchanged usable capacity; a below-quota comparison would be stronger.
+
+4. **Supply gate / future backlog refill.**
+   - No direct negative interaction is visible. A full execute quota can still make `proposal_target == 0`, so ordinary decide remains suppressible; breakthrough admission is correctly tested.
+   - Phase 2 must distinguish **permission to replan/refill** from **permission to execute**. A dedicated lane alone does not bypass the supply gate or create execute headroom.
+
+5. **Required correction.**
+   - Expand `dispatch.yaml` to 12 execute workers plus `decide-1`; verify the same effective configuration in `dispatch.local.yaml`.
+   - Update the template’s `max_project_workers` comment to say **concurrent execute tasks**.
+
+After correcting the worker-count mismatch and strengthening its assertion: **PASS-WITH-NITS** based on the supplied diff.

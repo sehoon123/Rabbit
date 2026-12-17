@@ -1,0 +1,8 @@
+**FAIL — blocking control-flow bug in `cairn/src/cairn/dispatcher/scheduler/loop.py`.**
+
+The `no_project_slot` branch records the denial but still falls through to `build_decision_context(...)`. `execute_capacity` is assigned only in the admitted branch, so the denied path can reach the report code with it unbound. Move decision-context construction, report generation, and submission inside the admitted branch. Given the reported passing test, verify it ran against this exact diff and asserts both `no_project_slot` and no Decide submission.
+
+- **Snapshot freshness:** No other stale-count authorization is apparent in the shown wiring. The execute loop rereads `self.futures` each iteration; the unchanged `dispatchable` list affects `queued_ready`, which execute admission does not use.
+- **Wait reason:** Combining project quota and `max_running_projects` under `no_project_slot` is acceptable. Split them only if operators need to distinguish the two.
+- **Tests:** Requiring execute headroom for signature-change trigger **(b)** is correct; it should not become a requirement for the breakthrough triggers. Keeping an execute-capable worker in the `no_worker` fixture lets it reach the Decide worker check instead of stopping at the supply gate.
+- **Deletion:** No residual concern with removing `_worker_capacity` given the verified absence of callers.

@@ -1,0 +1,317 @@
+diff --git a/cairn/src/cairn/dispatcher/scheduler/loop.py b/cairn/src/cairn/dispatcher/scheduler/loop.py
+index 5b885d4..fb5b4ad 100644
+--- a/cairn/src/cairn/dispatcher/scheduler/loop.py
++++ b/cairn/src/cairn/dispatcher/scheduler/loop.py
+@@ -5,6 +5,7 @@ import os
+ import time
+ import uuid
+ from concurrent.futures import Future, ThreadPoolExecutor
++from dataclasses import dataclass
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+@@ -30,6 +31,34 @@ STARVATION_NO_PROGRESS_SECS = 900
+ STARVATION_COOLDOWN_SECS = 600
+ 
+ 
++@dataclass(frozen=True)
++class CapacitySnapshot:
++    """Single source of truth for per-project execute capacity accounting.
++
++    ``occupied`` is the set-union of locally running execute step IDs and
++    server-claimed open step IDs (the intentional correction over the old
++    ``max(local, claimed)`` heuristic, which undercounted partial overlaps).
++    ``unmatched_claimed`` counts claimed steps with no matching local future
++    (observability only — never discounted: lease sweeping is authoritative).
++    ``report_total`` is the header ceiling (min of global and project limits);
++    ``free`` and admission use the raw ``project_limit`` so the two constraints
++    stay separate. Recompute at each consumer point — never reuse across
++    dispatches.
++    """
++
++    project_id: str
++    project_limit: int
++    report_total: int
++    running: int
++    running_decide: int
++    claimed: int
++    unmatched_claimed: int
++    occupied: int
++    queued_ready: int
++    free: int
++    proposal_target: int
++
++
+ class DispatcherLoop:
+     """Small parallel Decide/Execute dispatcher with no recovery journal."""
+ 
+@@ -204,15 +233,14 @@ class DispatcherLoop:
+         selected = choose_worker(candidates, counts)
+         return selected[0] if selected else None
+ 
+-    def _worker_capacity(
++    def _capacity_snapshot(
+         self,
+-        task_type: str,
++        project_id: str,
+         *,
++        open_steps,
++        dispatchable,
+         reserved_worker_name: str | None = None,
+-        project_id: str | None = None,
+-        active_project_steps: int | None = None,
+-        pending_steps: int = 0,
+-    ) -> tuple[int, int]:
++    ) -> CapacitySnapshot:
+         counts = self._counts()
+         reserved_slots = 0
+         if reserved_worker_name is not None:
+@@ -220,7 +248,7 @@ class DispatcherLoop:
+             reserved_slots = 1
+         workers = [
+             worker for worker in self.config.workers
+-            if worker.enabled and task_type in worker.task_types
++            if worker.enabled and "execute" in worker.task_types
+         ]
+         global_total = min(
+             self.config.runtime.max_workers,
+@@ -234,20 +262,33 @@ class DispatcherLoop:
+             0,
+             self.config.runtime.max_workers - len(self.futures) - reserved_slots,
+         )
+-        effective_pending = max(0, pending_steps)
+-        idle = max(0, min(worker_idle, global_idle) - effective_pending)
+-        total = global_total
+-        if project_id is not None:
+-            project_limit = self.config.runtime.max_project_workers
+-            total = min(global_total, project_limit)
+-            local_project_tasks = sum(
+-                1 for task in self.futures.values()
+-                if task.project_id == project_id and task.task_type == task_type
+-            )
+-            occupied = max(local_project_tasks, max(0, active_project_steps or 0))
+-            project_idle = max(0, project_limit - occupied - effective_pending)
+-            idle = min(idle, project_idle)
+-        return idle, total
++        project_limit = self.config.runtime.max_project_workers
++        running_ids = set()
++        running_decide = 0
++        for task in self.futures.values():
++            if task.project_id != project_id:
++                continue
++            if task.task_type == "execute":
++                if task.step_id is not None:
++                    running_ids.add(task.step_id)
++            else:
++                running_decide += 1
++        claimed_ids = {step.id for step in open_steps if step.worker is not None}
++        occupied = len(running_ids | claimed_ids)
++        free = max(0, min(worker_idle, global_idle, project_limit - occupied))
++        return CapacitySnapshot(
++            project_id=project_id,
++            project_limit=project_limit,
++            report_total=min(global_total, project_limit),
++            running=len(running_ids),
++            running_decide=running_decide,
++            claimed=len(claimed_ids),
++            unmatched_claimed=len(claimed_ids - running_ids),
++            occupied=occupied,
++            queued_ready=len(dispatchable),
++            free=free,
++            proposal_target=max(0, free - len(dispatchable)),
++        )
+ 
+     def _dispatch(self) -> None:
+         try:
+@@ -586,16 +627,14 @@ class DispatcherLoop:
+         starving = no_progress and (
+             now - starvation_times.get(summary.id, 0.0)
+         ) >= STARVATION_COOLDOWN_SECS
+-        claimed_open_count = sum(1 for step in open_steps if step.worker is not None)
+         condition_b = not dispatchable and self.last_decided.get(summary.id) != signature
+         gate_open = True
++        gate_snap = None
+         if condition_b:
+-            gate_idle, _gate_total = self._worker_capacity(
+-                "execute",
+-                project_id=summary.id,
+-                active_project_steps=claimed_open_count,
++            gate_snap = self._capacity_snapshot(
++                summary.id, open_steps=open_steps, dispatchable=dispatchable
+             )
+-            gate_open = gate_idle > 0
++            gate_open = gate_snap.proposal_target > 0
+         actually_suppressed = (
+             condition_b and not gate_open
+             and active_open_steps
+@@ -607,8 +646,9 @@ class DispatcherLoop:
+                 self._decide_gate_state[summary.id] = True
+                 self._decide_gate_suppressed[summary.id] = self._decide_gate_suppressed.get(summary.id, 0) + 1
+                 LOG.info(
+-                    "decide (b) supply-gated project=%s (no execute headroom; signature stays pending)",
+-                    summary.id,
++                    "decide (b) supply-gated project=%s occupied=%d unmatched=%d queued=%d limit=%d (no execute headroom; signature stays pending)",
++                    summary.id, gate_snap.occupied, gate_snap.unmatched_claimed,
++                    gate_snap.queued_ready, gate_snap.project_limit,
+                 )
+         else:
+             self._decide_gate_state[summary.id] = False
+@@ -633,82 +673,93 @@ class DispatcherLoop:
+                 entry["reason"] = "in_flight"
+             else:
+                 worker = self._worker("decide")
+-                if worker is None or capacity <= 0 or not scheduling_allowed:
++                if worker is None or capacity <= 0:
+                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
+                     entry["reason"] = "no_worker"
+                 else:
+-                    execute_capacity = self._worker_capacity(
+-                        "execute",
+-                        reserved_worker_name=worker.name,
+-                        project_id=summary.id,
+-                        active_project_steps=claimed_open_count,
+-                        pending_steps=len(dispatchable),
+-                    )
+-                    graph = build_decision_context(
+-                        project,
+-                        capabilities=capabilities,
+-                        worker_capacity=execute_capacity,
+-                        graph_age_seconds=now - signature_times.get(summary.id, now),
+-                        recovery_attempts=recovery_attempts,
++                    decide_admit = self._capacity_snapshot(
++                        summary.id, open_steps=open_steps, dispatchable=dispatchable
+                     )
+-                    claim = self.client.claim_decide(
+-                        summary.id, worker.name, "initial" if not project.steps else "graph",
+-                    )
+-                    if not claim.ok:
+-                        entry = waiting.setdefault(
+-                            summary.id, {"since": now, "reason": "in_flight"},
+-                        )
+-                        entry["reason"] = "in_flight"
++                    if (
++                        decide_admit.occupied + decide_admit.running_decide >= decide_admit.project_limit
++                        or not scheduling_allowed
++                    ):
++                        entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_project_slot"})
++                        entry["reason"] = "no_project_slot"
+                     else:
+-                        identity = DecisionIdentity.from_headers(claim.headers)
+-                        try:
+-                            cancellation = TaskCancellation()
+-                            LOG.info(
+-                                "cost component=graph size=%d duration_ms=0",
+-                                len(graph.encode("utf-8")),
++                        reserved_snap = self._capacity_snapshot(
++                            summary.id, open_steps=open_steps, dispatchable=dispatchable,
++                            reserved_worker_name=worker.name,
++                        )
++                        execute_capacity = (reserved_snap.proposal_target, reserved_snap.report_total)
++                        graph = build_decision_context(
++                            project,
++                            capabilities=capabilities,
++                            worker_capacity=execute_capacity,
++                            graph_age_seconds=now - signature_times.get(summary.id, now),
++                            recovery_attempts=recovery_attempts,
++                        )
++                        claim = self.client.claim_decide(
++                            summary.id, worker.name, "initial" if not project.steps else "graph",
++                        )
++                        if not claim.ok:
++                            entry = waiting.setdefault(
++                                summary.id, {"since": now, "reason": "in_flight"},
+                             )
+-                            future = self.executor.submit(
+-                                run_decide_task, self.config, self.client, self.manager, project, graph,
+-                                worker, cancellation, identity=identity,
++                            entry["reason"] = "in_flight"
++                        else:
++                            identity = DecisionIdentity.from_headers(claim.headers)
++                            try:
++                                cancellation = TaskCancellation()
++                                LOG.info(
++                                    "cost component=graph size=%d duration_ms=0",
++                                    len(graph.encode("utf-8")),
++                                )
++                                future = self.executor.submit(
++                                    run_decide_task, self.config, self.client, self.manager, project, graph,
++                                    worker, cancellation, identity=identity,
++                                )
++                            except Exception:
++                                self._release_decide_claim(summary.id, worker.name, identity)
++                                raise
++                            decide_task = RunningTask(
++                                summary.id, "decide", worker.name, cancellation,
+                             )
+-                        except Exception:
+-                            self._release_decide_claim(summary.id, worker.name, identity)
+-                            raise
+-                        decide_task = RunningTask(
+-                            summary.id, "decide", worker.name, cancellation,
+-                        )
+-                        self.futures[future] = decide_task
+-                        project_tasks.append(decide_task)
+-                        running_project_ids.add(summary.id)
+-                        waiting.pop(summary.id, None)
+-                        if not hasattr(self, "_pending_decide_signatures"):
+-                            self._pending_decide_signatures = {}
+-                        self._pending_decide_signatures[summary.id] = signature
+-                        if not hasattr(self, "_pending_decide_breakthrough"):
+-                            self._pending_decide_breakthrough = {}
+-                        self._pending_decide_breakthrough[summary.id] = breakthrough_sig
+-                        if not hasattr(self, "_decide_dispatched_state"):
+-                            self._decide_dispatched_state = {}
+-                        if not hasattr(self, "_decide_dispatched_at"):
+-                            self._decide_dispatched_at = {}
+-                        if not hasattr(self, "_decide_backlog"):
+-                            self._decide_backlog = {}
+-                        self._decide_dispatched_state[summary.id] = {
+-                            step.id for step in project.steps if step.to is not None
+-                        }
+-                        self._decide_dispatched_at[summary.id] = now
+-                        self._decide_backlog[summary.id] = 0
+-                        if starving:
+-                            if not hasattr(self, "_pending_starvation_prev"):
+-                                self._pending_starvation_prev = {}
+-                            self._pending_starvation_prev[summary.id] = starvation_times.get(summary.id)
+-                            starvation_times[summary.id] = now
+-                        capacity -= 1
++                            self.futures[future] = decide_task
++                            project_tasks.append(decide_task)
++                            running_project_ids.add(summary.id)
++                            waiting.pop(summary.id, None)
++                            if not hasattr(self, "_pending_decide_signatures"):
++                                self._pending_decide_signatures = {}
++                            self._pending_decide_signatures[summary.id] = signature
++                            if not hasattr(self, "_pending_decide_breakthrough"):
++                                self._pending_decide_breakthrough = {}
++                            self._pending_decide_breakthrough[summary.id] = breakthrough_sig
++                            if not hasattr(self, "_decide_dispatched_state"):
++                                self._decide_dispatched_state = {}
++                            if not hasattr(self, "_decide_dispatched_at"):
++                                self._decide_dispatched_at = {}
++                            if not hasattr(self, "_decide_backlog"):
++                                self._decide_backlog = {}
++                            self._decide_dispatched_state[summary.id] = {
++                                step.id for step in project.steps if step.to is not None
++                            }
++                            self._decide_dispatched_at[summary.id] = now
++                            self._decide_backlog[summary.id] = 0
++                            if starving:
++                                if not hasattr(self, "_pending_starvation_prev"):
++                                    self._pending_starvation_prev = {}
++                                self._pending_starvation_prev[summary.id] = starvation_times.get(summary.id)
++                                starvation_times[summary.id] = now
++                            capacity -= 1
+         for step in sorted(dispatchable, key=lambda item: (-item.priority, item.created_at)):
++            loop_snap = self._capacity_snapshot(
++                summary.id, open_steps=open_steps, dispatchable=dispatchable
++            )
+             if (
+                 capacity <= 0
+                 or not scheduling_allowed
+-                or len(project_tasks) >= self.config.runtime.max_project_workers
++                or loop_snap.occupied + loop_snap.running_decide >= loop_snap.project_limit
+             ):
+                 break
+             if time.monotonic() < step_retry_times.get((summary.id, step.id), 0.0):

@@ -1,0 +1,7 @@
+In Windows Command Prompt, `$P$G` displays the current path followed by `>`:
+
+```cmd
+C:\Users\sehun0519\Rabbit>
+```
+
+Set it with `prompt $P$G`.

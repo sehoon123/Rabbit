@@ -1,0 +1,94 @@
+## Council guidance on Phase 0a HOW
+
+### Q1 — Ship the deficit gate FIRST, standalone
+
+Ship item 4 as a standalone hotfix before touching the snapshot. Reasons:
+
+1. **The waste is live and compounding.** ~75% of decides at 2.5–8 min each is continuous spend; every day the refactor takes, the hotfix pays for itself.
+2. **Attribution.** If gate + refactor ship together and throughput moves, you can't tell whether the accounting change or the gating logic caused it. Separate releases = separate measurements. Target metric for the hotfix alone: zero-yield decides drop from ~75% to <20%.
+3. **The dependency is safe in the pessimistic direction.** The gate can read `free` from the *current* `_worker_capacity` logic. That logic is conservative (min-of-branches, pending subtracted, MAX may overcount `occupied`). Conservative `free` → gate fires *less often* → fewer decides. That's the intended direction of the fix, so no correctness blocker exists for shipping first.
+4. **Revert is trivial.** A 3-line gate behind a kill-switch flag (e.g., `DECIDE_DEFICIT_GATE=1` env/flag, default on, flip off to restore old behavior) is a clean rollback story that a refactor is not.
+
+One caveat: the current MAX overcount can read `free=0` when it's actually 2, suppressing one legitimate decide round. Failure mode = "one skipped round, retried on next signature change." Acceptable for a hotfix; fixed structurally by the refactor.
+
+### Q2 — `occupied`: set-aware precise, never discount stale claims
+
+Drop the bare MAX; it's an accident of not comparing sets. The precise count is cheap:
+
+```python
+claimed_step_ids = {s.step_id for s in claimed_steps}
+# running tasks not yet reflected as claims (claim-latency window):
+in_flight = sum(1 for t in running_tasks if t.step_id not in claimed_step_ids)
+occupied = claimed_steps + in_flight
+```
+
+If all running tasks correspond to claimed steps, this equals `claimed_steps` exactly — strictly better than MAX, and it needs only a set comparison, no lease forensics.
+
+**Stale claims (claimed on server, task dead locally): do NOT discount them mid-sweep.** If you discount a claim whose worker is actually alive, you admit a replacement and double-execute the step. Correct treatment:
+
+- Admission/gate: treat stale claims as occupied (conservative).
+- Reclamation: the existing lease sweeper's job, exclusively.
+- A stale claim's cost under the new gate is one delayed decide round — which the gate already tolerates by design. Don't add speculative discounting to fix a problem the sweeper already fixes authoritatively.
+
+### Q3 — Snapshot: minimal surface, two consumers, fresh reads
+
+```python
+@dataclass
+class CapacitySnapshot:
+    project_id: str
+    project_limit: int        # 8
+    global_total: int         # 12
+    running_tasks: int        # execute futures for project
+    claimed_steps: int        # open steps, worker != None
+    queued_ready: int         # unclaimed, non-stalled, not in backoff
+    stalled: int
+    occupied: int             # per Q2 formula
+    free: int                 # max(0, project_limit - occupied)
+    proposal_target: int      # max(0, project_limit + BUFFER - occupied - queued_ready)
+```
+
+- **Placement:** method on DispatcherLoop (`_capacity_snapshot(project_id)`). It needs local futures + step queries; a module function would need them all passed anyway.
+- **Consumers in Phase 0a: exactly two** — `_worker_capacity` (report) and the dispatch admission break. The deficit gate consumes only the derived `proposal_target` field; it does not get its own copy of accounting.
+- **Starvation/signature logic:** out of scope for 0a. Don't wire them in "while you're there."
+- **Critical rule:** the snapshot is point-in-time. The report may embed it; the gate takes a fresh read at trigger time; admission re-checks atomically at claim time (it already does via the break). A decide running 2.5–8 min must never act on a snapshot taken before it started. No caching-and-passing-it-everywhere.
+
+### Q4 — Carve-outs per condition
+
+| Condition | Gate? | Rationale |
+|---|---|---|
+| (a) drain | **No — always fires** | Termination logic, not supply. No capacity question applies. |
+| (c) breakthrough | **No — always fires** | A breakthrough decide may *reprioritize or cancel* existing steps, freeing capacity. Gating (c) on capacity is a correctness bug, not an efficiency trade. |
+| (b) routine signature/fact-landing | **Yes — gate on `proposal_target > 0`** | This is the observed 75% waste; its only purpose is "propose more work," meaningless with nowhere to put work. |
+| (d) starvation | **Gate, provisionally** | If capacity is 0 because everything is claimed-and-running, a starvation decide can't add steps — it would just be a differently-motivated no-op. Measure; if suppressed starvation decides turn out to mask genuine stuck-steps (needed reassignment/escalation), exempt (d) in a follow-up. Don't pre-exempt on speculation. |
+
+Exact gate shape:
+
+```python
+def needs_decide(self, ...):
+    if condition_a or condition_c:          # drain, breakthrough — ungated
+        return True
+    if condition_b:
+        snap = self._capacity_snapshot(project_id)
+        if snap.proposal_target > 0:        # deficit gate
+            return True
+    if condition_d:                          # provisionally gated
+        snap = self._capacity_snapshot(project_id)
+        return snap.proposal_target > 0
+    return False
+```
+
+### Q5 — BUFFER = 0 for now
+
+At cap 8, **BUFFER=0 is correct**. The gate's current job is only to eliminate *provably futile* decides. BUFFER=4 means firing decides when slots *might* free soon — speculative pipelining, which is precisely the Phase 2 backlog design. Shipping BUFFER=4 now re-introduces no-op decides (fires at free=3 with queued steps already covering it) without Phase 2 machinery to benefit. Sequence: BUFFER=0 now → BUFFER>0 arrives in Phase 2 together with the backlog, at which point `proposal_target = project_limit + BUFFER - occupied - queued_ready` becomes load-bearing.
+
+Note the important subtlety already in your formula: the gate must be `free - queued_ready > 0`, not `free > 0` — 3 free slots with 5 queued-ready steps is still a futile decide. `proposal_target > 0` encodes this correctly; keep it.
+
+### Q6 — Friction with approved design / taste
+
+Three flags:
+
+1. **Sequencing within 0a.** The approved scope ("consumed by both report and admission") is fine, but given the new data, land in three verifiable steps: (i) deficit-gate hotfix, (ii) report rewiring to snapshot, (iii) admission rewiring to snapshot. Admission is the riskier consumer — miscount means over-admission (the original throughput bug) or idle workers. Don't ship (ii) and (iii) in the same commit if you can avoid it.
+2. **Don't canonize the heuristic.** Your plan item 1 writes `occupied = max(running_tasks, claimed_steps)` into the single source of truth. If the snapshot is to be *the* truth, build the set-aware count from Q2. Carrying MAX forward means every future consumer inherits the overcount forever.
+3. **Unaddressed: decides consume project admission slots** (your fact 2). The plan is silent on it. At full 8-execute occupancy, a decide waits behind execute dispatch — which may be *why* decides cluster after slots free, worsening the no-op pattern. This may be deliberate (decide-storm prevention), so don't change it in 0a, but the council should record it as a known interaction to revisit when measuring post-hotfix decide timing.
+
+None of this contradicts "light shackles": the hotfix is 3 lines + a flag, the snapshot is one method + one dataclass with two consumers, and no new subsystems are introduced. The main discipline being asked of the author is *sequencing and measurement*, not scope.

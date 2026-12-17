@@ -1,0 +1,15 @@
+## Verdict: **PASS**
+
+Review of the supplied fixed diff in `cairn/src/cairn/dispatcher/scheduler/loop.py`:
+
+1. **Recomputation:** Correctly wired at the gate, decide admission, reserved report, and every execute iteration. Newly submitted futures therefore affect subsequent admission checks. No remaining stale-count dispatch bug is evident. Raw project quota and reporting ceiling remain correctly separated.
+
+2. **`no_project_slot`:** Acceptable as implemented. Both project-quota exhaustion and `max_running_projects` prevent project admission; a separate reason would improve diagnostic precision but is not required for this phase.
+
+3. **Adapted tests:** Correct. Signature change does not override condition-(b) execute-headroom gating. Preserving an execute-capable worker while adding a decide worker avoids accidentally testing supply suppression instead of worker selection. Updating the `__new__` fixtures appropriately pays the earlier initialization debt.
+
+4. **Deleting `_worker_capacity`:** Appropriate given the verified absence of references. Retaining a compatibility shim would undermine the intended single accounting implementation.
+
+5. **Revision fix:** Structurally resolves the first-pass blocker. Context construction, claim, and submission are now entirely inside the admitted branch; `no_project_slot` cannot fall through with an unbound `execute_capacity`. The added no-exception-log assertion is useful regression coverage.
+
+**No blocking findings or required nits.** This assessment uses the supplied diff and reported verification; I did not independently run the suite.

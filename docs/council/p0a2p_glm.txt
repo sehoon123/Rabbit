@@ -1,0 +1,8 @@
+It looks like your message came through as just `$P$G` (which resembles a Windows command-prompt prompt string) — I don't see an actual question or task in it.
+
+Did you mean to ask me something about the scheduler loop? If so, let me know what you'd like — for example:
+- Inspect and explain `cairn/src/cairn/dispatcher/scheduler/loop.py`
+- Review or debug the related tests
+- Fix a specific bug or behavior
+
+Just describe what you need and I'll dig in.

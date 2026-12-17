@@ -1,0 +1,1 @@
+PASS. Based on the reported verification, the tracked template matches the agreed topology and caps, and the new tests cover all three decide-capacity boundaries. No new suite failures were reported.

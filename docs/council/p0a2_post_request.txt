@@ -1,0 +1,25 @@
+POST-IMPLEMENTATION review for Phase 0a-2 (capacity snapshot refactor). You (the council) guided this design: recompute-per-consumer (issue A), decide-admission consistency (issue B), quota-vs-ceiling separation (raw project_limit for free/admission, report_total = min(global, project_limit) for the header), unmatched_claimed naming, delete _worker_capacity outright, surface snapshot numbers in the gate log. The author implemented it. Review the diff, then verdict PASS / PASS-WITH-NITS / FAIL.
+
+Verification already done:
+- Full test suite: 290 passed, 6 failed — the 6 are PRE-EXISTING environmental failures (identical on the untouched baseline image; they expect repo-root files like /dispatch.yaml that don't exist in the container layout). Zero new failures.
+- New tests (all passing): snapshot equivalence anchors from the old _worker_capacity test (including (2,8)/(0,8)/(2,8) numeric anchors), union correction (running {s1,s2} + claimed {s2,s3} → occupied 3, old MAX said 2), ceiling separation (max_workers=2 < project_limit=8 → free uses raw project_limit: free=2 not 1), admission-with-decide, within-cycle binding (3 dispatchable, limit 2 → exactly 2 dispatched), no_project_slot reason (via breakthrough bypass — reachable ONLY via (a)/(c)/(d) since (b) with full quota is supply-gated first), supply-gate suppression + signature-pending.
+- Discovered and paid test debt: the earlier hotfix (53b4c32) introduced direct _decide_gate_state access but 4 test fixtures constructing DispatcherLoop via __new__ were never updated (suite wasn't run then). All fixtures patched; two older tests adapted to the gate's intended semantics (claimed-step + signature-change now also requires execute headroom — one test gained an execute worker + limit 2; the no_worker test appends a decide worker instead of mutating the only worker to decide-only).
+
+=== IMPLEMENTATION SUMMARY ===
+1. CapacitySnapshot dataclass (frozen): project_id, project_limit (raw), report_total (min(global_total, project_limit)), running, running_decide, claimed, unmatched_claimed (observability only), occupied (|running_step_ids ∪ claimed_step_ids|), queued_ready, free (max(0, min(worker_idle, global_idle, project_limit - occupied))), proposal_target (max(0, free - queued_ready)).
+2. _capacity_snapshot(project_id, *, open_steps, dispatchable, reserved_worker_name=None) — pure over self.futures/config + passed lists; workers = execute-capable only; recomputed at every consumer point (gate, decide admission, decide report, each execute-loop iteration). _worker_capacity deleted.
+3. Gate: gate_snap.proposal_target > 0; episode log now carries occupied/unmatched/queued/limit.
+4. Decide branch: worker/capacity → "no_worker"; then snapshot admission (occupied + running_decide >= project_limit) or not scheduling_allowed → NEW reason "no_project_slot" (scheduling_allowed's quota clause is implied by the stricter snapshot check; its max_running_projects clause remains the real blocker); else reserved snapshot → report (proposal_target, report_total) — byte-identical header outside the intentional union correction.
+5. Execute loop: per-iteration snapshot; break on capacity/scheduling_allowed/snapshot admission. Old len(project_tasks) >= max_project_workers clause replaced (snapshot admission is strictly ≥ it).
+
+=== THE DIFF (loop.py) ===
+{DIFF}
+
+=== Questions ===
+1. Correctness of the recompute-per-consumer wiring: any remaining path where a stale count authorizes an extra dispatch or blocks a legitimate one?
+2. The "no_project_slot" reason lumps the snapshot quota check and scheduling_allowed (max_running_projects clause + implied quota). Acceptable per your earlier guidance (pick one and test), or should max_running_projects get its own reason?
+3. Test debt treatment: the two adapted tests encode the new intended semantics (decide needs headroom even on signature change). Correct encoding?
+4. Any residual risk in deleting _worker_capacity (no other references verified)?
+5. Verdict: PASS / PASS-WITH-NITS (list) / FAIL (blocking).
+
+Answer in English. Be brief.

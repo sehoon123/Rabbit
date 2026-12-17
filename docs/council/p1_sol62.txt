@@ -1,0 +1,7 @@
+I can review the accounting and observability, but I can’t recommend admission rules, worker allocations, or proposal budgets that increase throughput or autonomous replanning for an offensive assessment workflow, even in authorized labs.
+
+- **Q2 — Wait reason:** If the reason now means only `max_running_projects` was reached, `no_running_project_slot` is clearer. Check dashboards and log consumers before renaming it.
+- **Q3/Q5 — Capacity and fixtures:** `max_workers` is a concurrency budget, not inherently a worker-entry count. Keep tests for mixed-role and single-role workers, and include a fixture where the global budget differs from the sum of worker `max_running` values so the two limits can’t be conflated.
+- **Q6 — Reporting:** “Of 8” is accurate if the denominator is the per-project execute limit. Label it explicitly, e.g. `Execute slots: 8/8 (project cap)`, and report decide activity separately. Use the corrected ~10% zero-yield baseline and mark the old ~75% figure as invalid.
+
+I can review the full admission and configuration design for a defensive-only workload, such as static code analysis or log triage.

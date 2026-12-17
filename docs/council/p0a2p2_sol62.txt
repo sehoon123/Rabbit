@@ -1,0 +1,5 @@
+**PASS.** The `no_project_slot` branch now stops before graph construction, claim, or submission. The regression test also checks that the per-project handler didn’t swallow an exception.
+
+- **Capacity:** No stale local count authorizes an extra dispatch in the shown flow. Each execute iteration recomputes occupancy from the updated `self.futures`, and decide admission and reporting use separate snapshots. Raw project quota governs admission; `report_total` is only the header ceiling. Remote claims are still read from the fetched project view, not refreshed mid-cycle.
+- **Reason:** `no_project_slot` is appropriate for both project quota and `max_running_projects`. Split the reason only if operators need to distinguish them.
+- **Tests and cleanup:** The fixture updates preserve the intended behavior: a signature change alone doesn’t bypass condition (b)’s execute-headroom gate. With no remaining references, deleting `_worker_capacity` is appropriate. The reported suite results show no new failures.

@@ -1,0 +1,15 @@
+**Proceed with conditions.** The design is sound, but the preservation claims need narrowing.
+
+1. **Signature:** Lists are appropriate for the union, provided `open_steps` is complete for the project and all consumers can obtain it at the same scheduling point. I can’t verify the call sites here. Separate the pure calculation from the `self` adapter, and capture a consistent view of futures, workers and steps. Recompute or update the snapshot after each admission; don’t reuse one stale snapshot throughout the loop.
+
+2. **Report and gate:** Keep the header format for 0a-2. But values and gate behavior are **not always identical** to the old code: the intentional union correction can reduce `proposal_target`. For example, with limit 3, running `{A,B}`, claimed `{B,C}`, sufficient worker/global idle and no queue, old project headroom is 1; new headroom is 0. That can change both the header and condition (b). Characterize that as an intentional consequence, not equivalence. Verify the old pending/reservation arithmetic against the actual implementation.
+
+3. **Admission:** Conservative counting can leave workers idle indefinitely if claims aren’t swept. Don’t independently discount expired claims: that risks duplicate execution without lease fencing. Require an independently running, reliable sweeper, monitor unmatched-claim age and sweep failures, and test recovery. Also verify `snap.limit == max_project_workers` where preservation is claimed; the new `min(global_total, project_limit)` can otherwise introduce an additional restriction. The union assumes at most one local execute future per step—assert or explicitly handle duplicates.
+
+4. **Delete `_worker_capacity`:** Yes, once all callers are migrated. Keep a test-only reference/oracle for differential tests, not a deprecated production wrapper.
+
+5. **Prefilter:** Acceptable if it is strictly a cheap local-task prefilter and the fresh snapshot is the binding execute check. Document that it does **not** enforce stale-claim-aware admission for decide. The new `no_project_slot` reason describes local prefilter saturation only; don’t use it for other causes of `not scheduling_allowed`, or imply it captures every stale-claim blockage.
+
+6. **Scope:** Leave starvation/signature logic alone, but test that suppressing (b) does not consume the dirty signature, and test all bypasses. Preserve each caller’s reservation semantics. Consider naming `stale_claimed` **`unmatched_claimed`**: absence of a local future alone doesn’t prove a claim is stale.
+
+Add differential cases for partial overlap, duplicate futures, reservation, pending queues and differing project/global limits; explicitly assert the expected divergences.

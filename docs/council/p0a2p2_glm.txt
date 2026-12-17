@@ -1,0 +1,16 @@
+Verified the fixed file directly (`cairn/src/cairn/dispatcher/scheduler/loop.py`). The pass-1 blocking issue is structurally closed: `graph = build_decision_context(...)` sits inside the innermost admitted `else` at the same indent as `execute_capacity =`, and the `no_project_slot` branch terminates in the waiting-entry assignment with no fall-through. Gate log dereferences `gate_snap` only under `condition_b`, so it's never `None`.
+
+**Q1 — recompute-per-consumer wiring:** Clean. Gate snapshot only under condition_b; decide admission snapshot fresh after the worker check; reserved snapshot fresh after admission; execute loop recomputes at each iteration and each submit mutates `self.futures` before the next iteration's recompute (newly dispatched steps enter `running_ids` on the recompute; the stale `open_steps` view showing them unclaimed is harmless since the union counts them once via `running_ids`). Dispatch is single-threaded within a cycle, so the claim-network-call windows can't interleave with another consumer. No stale-authorize or stale-block path found.
+
+**Q2 — lumped reason:** Acceptable per the agreed "pick one and test" guidance; the snapshot quota check strictly dominates scheduling_allowed's quota clause, leaving max_running_projects as the only distinct blocker hidden in the lump. Fine for now; split only if it shows up as a persistent blocker in the wild.
+
+**Q3 — test debt:** Correct encoding. Decide admission requiring execute headroom on signature-change/claimed-step is the intended new semantics (the snapshot admission check applies unconditionally); the fixture rewrites (execute worker + limit 2, decide-worker append instead of mutation) test exactly that.
+
+**Q4 — `_worker_capacity` deletion:** Low residual risk. Private method, suite green with fixtures migrated, and the old numeric anchors are preserved as snapshot-equivalence tests. No references remain in the reviewed file.
+
+**Nits (non-blocking):**
+1. The gate log's `queued=%d` is always 0 — the gate only fires under condition_b, which requires `not dispatchable`. The field is dead in this log line; either drop it or log `claimed`/`running` instead.
+2. Execute loop computes `loop_snap` before the per-step retry-time check — wasted snapshot on `continue` iterations. Move it after the retry check.
+3. Pre-existing: the `if not hasattr(...)` lazy-init guards inside the admitted branch are dead code (`__init__` initializes all of them) — not introduced by this diff, clean up opportunistically.
+
+**Verdict: PASS-WITH-NITS** — the nits are observability/cosmetic only; the pass-1 NameError is fixed and structurally closed, semantics match the guided design (union correction, quota-vs-ceiling separation, recompute-per-consumer), and verification coverage is solid including the paid-down fixture debt.

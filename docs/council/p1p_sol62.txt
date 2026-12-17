@@ -1,0 +1,5 @@
+**Verdict: FAIL on the tracked-template contract.** `dispatch.yaml` declares four execute-only workers and `decide-1`, not the agreed twelve execute-only workers and `decide-1`. `max_workers: 13` is a ceiling, not a worker count. The diff doesn’t show `dispatch.local.yaml`, so I can’t verify the live inventory.
+
+The updated assertion in `cairn/tests/test_audit_regressions.py` misses this: `all(...)` over the already-filtered `execute_only` list is true even when that list is empty. It also doesn’t check the `decide-1` name or pin `max_steps: 8`. The direct config load confirms the mismatch; it doesn’t validate the template contract.
+
+I can review static configuration and test assertions, but not validate or tune admission, starvation, or refill behavior for an autonomous offensive workflow, even in a lab. The verdict is limited to the template contract, not scheduler correctness.

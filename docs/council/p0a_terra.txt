@@ -1,0 +1,83 @@
+## Recommendation
+
+**Ship a narrowly scoped, feature-flagged gate first**, provided it can reuse a validated capacity calculation rather than introduce a second heuristic. Keep the snapshot/admission refactor separate. That limits the hotfix’s behavioral and scheduling blast radius while addressing the observed waste.
+
+If the existing `_worker_capacity` cannot answer the gate’s question correctly—particularly around the decide task’s own slot, global limits, and worker eligibility—first extract the **small shared calculation needed by the gate and report**, then add the gate. Do not rush an admission rewrite into the hotfix.
+
+The data shows **85/118 decides produced no steps within the measurement window**, not necessarily that the gate would prevent 70% of spend. Measure the trigger, capacity at trigger, response contents, and call duration to establish that.
+
+## Q1. Hotfix shape
+
+Preserve the existing predicates and gate **only (b)**:
+
+```python
+needs_decide = (
+    condition_a
+    or (condition_b and capacity.proposal_headroom > 0)
+    or condition_c
+    or condition_d
+)
+```
+
+`proposal_headroom` must mean capacity to plan work for **after this decide releases its slot**, not blindly “idle right now.” Otherwise, at seven running executes plus one decide, the report can say zero even though a proposed step could run when the decide finishes. Label current dispatch capacity separately from prospective planning capacity.
+
+Critical liveness requirement: **a suppressed signature change must remain pending**. Re-evaluate it when capacity changes, even if the graph signature does not change again. Do not advance the “processed signature” merely because the gate suppressed a decide. Also preserve changes that arrive while a decide is in flight.
+
+Roll out behind a switch with counters for `(b) eligible`, `(b) suppressed`, suppression duration, subsequent decides, and step yield. Have a rollback path.
+
+## Q2. Occupancy and stale claims
+
+`max(running_tasks, claimed_steps)` is not an exact union. It can **underestimate** as well as overestimate the intended supply count. For example, running `{A, B}` and claimed `{B, C}` give `max(2, 2) = 2`, but their union is three.
+
+If reliable step identities are available, the principled planning count is:
+
+```text
+occupied_supply = |running execute step IDs ∪ open claimed step IDs|
+                  + running execute reservations not yet associated with an ID
+```
+
+This assumes the IDs and lifecycle states are comparable; verify that contract first. Counts alone cannot reconstruct the overlap.
+
+Do **not** treat a claim as stale just because no local future exists: it may belong to another process or be between lifecycle transitions. Until authoritative lease expiry/reconciliation—and fencing prevents the old worker from acting—treat it as claimed. Stale claims may temporarily reduce throughput; fix that through lease recovery, not optimistic discounting.
+
+If identity reconciliation is not trustworthy yet, retain the existing MAX as an explicitly approximate planning heuristic, instrument discrepancies, and **do not use it as the sole hard-admission safety check**.
+
+## Q3. Smallest correct snapshot
+
+A private dispatcher method is reasonable if these counts depend on dispatcher-owned state. Start with the fields needed by its consumers:
+
+- Project tasks by kind: running execute, running decide/other, and reservations.
+- Claimed open step identities/count, with its scope explicit.
+- Unclaimed ready, delayed/backoff, and stalled counts separately.
+- Project and global limits; currently available eligible workers.
+- Derived **dispatch headroom now** and **proposal headroom after the current decide**.
+
+Keep the consumers distinct:
+
+1. **Gate and decide report:** use the same proposal calculation.
+2. **Dispatch admission:** use current actual task/reservation counts and worker eligibility, revalidated at admission.
+3. **Signature logic:** consume only the gate result; do not redesign its state machine beyond preserving pending changes.
+
+Do **not** use `project_limit - occupied - queued_ready` as dispatch admission. With eight ready steps and no running tasks it would be zero and prevent the queued steps from starting. Queue depth is relevant to *additional proposals*, not a reason to block execution of existing queue entries.
+
+Likewise, the actual admission check must continue to account for decide tasks, global limits, worker restrictions, and concurrent reservations. A snapshot is an observation, not an atomic reservation. Refresh or update it as dispatches occur; preserve the existing synchronization/claim safeguards.
+
+Backoff deserves explicit treatment: a delayed, non-stalled step is still potential future supply. Excluding it from proposal supply can cause repeated replacement proposals. Don’t change that policy accidentally in this phase.
+
+## Q4. Carve-outs
+
+Keep **(a), (c), and (d) unchanged** in the hotfix. In particular, do not suppress breakthrough or recovery decisions just because execute capacity is full. If any of those predicates can repeatedly fire while full, observe and address that separately rather than silently gating it.
+
+Check whether urgent facts can arrive solely through (b). If so, delaying them until capacity frees is a real behavior change, potentially delaying cancellation or reprioritization; define an explicit urgent path rather than assuming all important events trigger (c).
+
+## Q5. Buffer
+
+Use **`BUFFER = 0` for now**. At full occupancy, `BUFFER = 4` deliberately permits the very full-capacity decides this hotfix aims to defer. Introduce a backlog buffer with Phase 2’s explicit queue and prompting policy, not as an incidental change here.
+
+This is a gate on *starting (b)*, not a promise that a model response cannot create more than the instantaneous headroom.
+
+## Q6. Design fit and verification
+
+The main contradictions to avoid are: calling MAX precise, calling project-clamped capacity globally available capacity, and using proposal headroom to admit queued execution. The empirical result also makes the deficit gate appropriate in Phase 0a, but it does not establish that every zero-step response was useless.
+
+Before rollout, test at least: full capacity then release without a new fact; signature changes during an in-flight decide; seven executes plus a decide; global capacity full but project capacity free; delayed/stalled claims; overlapping versus disjoint running/claimed IDs; and eight queued steps with zero running. These tests protect both liveness and admission while keeping the change small.

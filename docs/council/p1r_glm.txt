@@ -1,0 +1,21 @@
+## Verdict: PASS-WITH-NITS
+
+**Verified directly:**
+
+1. **`dispatch.yaml`** ✓ — Matches the full agreed topology: `worker-1..worker-12` all `task_types: [execute]` (max_running 1), dedicated `decide-1` with `task_types: [decide]`, `max_workers: 13`, `max_project_workers: 8`, `tasks.decide.max_steps: 8`. Comment correctly reads "per-project concurrent execute tasks (decide lane excluded)". All workers `env: {}` → inherit `common_env` including `PI_MODEL_MAX_TOKENS: '65536'`.
+
+2. **`loop.py`** ✓ — Decide admission is `worker is None or capacity <= 0` (global slot), decide lane selected purely via `task_types`; `running_decide` is observability-only, documented in the `CapacitySnapshot` docstring, and execute admission checks `occupied >= project_limit` without decide.
+
+3. **`test_scheduler_liveness.py`** ✓ — All three new boundary tests present and semantically sound:
+   - 12 execute futures + breakthrough → decide admitted as 13th global slot (`decide_claims==1`, `step_claims==0`, `len(futures)==13`)
+   - 13 futures → `capacity=0` → `no_worker`
+   - `decide-1` held by another project → `no_worker`
+   
+   Supply-gate zero-proposal_target case (`test_supply_gate_suppresses_decide_and_keeps_signature_pending`) is present and asserts gate state + suppression count + no waiting entry.
+
+**Nits (non-blocking):**
+
+1. **Item 2 unverified by me**: I could not locate the de-tautologized template test file (tried `cairn/tests/test_dispatch_config.py`, `test_config.py`, `test_template_contract.py`, `test_dispatch_template.py`, etc. — all ENOENT). Everything else checks out, but please share the path so I can confirm the `root_cfg.workers==13` / exactly-1-decide-only / 12-execute-only / `max_steps==8` assertions on record.
+2. Trivial: the new boundary tests construct 13 futures named `execute-13` in `test_no_global_slot_at_thirteen_futures_blocks_decide`, which exceeds the 12 configured execute workers — harmless for the capacity arithmetic being tested, but a one-line comment noting the intentional over-subscription would aid future readers.
+
+Phase 2 roadmap notes (replan-vs-execute permission semantics, single decide lane cross-project serialization, Phase 3 cap raise) are appropriately deferred.

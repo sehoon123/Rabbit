@@ -1,0 +1,25 @@
+## Review
+
+**1. Core semantics — correct.**
+- Gate applies only to (b): `needs_decide = A or (B and gate_open) or C or D` — (a)/(c)/(d) bypass as agreed.
+- BUFFER=0 via `gate_idle > 0`; conservative `_worker_capacity("execute", project_id=..., active_project_steps=claimed_open_count)` with no reserved worker — matches spec.
+- Signature preservation: suppression path never touches `last_decided` and never dispatches, so `_pending_decide_signatures` is never set → nothing consumed in `_reap`. Signature stays dirty, re-evaluated next tick. **No liveness loss**: once execute headroom appears, `gate_idle > 0` → gate opens → (b) fires again.
+- `_clear_project_state` covers both new dicts — no desync on project deletion.
+
+**One real defect (observability, not liveness):** the gate bookkeeping fires on `condition_b and not gate_open` even when (a)/(c)/(d) co-fire and the decide **dispatches anyway**. Concretely: `active_open_steps` empty (drain) + dirty signature + no headroom is a plausible state. Then an "episode" is counted and `LOG.info("...signature stays pending")` is emitted — but the signature does not stay pending. This inflates the exact metric the hotfix is meant to validate. Fix: guard the bookkeeping with actual suppression, e.g. `actually_suppressed = condition_b and not gate_open and active_open_steps and not breakthrough_pending and not starving`. Note this does not change `needs_decide` (if A/C/D is true, the OR is true regardless), so it's a one-line, semantics-neutral fix.
+
+**2. `else: gate_state[pid] = False` every tick** — harmless. Idempotent write; dict accumulates a False per active project (cleaned on deletion via `_clear_project_state`); report filters truthy values only. Correctly resets when an episode ends (signature match, gate opens, or dispatchable becomes non-empty). Churn-only nit.
+
+**3. `claimed_open_count` hoist** — acceptable. O(len(open_steps)) per project per ~3s tick, negligible. Not worth making lazy; unconditional is simpler and identical in value (single-threaded pass, `open_steps` not mutated between the two points).
+
+**4. Observability** — sufficient *in principle* but weakened by issue #1: transition-logged episodes + cumulative counts + DB-side per-decide yield covers the "<20% zero-yield" validation. Two gaps: (a) the counter never resets, so you can't compute a windowed rate from the report alone — you'll need the timestamped LOG lines (fine, but know that going in); (b) no gate-*open* transition log, so episode duration isn't directly measurable. Optional nits.
+
+**5. Thread model** — per the context facts, dispatch and reap run on the same thread; the report already reads `self.futures` and the other `_decide_*` dicts the same way, so the new dicts are no worse than existing practice. The defensive `getattr(..., {})` in the report makes it safe even pre-initialization. That said, the `getattr`-lazy-init pattern inside `_dispatch_single_project` is needlessly defensive — initialize both dicts in `__init__` and drop the `getattr` dance. Also the report comprehension calls `getattr` twice per pid; bind once. Style only.
+
+**6. Verdict: PASS-WITH-NITS** — recommend the one-line suppression guard before relying on the episode metric:
+
+1. **(Should fix)** Gate bookkeeping/log fires when (a)/(c)/(d) co-occur with gated (b) → inflated episode counts, misleading log text. Add the `actually_suppressed` guard.
+2. (Nit) Initialize `_decide_gate_state` / `_decide_gate_suppressed` in `__init__`; bind the report dict to a local before the comprehension.
+3. (Nit, optional) Log gate-opening transitions or add a `supply_gated` waiting-reason for episode durations.
+
+No blocking correctness issues: gate semantics, signature preservation, bypass conditions, and cleanup are all exactly as agreed.

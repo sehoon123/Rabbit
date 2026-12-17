@@ -1,0 +1,15 @@
+**Verdict: PASS-WITH-NITS. No blocking fixes.**
+
+1. **Correctness / liveness:** The boolean logic matches the agreement: only **(b)** requires execute headroom; drain, breakthrough, and starvation remain independent bypasses. The gate neither updates `last_decided` nor records a pending dispatch signature, so suppression leaves work eligible next tick. Persistent saturation can defer (b), but does not lose its signature. Project deletion cleanup covers both dictionaries.
+
+2. **State reset:** Resetting to `False` when (b) is false is correct: the blocked-(b) episode has ended. A later blocked-(b) occurrence should count as a new episode.
+
+   **Observability nit:** The state becomes `True` even when another condition bypasses the gate and a decide proceeds. Thus it tracks **“(b) lacks headroom,” not “decide dispatch was suppressed.”** Rename/document it accordingly, or record actual suppression only when no bypass applies. Otherwise `supply_gated` and episode counts can be misleading.
+
+3. **Unconditional `claimed_open_count`:** Acceptable for this hotfix. It adds a linear scan on paths that previously skipped it, but avoids duplication and keeps the implementation simple. Make it lazy only if profiling warrants it.
+
+4. **Observability / success criterion:** Sufficient **alongside the existing DB yield measurement**, not independently. These additions explain gate activity; they do not measure the zero-yield percentage. Compare pre/post completed-decide cohorts using the same 180-second definition, excluding decides whose observation window has not finished. Apply the terminology nit above before treating episodes as actual suppressed dispatches.
+
+5. **Threading:** No new worker-thread writes are introduced. Under the stated same-thread dispatch/reap model, lazy dictionary initialization is safe. `getattr` is not synchronization, however; if state reports execute on another thread, they remain best-effort snapshots unless existing reporting synchronization covers them.
+
+6. **Ship recommendation:** Ship. The only substantive nit is telemetry precision around bypasses; no scheduling or signature-liveness fix is required by the shown diff.

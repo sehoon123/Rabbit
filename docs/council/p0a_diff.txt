@@ -1,0 +1,74 @@
+diff --git a/cairn/src/cairn/dispatcher/scheduler/loop.py b/cairn/src/cairn/dispatcher/scheduler/loop.py
+index e04ed6f..18efb68 100644
+--- a/cairn/src/cairn/dispatcher/scheduler/loop.py
++++ b/cairn/src/cairn/dispatcher/scheduler/loop.py
+@@ -303,6 +303,14 @@ class DispatcherLoop:
+                     for task in self.futures.values()
+                     if task.task_type == "decide"
+                 ],
++                "supply_gated": [
++                    {
++                        "project_id": pid,
++                        "episodes": getattr(self, "_decide_gate_suppressed", {}).get(pid, 0),
++                    }
++                    for pid in sorted(getattr(self, "_decide_gate_state", {}))
++                    if getattr(self, "_decide_gate_state", {}).get(pid)
++                ],
+                 "worker_capacity": {
+                     "total": self.config.runtime.max_workers,
+                     "busy": len(self.futures),
+@@ -324,6 +332,7 @@ class DispatcherLoop:
+             "_pending_decide_breakthrough", "_decide_waiting", "_last_signature",
+             "_signature_since", "_last_starvation_at", "_pending_starvation_prev",
+             "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
++            "_decide_gate_state", "_decide_gate_suppressed",
+         ):
+             d = getattr(self, attr, None)
+             if d is not None:
+@@ -575,9 +584,35 @@ class DispatcherLoop:
+         starving = no_progress and (
+             now - starvation_times.get(summary.id, 0.0)
+         ) >= STARVATION_COOLDOWN_SECS
++        claimed_open_count = sum(1 for step in open_steps if step.worker is not None)
++        condition_b = not dispatchable and self.last_decided.get(summary.id) != signature
++        gate_open = True
++        if condition_b:
++            gate_idle, _gate_total = self._worker_capacity(
++                "execute",
++                project_id=summary.id,
++                active_project_steps=claimed_open_count,
++            )
++            gate_open = gate_idle > 0
++        gate_state = getattr(self, "_decide_gate_state", None)
++        if gate_state is None:
++            gate_state = self._decide_gate_state = {}
++        if condition_b and not gate_open:
++            if not gate_state.get(summary.id):
++                gate_state[summary.id] = True
++                suppressed = getattr(self, "_decide_gate_suppressed", None)
++                if suppressed is None:
++                    suppressed = self._decide_gate_suppressed = {}
++                suppressed[summary.id] = suppressed.get(summary.id, 0) + 1
++                LOG.info(
++                    "decide (b) supply-gated project=%s (no execute headroom; signature stays pending)",
++                    summary.id,
++                )
++        else:
++            gate_state[summary.id] = False
+         needs_decide = (
+             not active_open_steps
+-            or (not dispatchable and self.last_decided.get(summary.id) != signature)
++            or (condition_b and gate_open)
+             or breakthrough_pending
+             or starving
+         )
+@@ -600,9 +635,6 @@ class DispatcherLoop:
+                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
+                     entry["reason"] = "no_worker"
+                 else:
+-                    claimed_open_count = sum(
+-                        1 for step in open_steps if step.worker is not None
+-                    )
+                     execute_capacity = self._worker_capacity(
+                         "execute",
+                         reserved_worker_name=worker.name,

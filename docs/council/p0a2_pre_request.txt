@@ -1,0 +1,56 @@
+Phase 0a-2 PRE-IMPLEMENTATION council: the capacity snapshot refactor (single source of truth). This follows the shipped hotfix (supply gate on decide condition (b), commit 53b4c32). Per your prior guidance: pure computation + thin adapter, equivalence tests, repoint report/admission/gate; behavior-preserving except the INTENTIONAL corrections you specified. Review this concrete design before implementation.
+
+## Proposed design
+
+```python
+@dataclass(frozen=True)
+class CapacitySnapshot:
+    project_id: str
+    limit: int            # min(global_total, project_limit) — execute ceiling
+    running: int          # local execute futures for project
+    running_decide: int   # local decide futures for project
+    claimed: int          # open steps with worker != None
+    stale_claimed: int    # claimed steps with no matching local execute future (INFO ONLY)
+    occupied: int         # |running_step_ids ∪ claimed_step_ids|  (INTENTIONAL: replaces max(local, claimed))
+    queued_ready: int     # len(dispatchable)
+    free: int             # max(0, min(worker_idle, global_idle, limit - occupied))
+    proposal_target: int  # max(0, free - queued_ready)   [BUFFER param, currently 0]
+
+def _capacity_snapshot(self, project_id, *, open_steps, dispatchable, reserved_worker_name=None) -> CapacitySnapshot:
+    # counts/reserved as today; workers = execute-capable
+    # global_total = min(max_workers, sum(max_running)); worker_idle; global_idle (minus reservation)
+    # running_ids = {t.step_id for execute futures}; claimed_ids = {s.id for s in open_steps if s.worker}
+    # occupied = len(running_ids | claimed_ids); stale = len(claimed_ids - running_ids)
+    # free = max(0, min(worker_idle, global_idle, limit - occupied))
+```
+
+## Consumer rewires
+
+1. GATE (hotfix): `snap.proposal_target > 0` — identical to current `idle > 0` because condition (b) implies dispatchable empty (queued_ready=0 → target=free).
+2. REPORT: today `execute_capacity = _worker_capacity(execute, reserved_worker_name=decide_worker, active_project_steps=claimed, pending_steps=len(dispatchable))` and the header renders "# Worker capacity: {idle} of {total}". NOTE (verified by algebra): the old idle == max(0, free - pending) == proposal_target. So the report passes `(snap.proposal_target, snap.limit)` — byte-identical header, format unchanged (format changes are Phase 2).
+3. ADMISSION (execute-loop break): today `len(project_tasks) >= max_project_workers` (local futures incl. decide). REWIRE to `snap.occupied + snap.running_decide >= snap.limit`. INTENTIONAL correction: union-counted occupied ≥ local-task count when stale claims exist (claimed-but-no-local-future) → more conservative admission until the lease sweeper releases. The early `scheduling_allowed` pre-filter (computed before steps are fetched) stays on local-task counting — it's a cheap pre-filter; the loop break is the binding check.
+4. `_worker_capacity` DELETED (all 3 call sites rewired); its existing test is rewritten against the snapshot.
+5. NEW waiting reason: when needs_decide is true but `not scheduling_allowed`, the decide_queue reason becomes "no_project_slot" (was lumped into "no_worker") — surfaces the decide-blocked-by-execute-occupancy interaction you asked to monitor.
+
+## Intentional corrections vs preserved behavior
+
+CORRECTED: occupied = set-union (was max(local, claimed) — could undercount unions, e.g. running={A,B}, claimed={B,C} → max=2, union=3); admission counts stale claims (conservative).
+PRESERVED: report header format/values; decide-consumes-project-slot policy (Phase 1 changes it); gate semantics; (a)/(c)/(d) bypasses; BUFFER=0; scheduling_allowed pre-filter.
+
+## Test plan (extends existing DispatcherLoop.__new__ fixture pattern)
+
+1. Equivalence table: {empty, full, partial, stale claim, queued queue, multi-project contention, reserved decide worker} — assert snapshot fields and that (proposal_target, limit) matches old _worker_capacity outputs where old was valid.
+2. Union correctness: running={s1,s2}, claimed={s2,s3} → occupied=3, stale=1 (old MAX would say 2).
+3. Gate liveness: suppressed (b) with dirty signature → capacity frees (simulate step conclude) → decide fires.
+4. Admission conservatism: stale claim (claimed on server, no local future) → occupied counts it → loop break earlier than old local-count.
+
+## Questions
+
+Q1. Is the snapshot signature right? It takes open_steps/dispatchable (lists) rather than counts — needed for the union. Any consumer that can't provide them?
+Q2. The report passing (proposal_target, limit) keeps the header byte-identical — confirm this is the right 0a-2 behavior (vs. reporting free + queue separately now).
+Q3. Admission rewiring to occupied+running_decide: any case where this OVER-suppresses dangerously (e.g., many stale claims + slow sweeper = idle workers for minutes)? Is a mitigation needed now (e.g., discount claims older than lease expiry) or is the sweeper sufficient?
+Q4. Deleting _worker_capacity outright vs keeping a deprecated wrapper — the repo has one direct test to rewrite. Preference?
+Q5. The scheduling_allowed pre-filter staying on local-count: acceptable divergence, or should it also use snapshot (requires fetching steps earlier = API cost)?
+Q6. Anything missing for "single source of truth" — e.g., should starvation/signature logic also consume the snapshot now (you previously said no)?
+
+Answer in English. Be concrete and brief.

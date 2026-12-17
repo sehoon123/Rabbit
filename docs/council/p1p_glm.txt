@@ -1,0 +1,34 @@
+## Review
+
+### Q1 — Admission split correctness
+
+**Over-admission: none found.** All three ceilings are independently enforced:
+- `max_workers`: decide path checks `capacity <= 0` and decrements; `capacity` is threaded through the outer loop by value and returned from `_dispatch_single_project` (`loop.py:489–494`, `loop.py:698`). Consistent with `len(self.futures)` growth.
+- `max_running_projects`: `project_slot_allowed` reads `running_project_ids`, which is mutated in place by both decide and execute dispatches (`running_project_ids.add(...)`), so later projects in the same cycle see updated state.
+- Per-worker: `_worker("decide")` enforces `counts < max_running` — decide-1 (`max_running: 1`) serializes decide globally. Intended for Phase 1.
+
+**Starvation: no regression.** Execute can no longer block decide via project quota; the only shared resource left is the global worker pool, which is the designed semantics. Note (expected, not a bug): with a single decide-1 lane, a second project wanting decide while decide-1 is busy reports `no_worker` — global decide throughput is now capped at 1. That's the accepted Phase 1 trade-off, but nothing in the tests pins it.
+
+### Q2 — Capacity accounting at 12 executes + 1 decide
+
+Correct. `capacity = 13 - 12 = 1` at decide admission, decremented to 0, execute loop then breaks on `capacity <= 0` — accurate, since the pool is genuinely full. Cross-project: capacity is passed/returned correctly; exception paths (`raise` after `_release_decide_claim` / `release_step`) fire before the futures entry is added, so a stale capacity value on the exception path leaks nothing — pre-existing behavior, unchanged.
+
+### Q3 — Tests
+
+- `test_decide_blocked_by_project_slot_reports_no_project_slot`: correct encoding of the narrowed reason. `running_project_ids = {"other-project"}`, `max_running_projects=1` → `project_slot_allowed=False`. ✓ (Note `max_project_workers=2` is now dead weight in that test — harmless.)
+- Anchor tail: verified by hand. 12 executes → `global_total=min(13,12)=12`, `report_total=min(12,8)=8`, `free=min(0,1,8−12→0)=0` ✓. 11 executes + d1 → `occupied=11`, `free=min(1,1,neg→0)=0`, `running_decide=1` ✓.
+- `test_decide_runs_when_execute_quota_is_full`: 8 claimed steps → `occupied=8`, breakthrough bypasses supply gate, decide admitted. Correct — this is the core Phase 1 invariant.
+- `test_running_decide_does_not_reduce_execute_quota`: `occupied = |{s001..s007} ∪ {s001..s007}| = 7 < 8` → 8th execute admitted. Old code would have blocked (7+1≥8). Correct regression encoding.
+
+**Nits:**
+1. Template test: `all(w.task_types == ["execute"] for w in execute_only)` is tautological (it's the filter predicate). A worker with `task_types: [decide, execute]` would land in neither list and pass. Add `assert len(root_cfg.workers) == 5`.
+2. No test for decide-lane contention (project B's decide → `no_worker` while decide-1 busy) — worth pinning since Phase 3 will change it.
+
+### Q4 — Interactions
+
+- **Phase 0a supply gate: no negative interaction.** `gate_snap` is taken without `reserved_worker_name`; `proposal_target` derives from `free = min(worker_idle, global_idle, project_limit − occupied)` — still execute-only headroom. One subtlety: a running decide reduces `global_idle` (13-based) by 1, so at 12 executes + 1 running decide the gate closes — but decide-1 is busy then anyway (`no_worker`), and same-project decides short-circuit at `decide_in_flight` earlier. No observable behavior change.
+- **Phase 2 backlog refill: clean.** `_decide_backlog`/`_decide_dispatched_state` untouched; the narrowed `no_project_slot` meaning (max_running_projects only) actually makes the refill signal less ambiguous.
+
+### Q5 — Verdict
+
+**PASS-WITH-NITS.** Logic is correct, all ceilings hold, tests encode the right invariants. Nits are test-only and non-blocking: (a) tautological/missing worker-count assertion in the template test, (b) missing decide-lane-contention (`no_worker`) test before Phase 3 changes that behavior.

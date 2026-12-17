@@ -1,0 +1,209 @@
+## Council verdict
+
+**Ship a narrowly scoped gate first, then the shared snapshot refactor. Use `BUFFER=0` in Phase 0a.** The new evidence makes repeated capacity-blind planning the immediate problem—not literal double-counting of claimed and queued steps.
+
+Two important corrections to the plan:
+
+1. **Admission headroom and proposal deficit are different quantities.** Dispatch must not subtract queued work from the slots available to dispatch that work.
+2. **“Not alive locally” does not make a claim safe to discount.** Claims remain reservations until the ownership/lease protocol releases them.
+
+### Q1. Hotfix first or fold into the refactor?
+
+**Hotfix first, provided it reuses the existing capacity calculation rather than introducing a temporary second implementation.**
+
+Conceptually:
+
+```python
+b_allowed = (
+    graph_changed
+    and no_unclaimed_steps  # preserve the existing predicate for the hotfix
+    and existing_execute_capacity.idle > 0
+)
+
+needs_decide = condition_a or b_allowed or condition_c or condition_d
+```
+
+Use the actual existing `_worker_capacity(...)` result for execute work, with its existing worker eligibility and global constraints. Do not implement the proposed project-only formula alongside it.
+
+That gate is conservative: inaccuracies that understate capacity can delay condition (b), but it does not relax dispatch admission. Ship with a simple rollback switch and counters for allowed/suppressed (b) triggers.
+
+**Critical implementation detail:** suppressing (b) must not acknowledge the graph change.
+
+```python
+graph_dirty = current_graph_signature != last_decided_graph_signature
+```
+
+If a capacity-blocked observation advances the comparison signature, the decision can disappear permanently. Preserve the dirty condition and reevaluate when capacity changes—even if no new fact arrives. When acknowledging a decision, use the signature actually covered by that decision, not a newer signature observed at completion.
+
+Then land the snapshot refactor separately, with parity tests against the existing calculation and explicit tests for intentional corrections.
+
+The observed no-op rate strongly supports this hotfix, but **“would prevent 70%” remains a hypothesis**: capacity at decision start matters, and zero yield within 180 seconds is not itself proof of a capacity-caused no-op.
+
+### Q2. Keep `max(running_tasks, claimed_steps)`?
+
+**Keep MAX for the narrow hotfix; replace it in the refactor only when identities and lease semantics support a correct reconciliation.**
+
+Running tasks and claimed steps are **overlapping representations**, not disjoint occupancy buckets:
+
+```text
+running local task with matching claim → one reservation
+running local task without claim      → still consumes execution capacity
+valid claim without local task        → still reserves capacity
+```
+
+Where there is one execution attempt per step:
+
+```python
+occupied = len(running_step_ids | valid_claim_step_ids)
+```
+
+If overlapping attempts are possible, reconcile using execution/lease identity rather than step ID alone.
+
+MAX has two distinct limitations:
+
+- Stale claims can inflate it.
+- Different running and claimed populations can make it **undercount** their union.
+
+Consequently, an identity-based union may increase occupancy. It fixes reconciliation, not necessarily throughput.
+
+**Mid-sweep treatment:**
+
+- Do not discount a claim just because this process has no matching live future.
+- Count it until release/reclamation is authoritative under the lease protocol.
+- Once reclamation succeeds, refresh the snapshot before admitting replacement work.
+- An expired timestamp is sufficient only if the existing protocol already makes expiry authoritative and fences the old owner.
+
+A snapshot is not the place to invent a second stale-claim policy. Improve the existing sweeper separately if reclamation latency is materially wasting capacity.
+
+### Q3. Smallest correct snapshot surface
+
+Start with a **private method on `DispatcherLoop`**. It already owns the local task state and scheduling context. Extract a module-level pure calculation only if that makes testing substantially easier.
+
+The proposed `_capacity_snapshot(project_id)` signature is sufficient **only if execute eligibility is fixed**. If task type or reserved-worker selection changes available workers, retain those inputs or explicitly make this an execute-specific snapshot.
+
+A minimal returned surface could be:
+
+```python
+@dataclass(frozen=True)
+class ExecuteCapacity:
+    total: int          # configured effective ceiling, not current availability
+    occupied: int       # project execution reservations after reconciliation
+    free_slots: int     # additional executions admissible now
+    queued_ready: int   # existing steps dispatchable under the same rules
+
+    def proposal_target(self, buffer: int = 0) -> int:
+        return max(0, self.free_slots + buffer - self.queued_ready)
+```
+
+Diagnostic fields such as running, claimed, stalled, and backoff counts are useful but not essential to the shared admission contract.
+
+Internally:
+
+```python
+free_slots = max(
+    0,
+    min(
+        project_limit - project_occupied,
+        global_free,
+        eligible_worker_free,
+    ),
+)
+```
+
+Preserve every applicable existing constraint. In particular, **the proposed project-only formula drops global and worker-eligibility limits.**
+
+Consumers:
+
+| Consumer | Quantity |
+|---|---|
+| Decide-context report | `total`, `free_slots`, `queued_ready`, proposal target |
+| Execute admission | `free_slots > 0` |
+| Condition (b) gate | `proposal_target(buffer=0) > 0` |
+| Starvation diagnostics | Same counts, without redesigning its policy in Phase 0a |
+
+**Do not use proposal target for admission:**
+
+```python
+# Wrong: queued work can block its own dispatch.
+if capacity.proposal_target() == 0:
+    break
+
+# Correct:
+if capacity.free_slots == 0:
+    break
+```
+
+Refresh or locally reserve capacity after each accepted dispatch. A shared formula does not make a snapshot atomic; existing claim/concurrency enforcement remains necessary.
+
+Also resolve the current decide-counting mismatch explicitly:
+
+- If eight means **eight execute workers**, project occupancy must count execute tasks, not every project task.
+- Decide tasks still consume any genuinely shared global executor resources.
+- If eight is actually a hard **all-task** limit, preserve that additional constraint and stop reporting eight as an unconditional execute ceiling.
+
+Do not silently remove a real resource constraint while fixing the report.
+
+### Q4. Gate carve-outs
+
+For this hotfix, **gate only (b)**.
+
+- **(a), drain:** preserve its existing behavior.
+- **(c), breakthrough:** preserve the bypass. A breakthrough can justify replanning, cancellation, or redirection even while execution slots are full.
+- **(d), starvation:** preserve genuine recovery behavior, but inspect whether it is merely a timer-based fallback that would recreate suppressed (b) calls.
+
+In particular, “time since last decide exceeded X” must not automatically mean starvation while healthy executors are busy. Otherwise the gate just changes the reason label.
+
+Do not add new exceptions such as “every Nth graph change bypasses capacity.” Existing breakthrough/recovery paths are the appropriate escape hatches. Those paths should remain bounded by their existing event/deduplication semantics, not fire continuously while their condition stays true.
+
+Ensure reevaluation occurs on capacity release, not only on graph changes.
+
+### Q5. `BUFFER=0` or `4`?
+
+**`BUFFER=0` now.**
+
+For Phase 0a:
+
+```python
+proposal_target = max(0, free_slots - queued_ready)
+```
+
+At eight occupied execute slots and no queued steps, that is zero: ordinary fact arrival does not justify another additive planning call.
+
+With `BUFFER=4`, the same state has a proposal target of four. That intentionally enables planning while saturated—the backlog policy assigned to Phase 2. It would also weaken the immediate no-op fix if the model still interprets zero free workers as a reason to propose nothing.
+
+Phase 2 should introduce buffer policy and matching report language together:
+
+```text
+Execution slots free now: 0 / 8
+Ready queue: 0
+Desired additional queued work: 4
+```
+
+For Phase 0a, distinguish **“free execution slots”** from **“additional steps wanted”** even when both happen to match.
+
+### Q6. Scope and simplicity
+
+Nothing in the narrow gate contradicts the described phased approach. It is a scheduler-side precondition, not another elaborate instruction for the model.
+
+The scope risks are:
+
+- Treating stale-claim discounting as an arithmetic cleanup.
+- Introducing backlog through `BUFFER=4`.
+- Changing all-task versus execute-only limits without naming the behavior change.
+- Reworking all four decision triggers under a “shared snapshot” label.
+- Persisting or caching a capacity value that immediately becomes another source of truth.
+
+**Single source of truth should mean one capacity calculation, not one long-lived capacity object.**
+
+Minimum tests before calling Phase 0a complete:
+
+1. Full capacity + dirty graph → (b) suppressed; graph remains dirty.
+2. Capacity later opens without another fact → (b) becomes eligible.
+3. Existing ready queue fills headroom → no additional proposals, but queued execution still dispatches.
+4. Running task plus matching claim → one reservation.
+5. Valid unmatched claim → remains reserved until authoritative reclamation.
+6. Global or eligible-worker exhaustion → no execute admission.
+7. Report and admission agree on whether decide tasks consume the relevant limits.
+8. (a)/(c)/(d) retain their intended behavior without becoming a no-op fallback.
+
+**Recommended sequence:** gate-only hotfix → shared capacity calculation and explicit occupancy semantics → Phase 2 backlog policy.

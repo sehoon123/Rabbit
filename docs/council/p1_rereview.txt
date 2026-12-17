@@ -1,0 +1,15 @@
+PHASE 1 RE-REVIEW (pass 2) — you voted FAIL on the template contract + test nits. Fixes applied:
+
+1. `dispatch.yaml` (tracked template) EXPANDED to the full agreed topology: 12 execute-only workers (worker-1..worker-12) + dedicated `decide-1` (`[decide]`); `max_workers: 13`; `max_project_workers: 8`; `max_steps: 8`. Verified via DispatchConfig.load in the container: workers=13 (12 execute-only, decide-only=['decide-1']), max_workers=13, max_project_workers=8, max_steps=8, all workers env PI_MODEL_MAX_TOKENS=65536 (common_env inherited). The comment now says "CAIRN_MAX_PROJECT_WORKERS — per-project concurrent execute tasks (decide lane excluded)".
+   The live gitignored `dispatch.local.yaml` already has 12 execute-only + decide-1, max_workers 13.
+2. Template test assertion de-tautologized: asserts len(root_cfg.workers)==13, exactly 1 decide-only named `decide-1`, exactly 12 execute-only, max_steps==8.
+3. New boundary tests added to test_scheduler_liveness.py:
+   - `test_decide_fits_last_global_slot_with_twelve_executes_running`: 12 execute futures + breakthrough → decide admitted (13th global slot), step_claims==0, len(futures)==13.
+   - `test_no_global_slot_at_thirteen_futures_blocks_decide`: 13 execute futures → capacity 0 → reason no_worker.
+   - `test_busy_decide_lane_reports_no_worker`: decide-1 held by another project → reason no_worker.
+4. Suite: 29/29 test_scheduler_liveness.py; full suite 295 passed, 6 failed = the same pre-existing environmental baseline failures (zero new).
+5. Supply gate zero-proposal_target case: already covered by `test_supply_gate_suppresses_decide_and_keeps_signature_pending` (unchanged, passing).
+
+Also noted from your prior comments: the `running_decide` remains observability-only; Phase 2 note (permission to replan vs permission to execute; single decide lane serializes across projects; Phase 3 raises cap) recorded for the roadmap.
+
+Verdict request: PASS / PASS-WITH-NITS (list) / FAIL. Answer in English, be brief.

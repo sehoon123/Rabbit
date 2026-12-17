@@ -1,0 +1,20 @@
+POST-IMPLEMENTATION review for the Phase 0a hotfix. You (the council) previously guided: ship the deficit gate standalone, reusing the existing `_worker_capacity` (conservative), BUFFER=0, gate ONLY condition (b) — (a) drain / (c) breakthrough / (d) starvation bypass; never consume the signature on suppression; add observability. The author implemented it. Review the actual diff below for correctness, then verdict PASS / FAIL (with required fixes).
+
+Context facts:
+- `needs_decide` is re-evaluated every dispatch tick (~3s). `last_decided[pid]` is updated ONLY when a dispatched decide task is reaped with result "success" (in `_reap`), from `_pending_decide_signatures` set at dispatch time. So a suppressed (b) leaves the signature dirty — re-evaluated next tick.
+- `_worker_capacity("execute", project_id=..., active_project_steps=claimed_open_count)` with no reserved worker and default `pending_steps=0` returns `idle = max(0, min(worker_idle, global_idle, project_limit - occupied))` where `occupied = max(local_execute_futures, claimed_open_count)`. When (b) is true, `dispatchable` is empty, so queued_ready = 0 and idle>0 ⟺ proposal headroom exists.
+- The gate fires only when condition_b is true, so the extra `_worker_capacity` call runs only in that case (one extra dict/list scan per tick worst case).
+- `_clear_project_state` now cleans both new dicts; the scheduler state report gains a `supply_gated` section listing currently-gated projects and their episode counts.
+
+=== THE DIFF ===
+{DIFF}
+
+=== Review questions ===
+1. Correctness: does the gate implement the agreed semantics exactly? Any condition where a legitimate decide is permanently lost (liveness)? Any path where `gate_state` bookkeeping desyncs (e.g., project deleted while gated — note `_clear_project_state` handles it)?
+2. The `else: gate_state[summary.id] = False` resets on every tick where not suppressed — including ticks where condition_b is false entirely. Any issue?
+3. `claimed_open_count` moved to unconditional computation earlier in the function (was previously computed only inside the dispatch branch). It's now computed even when not needed. Acceptable, or should it be lazy?
+4. Observability: is the episode-counter + transition-log + report section sufficient for the stated goal (verify zero-yield decides drop from ~75% to <20%)? Note per-decide yield remains measurable from the DB (steps created within 180s of decide finish).
+5. Any edge case with `getattr`-pattern state dicts vs the loop's thread model (futures reaped in the same thread that runs _dispatch_single_project — is there any cross-thread access to these new dicts)?
+6. Verdict: PASS (ship as-is) / PASS-WITH-NITS (list them) / FAIL (blocking issues).
+
+Answer in English. Be brief and concrete.

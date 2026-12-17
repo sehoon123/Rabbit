@@ -1,0 +1,134 @@
+## Verdict up front
+
+Ship the deficit gate **first**, as a genuinely minimal hotfix, then do the snapshot refactor as a **behavior-preserving** change, then repoint the gate to the snapshot. Do not mix a behavior change with a refactor: you will lose the ability to attribute the ~70% spend drop (and to prove the snapshot didn't also change scheduling).
+
+Two things in the plan are subtly wrong and should be fixed regardless of ordering: the MAX heuristic's failure mode is not what the plan says (Q2), and the gate can permanently suppress a legitimate decide if signature bookkeeping is updated on the suppressed path (Q4, last item).
+
+---
+
+## Q1 — Hotfix first or fold into refactor?
+
+**Hotfix first. Separate commits.**
+
+- The gate is the only item here with user-visible behavior change. The snapshot is supposed to be equivalence-preserving. Combining them means a regression in either can't be localized, and you lose the clean "before/after" measurement on a system that is currently burning ~3 of every 4 decide rounds.
+- The gate does **not** need the snapshot. It needs one number: "is there absorption capacity?" The current `_worker_capacity` already produces that (conservatively). A hotfix that calls the existing report function and compares is ~6 lines.
+- The refactor's own value is correctness/maintainability; it can land a day later with a table-driven equivalence test.
+
+The one requirement: write the hotfix as a **named predicate + log**, so repointing to the snapshot is a one-line change:
+
+```python
+def _supply_gate_open(self, project_id) -> bool:
+    snap = self._capacity_snapshot(project_id)   # hotfix: temporarily wraps _worker_capacity
+    open_ = snap.proposal_target > 0
+    if not open_:
+        log.info("decide suppressed (b): occupied=%d claimed=%d stale=%d queued=%d limit=%d",
+                 snap.occupied, snap.claimed, snap.stale_claimed, snap.queued_ready, snap.limit)
+    return open_
+```
+
+Log every suppression. That log is the kill switch's observability: if the gate over-suppresses, you see it as "all decides suppressed for > N minutes" rather than discovering it via a stalled project. I would enforce immediately rather than run shadow mode — the failure mode of the gate (fewer decides) is literally the goal, and the carve-outs below cover the dangerous cases.
+
+---
+
+## Q2 — MAX vs precise; stale claims
+
+**Compute precisely, but by set union, and do not discount stale claims.** The plan's premise about MAX is backwards.
+
+- `occupied` should be the size of the **union by step id**: `|running_step_ids ∪ claimed_step_ids|` (terminal-filtered). Both sets are already in memory; this is not more complex than MAX.
+- MAX is a **lower bound** on that union. It *undercounts* when a local task is running but the claim isn't yet reflected (dispatch ordering), which over-admits. The "MAX overcounts via stale claims" concern is the wrong direction.
+- **Stale claims are not overcount.** A claim with `worker != None` consumes a server-side slot until the lease expires or the sweep confirms release. Treating it as free mid-sweep is how you get two workers executing the same step — the worst possible failure. So: count stale claims as occupied, expose `stale_claimed = |claimed − running|` as an **observability field only**, and let the sweep/lease be the authority. Discount only after a confirmed release, never optimistically.
+- Only real exclusion: steps that are **terminal** on the server (completed/failed/cancelled) must be filtered before counting, since they occupy nothing.
+
+```python
+claimed_ids = {s.id for s in active_steps if s.worker and s.state not in TERMINAL}
+running_ids = set(running_step_ids)          # execute only, not decide
+occupied    = len(claimed_ids | running_ids)
+stale       = len(claimed_ids - running_ids) # informational
+```
+
+---
+
+## Q3 — Snapshot surface
+
+**Pure module-level function + thin adapter on the loop.** Pure function = unit-testable from fixtures, no loop state, and it is the literal single source of truth for the arithmetic. The method only gathers inputs.
+
+```python
+@dataclass(frozen=True)
+class CapacitySnapshot:
+    project_id: str
+    limit: int            # min(global_total, project_limit) — computed here, nowhere else
+    running: int          # execute futures
+    claimed: int          # open steps with worker != None
+    stale_claimed: int    # claimed − running, informational
+    occupied: int         # |running ∪ claimed|
+    queued_ready: int     # unclaimed, non-stalled, not in local backoff
+    stalled: int
+    free: int             # max(0, limit − occupied)
+    proposal_target: int  # max(0, limit + buffer − occupied − queued_ready)
+```
+
+Keep it **descriptive**: no `deficit: bool` field (that's policy hiding a constant — call sites compare `proposal_target > 0`), no admission decisions inside.
+
+**Consumers in 0a:** report, admission, gate. **Not** starvation/signature logic — let those read the same fields later if needed. Routing policy through the snapshot is how you re-create the coupling you're trying to kill.
+
+Admission caveat: the existing break is `len(project_tasks) >= max_project_workers` and `project_tasks` **includes decides**, while `snapshot.occupied` counts execute only. To stay behavior-preserving, add `running_decide` to the snapshot or keep the decide accounting at the call site:
+
+```python
+snap = self._capacity_snapshot(pid)
+if snap.free <= 0: break
+budget = max(0, max_project_workers - (snap.occupied + snap.running_decide))
+if dispatched >= budget: break
+```
+
+Don't change the "decides consume a project slot" policy in 0a — that's Phase 1. But *do* log when a required decide is blocked for lack of a project slot; at full 8-execute occupancy, the decides the gate lets through (breakthrough/drain) still can't start, and that may be part of the observed waste.
+
+Equivalence test: table-driven over {empty, full, partial, stale claim, backoff, stalled} asserting new counts match old `_worker_capacity` where old was valid, and that report `total == min(12, 8) == 8` still holds.
+
+---
+
+## Q4 — Carve-outs
+
+Apply the gate **only to (b)**.
+
+- **(a) drain** — exempt explicitly (it will pass anyway since `occupied = 0`, but exempt for clarity and to survive future refactors).
+- **(c) breakthrough** — **must bypass unconditionally.** Suppressing a plan-invalidating intel event because the queue is full is exactly the failure that loses the objective. If afraid of it becoming the new no-op source, rate-limit it separately (e.g. ≥ 60s per project), don't capacity-gate it.
+- **(d) starvation** — **bypass.** Capacity is not the problem; suppressing it can deadlock (queue full of stalled steps, `queued_ready` low, gate passes or fails unpredictably). Also extend (d) with a liveness clause: `queued_ready > 0 and no step claimed/completed since last decide for > T`. Otherwise a full-but-stuck queue means `proposal_target` never goes positive and the project never gets a decide again.
+- **Empty graph / project start** — must fire (covered by (a), keep explicit).
+
+**Critical implementation detail:** when the gate suppresses (b), **do not update `last_seen_signature` / consumed-fact bookkeeping.** If suppression marks the signature as handled, the decide never fires later when a slot frees — a permanent silent stall. Evaluate capacity first, and treat the signature change as "pending," not "handled."
+
+```python
+if drain_a:        return True
+if breakthrough_c: return True
+if starvation_d:   return True
+if signature_changed_b:
+    if not self._supply_gate_open(project_id):
+        return False          # leave signature marked pending
+    return True
+```
+
+Also: recompute counts on every evaluation (cheap), never use a cache older than the loop tick, or a just-freed slot won't be seen.
+
+---
+
+## Q5 — BUFFER at cap 8
+
+**BUFFER = 0 for the gate now**, as a parameter defaulting to 0.
+
+- With `buffer=0` the gate fires whenever `occupied + queued_ready < limit` — i.e. whenever the pipeline can absorb *anything*. That is exactly the fix for the observed no-op and doesn't starve execute.
+- `buffer=4` at cap 8 means "only ask when 4+ slots are free," which idles execute for the 2.5–8 min decide latency while waiting to fill. Over-suppression at current cap.
+- The correct buffer is a function of arrival rate × decide latency ÷ slots — a **Phase 2 measurement once the backlog exists**, not a guess now. Keep it a parameter so Phase 2 changes config, not code. (Note the genuine trade-off: proposals take minutes, so a lead of 1 is plausible eventually; 0 is the right starting point and is what the data supports.)
+
+---
+
+## Q6 — Conflicts with approved design / "light shackles"
+
+1. **Mixing behavior change with refactor** — the plan's ordering. Split.
+2. **Snapshot scope creep** — routing admission, starvation, and signature logic all through it is more surface than needed. 0a: report + admission + gate only.
+3. **`deficit` bool in the dataclass** — redundant policy; expose `proposal_target` and compare at call sites.
+4. **BUFFER=4 premise** — premature tuning for a backlog that doesn't exist.
+5. **Stale-claim discounting** — contradicts safety (duplicate execution); don't do it.
+6. **Three-line hotfix** — it isn't, if it must build the snapshot first. As a hotfix against existing `_worker_capacity` it is genuinely ~6 lines. Keep it that small.
+7. **Instrumentation is the real deliverable of "verify."** Add counters: `decides_by_condition{a,b,c,d}`, `decides_suppressed_by_gate`, `decide_yield` (steps created within window), plus the suppression log line. Without these, the 70% claim (and the gate's effect) is unverifiable — and the council's "verify capacity" mandate isn't met by the refactor alone.
+
+**Suggested sequence:** (0) add condition counters + suppression log → (1) gate hotfix with carve-outs, BUFFER=0, pending-signature fix → observe 24h → (2) pure `compute_capacity` + adapter, equivalence tests, repoint report/admission/gate → (3) Phase 1: decide-slot accounting in admission → (4) Phase 2: backlog + measured BUFFER.

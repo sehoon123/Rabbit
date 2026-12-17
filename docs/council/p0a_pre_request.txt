@@ -1,0 +1,41 @@
+Phase 0a PRE-IMPLEMENTATION council. System: autonomous multi-agent security assessment (authorized HTB-style labs). The council previously approved a phased throughput fix. Phase 0a = "verify capacity double-count (F) + build a single-source-of-truth capacity function consumed by both the decide-context report and dispatch admission." Before implementing, the author wants the council's guidance on HOW. New empirical data below changes the picture.
+
+## NEW EMPIRICAL DATA (just measured)
+
+Per-decide yield (steps created within 180s after each decide finished):
+- proj_019: 81 decides → 56 (69%) created ZERO steps; 14 created 1; 4 created 2; 11 created 3+; max yield 4.
+- proj_020: 37 decides → 29 (78%) created ZERO steps; max yield 6.
+
+So ~3 of every 4 decide rounds (each a 2.5-8 min LLM call) are pure no-ops. Mechanism: needs_decide condition (b) fires on every graph-signature change (fact landing) whenever no unclaimed steps exist — WITHOUT checking whether execute capacity is available for new steps. The model correctly sees "Worker capacity: 0 of 8" (all slots busy) and returns "existing steps sufficient" (empty data). The trigger doesn't gate on supply deficit.
+
+## Current code facts (verified by trace)
+
+1. `_worker_capacity(task_type, reserved_worker_name, project_id, active_project_steps, pending_steps)`:
+   - `occupied = max(local_project_tasks, claimed_open_count)` — heuristic MAX of (running futures for project) and (claimed open steps). Claimed steps and pending (unclaimed) steps are DISJOINT sets (worker != None vs None), so no literal double-count between them; but the MAX can overcount when stale claims exist (claimed on server, task dead locally, lease not yet swept).
+   - Report total = `min(global_total, project_limit)` = min(12, 8) = 8 — shows project-clamped "of 8".
+   - `idle = min(worker_idle, global_idle) - pending` then `min(..., project_limit - occupied - pending)` — pending subtracted in both branches (effectively once via min).
+2. Admission (execute dispatch loop): breaks when `len(project_tasks) >= max_project_workers` — project_tasks INCLUDES decide tasks, so a running decide consumes a project slot (at full 8-execute occupancy, decide itself waits).
+3. needs_decide conditions (a)-(d) as previously described; no capacity/deficit gate on (b).
+
+## Planned Phase 0a implementation (critique and refine this)
+
+1. New method `_capacity_snapshot(project_id) -> dataclass` computing disjoint counts in ONE place:
+   - `running_tasks` (execute futures for project)
+   - `claimed_steps` (open steps with worker != None)
+   - `queued_ready` (unclaimed, non-stalled, not in local backoff)
+   - `stalled` (retry-cap exhausted)
+   - derived: `occupied = max(running_tasks, claimed_steps)` (or precise?), `free = max(0, project_limit - occupied - queued_ready)`, `proposal_target = max(0, project_limit + BUFFER - occupied - queued_ready)`
+2. Rewire `_worker_capacity` (the decide-context report) to consume the snapshot; report `total` as execute ceiling; include queue depth.
+3. Rewire the execute-dispatch admission to consume the same snapshot.
+4. MINIMAL KILL-SWITCH for the no-op waste (candidate): add a supply-deficit gate to needs_decide condition (b): fire only if `proposal_target > 0` (i.e., capacity + buffer headroom exists for new steps). This is 3 lines and would have prevented ~70% of the observed decide spend.
+
+## Questions
+
+Q1. Given the no-op data, should the deficit gate (item 4) ship FIRST as a standalone hotfix (before the snapshot refactor), or is folding it into the refactor safer? Note the hotfix alone changes behavior significantly (fewer, better-timed decides).
+Q2. `occupied = max(running_tasks, claimed_steps)` — keep the MAX heuristic or compute precisely (e.g., claimed steps minus those whose task is alive locally = stale-claimed; sweep or discount them)? What's the correct treatment of stale claims mid-sweep?
+Q3. Snapshot design: fields, placement (method on DispatcherLoop vs module function), and who consumes it (report only? admission too? starvation/signature logic too?). Keep it minimal — what's the smallest correct surface?
+Q4. Does the deficit gate need any carve-outs to avoid starving legitimate decides? (e.g., breakthrough (c) should still fire regardless of capacity? drain (a) obviously fires; starvation (d)?)
+Q5. BUFFER value for the deficit gate at CURRENT cap 8 (backlog arrives in Phase 2 — is a deficit gate with BUFFER=0 correct for now, or already BUFFER=4)?
+Q6. Anything in this plan that contradicts the approved design or the author's "light shackles / simplicity" taste?
+
+Answer in English. Be concrete: exact conditions/code shape where relevant.

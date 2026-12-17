@@ -1,0 +1,13 @@
+**Verdict: FAIL** — the admission change looks directionally correct, but the tracked configuration does not meet the agreed topology.
+
+1. **Admission:** The split is correct assuming `occupied` includes claimed and newly dispatched executes, and the outer loop shares the updated `running_project_ids`. A dedicated worker does not guarantee fairness across projects or bypass the supply gate.
+
+2. **Capacity:** Twelve executes plus one decide is valid. Decrementing capacity from 1 to 0 is correct **if** the outer loop carries the returned capacity across projects. The supplied diff does not show that caller, so I cannot independently verify it.
+
+3. **Configuration and tests:** `dispatch.yaml` has **4 execute workers**, not 12, per the supplied verification. Its `max_workers: 13` therefore cannot provide the agreed execute capacity. Also, `cairn/tests/test_audit_regressions.py` does not assert the execute-worker count: its `all(...)` assertion is tautological. Assert exactly 12 execute-only workers and the `decide-1` identity. I cannot verify `dispatch.local.yaml` from the diff.
+
+   The new scheduler tests cover the intended quota distinction, but the full-quota decide test uses eight claimed steps, not eight running futures. Add boundary tests for 12 executes → decide admitted and 13 total futures → no admission.
+
+4. **Supply gate / Phase 2:** Verify the zero-`proposal_target` case explicitly. If condition (b) suppresses ordinary decisions at zero, decide can still be gated at full execute occupancy; the breakthrough test does not detect that. This may also matter for backlog prefill.
+
+Review is based on the supplied diff; I did not independently run the tests.

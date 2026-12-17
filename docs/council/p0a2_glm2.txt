@@ -1,0 +1,42 @@
+I've read `cairn/src/cairn/dispatcher/scheduler/loop.py` and the existing test (`test_worker_capacity_honors_project_fanout_limit_and_pending_steps` in `cairn/tests/test_audit_regressions.py`). Design is sound overall; the algebra checks out, but there are **two real gaps** and one miscounted premise.
+
+## Verified claims
+
+- **Equivalence algebra (rewire #2):** confirmed. `min(max(0,a-p), max(0,b-p)) == max(0, min(a,b)-p)` holds generally, so old `idle == max(0, min(worker_idle, global_idle, limit - occupied_old) - pending) == proposal_target` whenever `occupied_old == occupied` (no partial running/claimed overlap). Header stays byte-identical in those cases.
+- **Gate (rewire #1):** confirmed. Under condition (b), `dispatchable` is empty and the old gate call passes `pending_steps=0` anyway, so `proposal_target == free` there.
+- **Union correction:** confirmed. Old `occupied = max(local, claimed)` undercounts `running={A,B}, claimed={B,C}` (2 vs 3).
+
+## Issues found
+
+**A. Within-cycle staleness (must fix).** The old execute loop breaks on `len(project_tasks) >= max_project_workers` where `project_tasks.append(task)` keeps the count **live across loop iterations**. A snapshot computed once before the loop goes stale: with `limit=2` and 3 dispatchable steps, a frozen snapshot dispatches all 3. Same problem if decide dispatches (running_decide +1) before the execute loop runs — old code appended the decide task to `project_tasks`, covering this. Fix: `_capacity_snapshot` is pure over `self.futures` + already-fetched lists, so **recompute at each consumer point** (gate, decide admission/context, per execute-loop iteration). Zero API cost. Alternatively keep an offset counter, but recomputation is simpler to prove correct.
+
+**B. Decide-path admission inconsistency.** The decide branch today is bounded by `scheduling_allowed` (local count). If you rewire only the execute loop break to `occupied + running_decide >= limit`, decide and execute use *different* admission semantics — decide can push real project occupancy past `limit` under stale claims. Since `get_project` is fetched **unconditionally** (the pre-filter saves no API calls today — see Q5), the snapshot is available at the decide branch. Rewire decide admission to the same snapshot check; the new `no_project_slot` reason then fires from the authoritative check, not the stale pre-filter.
+
+**C. Miscounted call sites.** `_worker_capacity` has **2** call sites in loop.py (gate at the `gate_idle` call, decide-context at `execute_capacity`). The admission break is a third *consumer* of capacity semantics but doesn't call the function today. Adjust the plan wording; deletion scope is unaffected.
+
+**D. Missing intentional correction.** Old admission compares against raw `max_project_workers`; new uses `snap.limit = min(global_total, project_limit)`. When `max_workers` or `sum(max_running)` < `max_project_workers` (e.g., the repo default 12/8 is fine, but `max_workers=2, max_project_workers=8` isn't), admission tightens. Correct, but list it as INTENTIONAL and test it.
+
+## Answers
+
+**Q1:** Signature is right. All consumers live in `_dispatch_single_project` after `open_steps`/`dispatchable` exist. Keep the function dependent only on `self.config`/`self.futures` + args (the existing `DispatcherLoop.__new__` test pattern depends on this). You'll invoke it 2–3× per project (unreserved for gate/admission, `reserved_worker_name=worker.name` for the decide context) — fine, it's cheap.
+
+**Q2:** Confirmed, `(snap.proposal_target, snap.limit)` is the right 0a-2 behavior. The parenthetical "(N in flight, M queued, K stalled)" in the header is computed from steps independently of `worker_capacity`, so it's untouched. Splitting free/queue display stays in Phase 2.
+
+**Q3:** Sweeper is sufficient; don't add claim-age discounting now. Rationale: (a) the claim doesn't carry lease-expiry info in the project payload, so discounting needs model/API changes; (b) worst-case suppression window is bounded by lease TTL + one interval, which is the intended lease semantics; (c) the *idle* computation already counted claims pre-hotfix — only admission newly respects them. Do add the cheap mitigation: **surface `stale_claimed`** — `LOG.info` when > 0 and add it to the scheduler-state report — so over-suppression is observable. One naming fix: in multi-dispatcher deployments `stale_claimed` also counts *foreign live* claims; call it `claimed_not_local` or document that.
+
+**Q4:** Delete outright. Only consumers are the 2 loop.py call sites + the one test being rewritten. A deprecated wrapper perpetuates the dual source of truth this refactor exists to kill.
+
+**Q5:** The premise is slightly off: `scheduling_allowed` is computed before `get_project`, but the fetch happens unconditionally right after, so the pre-filter saves **nothing** today. Therefore: rewire the `max_project_workers` clause of decide admission to the snapshot (free, fixes issue B); **keep** the `max_running_projects` clause as a separate local check (the snapshot doesn't model cross-project contention, and `running_project_ids` threading is out of scope). Don't move the fetch earlier for anything.
+
+**Q6:** Missing pieces: (1) issue A — recompute-per-consumer rule, otherwise "single source of truth" is stale truth; (2) issue B — decide admission consistency; (3) issue D in the intentional-corrections list; (4) surfacing `stale_claimed`. Correctly excluded: starvation/signature logic (state-based, not capacity), `_worker`/`_counts` (selection, not capacity), `_report_scheduler_state`'s global `{total, busy}` (global scope, Phase 2 format), and the cross-project `capacity` threading.
+
+## Test plan additions
+
+Your 4 items are right; the rewritten `_worker_capacity` test should preserve its exact numeric expectations for the nested (non-overlapping) cases — e.g., reserved `w6`, 5 running, `active=5`, pending=1 → `(2, 8)` — those become the snapshot equivalence anchors. Add:
+
+5. **Within-cycle binding:** `limit=2`, 3 dispatchable, 0 running → exactly 2 dispatched in one `_dispatch()` (catches issue A).
+6. **Admission ceiling correction:** `max_workers=2, max_project_workers=8` → loop breaks at 2, not 8 (issue D).
+7. **Decide admission under stale claims:** `occupied` at `limit` via claimed-but-not-local steps → decide does not claim, waiting reason is `no_project_slot` (issue B).
+8. Note for the `no_project_slot` reason: `scheduling_allowed` currently conflates fanout-limit and `max_running_projects` — either accept both mapping to the new reason or split it; pick one and test it.
+
+Proceed with implementation once A and B are folded in.

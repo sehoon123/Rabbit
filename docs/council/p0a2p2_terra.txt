@@ -1,0 +1,7 @@
+**Verdict: PASS-WITH-NITS**, based on the supplied diff and reported verification; I could not inspect the repository or rerun tests here.
+
+1. **Wiring:** The fixed nesting closes the reported fall-through. Recomputing occupancy before each admission accounts for newly added local futures. This assumes execute futures have distinct, non-null step IDs; otherwise the union can undercount tasks. It also does not make concurrent external claims atomic.
+2. **Reason:** Grouping both blockers under `no_project_slot` is acceptable; document that it includes the running-projects limit.
+3. **Test debt:** The adaptations are consistent with the condition-(b) supply gate. Headroom is not a universal requirement for Decide: the other conditions can bypass that gate.
+4. **Deletion:** No residual concern if the reported reference check includes tests and callers.
+5. **Nit:** If `dispatchable` is not pruned during the execute loop, its snapshots’ `queued_ready` and `proposal_target` become stale after a dispatch. Those fields are not used for loop admission today, but should not be treated as current there.

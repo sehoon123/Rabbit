@@ -1,0 +1,456 @@
+POST-IMPLEMENTATION review — Phase 1 (dedicated decide lane / execute-only project quota). Autonomous multi-agent security assessment (authorized HTB-style labs).
+
+Your pre-council converged on:
+- 13 workers: 12 `task_types: [execute]` + 1 dedicated `decide-1` `task_types: [decide]`; `max_workers: 13`.
+- Keep `max_project_workers: 8` (Phase 3 raises it); keep `max_steps: 8` for Phase 1.
+- Code: `max_project_workers` is an EXECUTE-only project quota — decide no longer consumes it.
+  - Drop decide's `occupied + running_decide >= project_limit` admission check entirely (a dedicated decide worker may run even at 8/8 execute occupancy; breakthrough etc.).
+  - `scheduling_allowed` split: `project_slot_allowed` (max_running_projects clause only); decide admission = worker exists + capacity>0 + project_slot_allowed; execute loop = capacity>0 + project_slot_allowed + `loop_snap.occupied >= loop_snap.project_limit` (running_decide removed).
+  - `running_decide` stays in snapshot as observability only.
+- Worker name `decide-1`; waiting reason kept as `no_project_slot` (narrowed meaning: max_running_projects only); docstring updated.
+- Mirror config into dispatch.local.yaml (live, gitignored) and dispatch.yaml (tracked template); update the template test.
+- Optional: split report `worker_capacity.busy` into `busy_execute`/`busy_decide` (implemented).
+
+=== THE DIFF ===
+diff --git a/cairn/src/cairn/dispatcher/scheduler/loop.py b/cairn/src/cairn/dispatcher/scheduler/loop.py
+index 599760a..614847d 100644
+--- a/cairn/src/cairn/dispatcher/scheduler/loop.py
++++ b/cairn/src/cairn/dispatcher/scheduler/loop.py
+@@ -42,8 +42,10 @@ class CapacitySnapshot:
+     (observability only — never discounted: lease sweeping is authoritative).
+     ``report_total`` is the header ceiling (min of global and project limits);
+     ``free`` and admission use the raw ``project_limit`` so the two constraints
+-    stay separate. Recompute at each consumer point — never reuse across
+-    dispatches.
++    stay separate. ``project_limit`` is an EXECUTE-only project quota: decide
++    does not consume it, so ``running_decide`` is observability only — execute
++    admission checks ``occupied >= project_limit`` without it. Recompute at each
++    consumer point — never reuse across dispatches.
+     """
+ 
+     project_id: str
+@@ -357,6 +359,12 @@ class DispatcherLoop:
+                 "worker_capacity": {
+                     "total": self.config.runtime.max_workers,
+                     "busy": len(self.futures),
++                    "busy_execute": sum(
++                        1 for task in self.futures.values() if task.task_type == "execute"
++                    ),
++                    "busy_decide": sum(
++                        1 for task in self.futures.values() if task.task_type == "decide"
++                    ),
+                 },
+             }
+             result = self.client.report_scheduler_state(state)
+@@ -490,12 +498,9 @@ class DispatcherLoop:
+         self, summary, capacity: int, running_project_ids: set[str],
+     ) -> int:
+         project_tasks = [task for task in self.futures.values() if task.project_id == summary.id]
+-        scheduling_allowed = (
+-            len(project_tasks) < self.config.runtime.max_project_workers
+-            and (
+-                summary.id in running_project_ids
+-                or len(running_project_ids) < self.config.runtime.max_running_projects
+-            )
++        project_slot_allowed = (
++            summary.id in running_project_ids
++            or len(running_project_ids) < self.config.runtime.max_running_projects
+         )
+         decide_in_flight = any(task.task_type == "decide" for task in project_tasks)
+         project = self.client.get_project(summary.id)
+@@ -676,82 +681,75 @@ class DispatcherLoop:
+                 if worker is None or capacity <= 0:
+                     entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_worker"})
+                     entry["reason"] = "no_worker"
++                elif not project_slot_allowed:
++                    entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_project_slot"})
++                    entry["reason"] = "no_project_slot"
+                 else:
+-                    decide_admit = self._capacity_snapshot(
+-                        summary.id, open_steps=open_steps, dispatchable=dispatchable
++                    reserved_snap = self._capacity_snapshot(
++                        summary.id, open_steps=open_steps, dispatchable=dispatchable,
++                        reserved_worker_name=worker.name,
+                     )
+-                    if (
+-                        decide_admit.occupied + decide_admit.running_decide >= decide_admit.project_limit
+-                        or not scheduling_allowed
+-                    ):
+-                        entry = waiting.setdefault(summary.id, {"since": now, "reason": "no_project_slot"})
+-                        entry["reason"] = "no_project_slot"
+-                    else:
+-                        reserved_snap = self._capacity_snapshot(
+-                            summary.id, open_steps=open_steps, dispatchable=dispatchable,
+-                            reserved_worker_name=worker.name,
+-                        )
+-                        execute_capacity = (reserved_snap.proposal_target, reserved_snap.report_total)
+-                        graph = build_decision_context(
+-                            project,
+-                            capabilities=capabilities,
+-                            worker_capacity=execute_capacity,
+-                            graph_age_seconds=now - signature_times.get(summary.id, now),
+-                            recovery_attempts=recovery_attempts,
+-                        )
+-                        claim = self.client.claim_decide(
+-                            summary.id, worker.name, "initial" if not project.steps else "graph",
++                    execute_capacity = (reserved_snap.proposal_target, reserved_snap.report_total)
++                    graph = build_decision_context(
++                        project,
++                        capabilities=capabilities,
++                        worker_capacity=execute_capacity,
++                        graph_age_seconds=now - signature_times.get(summary.id, now),
++                        recovery_attempts=recovery_attempts,
++                    )
++                    claim = self.client.claim_decide(
++                        summary.id, worker.name, "initial" if not project.steps else "graph",
++                    )
++                    if not claim.ok:
++                        entry = waiting.setdefault(
++                            summary.id, {"since": now, "reason": "in_flight"},
+                         )
+-                        if not claim.ok:
+-                            entry = waiting.setdefault(
+-                                summary.id, {"since": now, "reason": "in_flight"},
++                        entry["reason"] = "in_flight"
++                    else:
++                        identity = DecisionIdentity.from_headers(claim.headers)
++                        try:
++                            cancellation = TaskCancellation()
++                            LOG.info(
++                                "cost component=graph size=%d duration_ms=0",
++                                len(graph.encode("utf-8")),
+                             )
+-                            entry["reason"] = "in_flight"
+-                        else:
+-                            identity = DecisionIdentity.from_headers(claim.headers)
+-                            try:
+-                                cancellation = TaskCancellation()
+-                                LOG.info(
+-                                    "cost component=graph size=%d duration_ms=0",
+-                                    len(graph.encode("utf-8")),
+-                                )
+-                                future = self.executor.submit(
+-                                    run_decide_task, self.config, self.client, self.manager, project, graph,
+-                                    worker, cancellation, identity=identity,
+-                                )
+-                            except Exception:
+-                                self._release_decide_claim(summary.id, worker.name, identity)
+-                                raise
+-                            decide_task = RunningTask(
+-                                summary.id, "decide", worker.name, cancellation,
++                            future = self.executor.submit(
++                                run_decide_task, self.config, self.client, self.manager, project, graph,
++                                worker, cancellation, identity=identity,
+                             )
+-                            self.futures[future] = decide_task
+-                            project_tasks.append(decide_task)
+-                            running_project_ids.add(summary.id)
+-                            waiting.pop(summary.id, None)
+-                            if not hasattr(self, "_pending_decide_signatures"):
+-                                self._pending_decide_signatures = {}
+-                            self._pending_decide_signatures[summary.id] = signature
+-                            if not hasattr(self, "_pending_decide_breakthrough"):
+-                                self._pending_decide_breakthrough = {}
+-                            self._pending_decide_breakthrough[summary.id] = breakthrough_sig
+-                            if not hasattr(self, "_decide_dispatched_state"):
+-                                self._decide_dispatched_state = {}
+-                            if not hasattr(self, "_decide_dispatched_at"):
+-                                self._decide_dispatched_at = {}
+-                            if not hasattr(self, "_decide_backlog"):
+-                                self._decide_backlog = {}
+-                            self._decide_dispatched_state[summary.id] = {
+-                                step.id for step in project.steps if step.to is not None
+-                            }
+-                            self._decide_dispatched_at[summary.id] = now
+-                            self._decide_backlog[summary.id] = 0
+-                            if starving:
+-                                if not hasattr(self, "_pending_starvation_prev"):
+-                                    self._pending_starvation_prev = {}
+-                                self._pending_starvation_prev[summary.id] = starvation_times.get(summary.id)
+-                                starvation_times[summary.id] = now
+-                            capacity -= 1
++                        except Exception:
++                            self._release_decide_claim(summary.id, worker.name, identity)
++                            raise
++                        decide_task = RunningTask(
++                            summary.id, "decide", worker.name, cancellation,
++                        )
++                        self.futures[future] = decide_task
++                        project_tasks.append(decide_task)
++                        running_project_ids.add(summary.id)
++                        waiting.pop(summary.id, None)
++                        if not hasattr(self, "_pending_decide_signatures"):
++                            self._pending_decide_signatures = {}
++                        self._pending_decide_signatures[summary.id] = signature
++                        if not hasattr(self, "_pending_decide_breakthrough"):
++                            self._pending_decide_breakthrough = {}
++                        self._pending_decide_breakthrough[summary.id] = breakthrough_sig
++                        if not hasattr(self, "_decide_dispatched_state"):
++                            self._decide_dispatched_state = {}
++                        if not hasattr(self, "_decide_dispatched_at"):
++                            self._decide_dispatched_at = {}
++                        if not hasattr(self, "_decide_backlog"):
++                            self._decide_backlog = {}
++                        self._decide_dispatched_state[summary.id] = {
++                            step.id for step in project.steps if step.to is not None
++                        }
++                        self._decide_dispatched_at[summary.id] = now
++                        self._decide_backlog[summary.id] = 0
++                        if starving:
++                            if not hasattr(self, "_pending_starvation_prev"):
++                                self._pending_starvation_prev = {}
++                            self._pending_starvation_prev[summary.id] = starvation_times.get(summary.id)
++                            starvation_times[summary.id] = now
++                        capacity -= 1
+         for step in sorted(dispatchable, key=lambda item: (-item.priority, item.created_at)):
+             if time.monotonic() < step_retry_times.get((summary.id, step.id), 0.0):
+                 continue
+@@ -760,8 +758,8 @@ class DispatcherLoop:
+             )
+             if (
+                 capacity <= 0
+-                or not scheduling_allowed
+-                or loop_snap.occupied + loop_snap.running_decide >= loop_snap.project_limit
++                or not project_slot_allowed
++                or loop_snap.occupied >= loop_snap.project_limit
+             ):
+                 break
+             worker = self._worker("execute")
+diff --git a/cairn/tests/test_audit_regressions.py b/cairn/tests/test_audit_regressions.py
+index ccefdb9..8ef2b46 100644
+--- a/cairn/tests/test_audit_regressions.py
++++ b/cairn/tests/test_audit_regressions.py
+@@ -4825,8 +4825,11 @@ def test_default_dispatch_templates_use_65536_max_tokens_and_decide_high() -> No
+         assert all(w.env.get("PI_DECIDE_THINKING_LEVEL") == "high" for w in cfg.workers)
+ 
+     root_cfg = DispatchConfig.load(repo_root / "dispatch.yaml")
+-    assert root_cfg.runtime.max_workers == 12
++    assert root_cfg.runtime.max_workers == 13
+     assert root_cfg.runtime.max_project_workers == 8
++    decide_only = [w for w in root_cfg.workers if w.task_types == ["decide"]]
++    execute_only = [w for w in root_cfg.workers if w.task_types == ["execute"]]
++    assert len(decide_only) == 1 and all(w.task_types == ["execute"] for w in execute_only)
+ 
+ 
+ 
+diff --git a/cairn/tests/test_scheduler_liveness.py b/cairn/tests/test_scheduler_liveness.py
+index bad6555..57542dc 100644
+--- a/cairn/tests/test_scheduler_liveness.py
++++ b/cairn/tests/test_scheduler_liveness.py
+@@ -653,7 +653,8 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
+     s = snap([step("s1", worker="w1")])
+     assert s.report_total == 2 and s.free == 2 and s.project_limit == 8
+ 
+-    # Admission check helper values: occupied + running_decide vs project_limit.
++    # Phase 1 lane: running decide is informational only and does not reduce
++    # execute admission (occupied excludes decide tasks).
+     loop.config.runtime.max_workers = 12
+     loop.futures = {
+         "d1": RunningTask("proj_a", "decide", "w1", TaskCancellation()),
+@@ -661,7 +662,38 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
+     }
+     s = snap([step("s1", worker="w2")])
+     assert s.running_decide == 1 and s.occupied == 1
+-    assert s.occupied + s.running_decide < s.project_limit
++    assert s.free == 7  # 8 workers - 1 occupied execute; decide does not consume the quota
++
++    # Dedicated-lane config anchor: 12 execute workers + 1 decide-only worker,
++    # max_workers=13. All execute workers busy (worker_idle 0) -> free 0, and a
++    # running decide leaves execute capacity unchanged; report stays 'of 8'.
++    lane_workers = [
++        SimpleNamespace(
++            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
++        )
++        for i in range(1, 13)
++    ] + [
++        SimpleNamespace(
++            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
++        )
++    ]
++    loop.config = SimpleNamespace(
++        runtime=SimpleNamespace(
++            max_workers=13, max_project_workers=8, max_running_projects=4,
++            interval=3, execution="local", prompt_group="default",
++        ),
++        workers=lane_workers,
++    )
++    loop.futures = {
++        f"x{i}": RunningTask("proj_a", "execute", f"execute-{i}", TaskCancellation(), step_id=f"xs{i}")
++        for i in range(1, 13)
++    }
++    s = snap([])
++    assert s.report_total == 8 and s.free == 0 and s.occupied == 12
++    del loop.futures["x12"]
++    loop.futures["d1"] = RunningTask("proj_a", "decide", "decide-1", TaskCancellation())
++    s = snap([])
++    assert s.running_decide == 1 and s.free == 0 and s.report_total == 8  # 11 executes, quota 8 full
+ 
+ 
+ def test_execute_dispatch_respects_project_limit_within_one_cycle(monkeypatch) -> None:
+@@ -714,8 +746,14 @@ def test_decide_blocked_by_project_slot_reports_no_project_slot(monkeypatch, cap
+     loop = _loop(project, task_type="decide")
+     loop.config.runtime.max_workers = 4
+     loop.config.runtime.max_project_workers = 2
+-    # A breakthrough capability bypasses the supply gate, then the project-slot
+-    # admission check must block the decide with the dedicated reason.
++    loop.config.runtime.max_running_projects = 1
++    # Another running project fills the max_running_projects budget -> decide
++    # waits with no_project_slot. (Execute occupancy never blocks decide.)
++    loop.futures["other"] = RunningTask(
++        "other-project", "execute", "x-worker", TaskCancellation(), step_id="x1",
++    )
++    # A breakthrough capability bypasses the supply gate, then the running-project
++    # admission check blocks decide with the dedicated reason.
+     loop.client.list_capabilities = lambda project_id: [
+         SimpleNamespace(id="cap1", type="credential")
+     ]
+@@ -768,3 +806,84 @@ def test_supply_gate_suppresses_decide_and_keeps_signature_pending(monkeypatch)
+     assert loop._decide_gate_state.get("project-1") is True
+     assert loop._decide_gate_suppressed.get("project-1") == 1
+     assert "project-1" not in loop._decide_waiting
++
++
++def test_decide_runs_when_execute_quota_is_full(monkeypatch) -> None:
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = SimpleNamespace(
++        project=SimpleNamespace(id="project-1"),
++        facts=[SimpleNamespace(id="f001", description="initial fact")],
++        steps=[
++            SimpleNamespace(
++                id=f"s00{idx}", to=None, abandoned=False, worker="other-worker", priority=1,
++                created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
++            )
++            for idx in range(1, 9)
++        ],
++        goals=[SimpleNamespace(id="g001", status="active")],
++        hints=[],
++    )
++    loop = _loop(project, task_type="decide")
++    loop.config.runtime.max_workers = 13
++    loop.config.runtime.max_project_workers = 8
++    loop.config.workers = [
++        SimpleNamespace(
++            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
++        )
++        for i in range(1, 13)
++    ] + [
++        SimpleNamespace(
++            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
++        )
++    ]
++    # 8/8 claimed steps fill the project execute quota; a breakthrough capability
++    # bypasses the supply gate and decide must still be admitted on its own lane.
++    loop.client.list_capabilities = lambda project_id: [
++        SimpleNamespace(id="cap1", type="credential")
++    ]
++
++    loop._dispatch()
++
++    assert loop.client.decide_claims == 1
++
++
++def test_running_decide_does_not_reduce_execute_quota(monkeypatch) -> None:
++    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
++    project = SimpleNamespace(
++        project=SimpleNamespace(id="project-1"),
++        facts=[SimpleNamespace(id="f001", description="initial fact")],
++        steps=[
++            SimpleNamespace(
++                id=f"s00{idx}", to=None, abandoned=False, worker=("w" if idx <= 7 else None),
++                priority=1, created_at="2026-01-01T00:00:00Z",
++                failure_count=None, failure_reason=None,
++            )
++            for idx in range(1, 9)
++        ],
++        goals=[SimpleNamespace(id="g001", status="active")],
++        hints=[],
++    )
++    loop = _loop(project, task_type="execute")
++    loop.config.runtime.max_workers = 13
++    loop.config.runtime.max_project_workers = 8
++    loop.config.workers = [
++        SimpleNamespace(
++            name=f"execute-{i}", enabled=True, task_types=["execute"], max_running=1, priority=i,
++        )
++        for i in range(1, 13)
++    ] + [
++        SimpleNamespace(
++            name="decide-1", enabled=True, task_types=["decide"], max_running=1, priority=0,
++        )
++    ]
++    for idx in range(1, 8):
++        loop.futures[f"e{idx}"] = RunningTask(
++            "project-1", "execute", f"execute-{idx}", TaskCancellation(), step_id=f"s00{idx}",
++        )
++    loop.futures["d1"] = RunningTask("project-1", "decide", "decide-1", TaskCancellation())
++
++    loop._dispatch()
++
++    # 7 executes + 1 running decide -> occupied 7 < project_limit 8: the 8th
++    # execute is admitted because decide no longer consumes the execute quota.
++    assert loop.client.step_claims == 1
+diff --git a/dispatch.yaml b/dispatch.yaml
+index 57916ed..b1f3519 100644
+--- a/dispatch.yaml
++++ b/dispatch.yaml
+@@ -13,7 +13,7 @@ runtime:
+   # CAIRN_MAX_WORKERS — total concurrent tasks
+   # CAIRN_MAX_PROJECT_WORKERS — per-project concurrent tasks
+   # CAIRN_MAX_RUNNING_PROJECTS — max active projects
+-  max_workers: 12
++  max_workers: 13
+   max_project_workers: 8
+   max_running_projects: 4
+   interval: 3
+@@ -46,28 +46,35 @@ workers:
+ - name: worker-1
+   type: pi
+   enabled: true
+-  task_types: [decide, execute]
++  task_types: [execute]
+   max_running: 1
+   priority: 0
+   env: {}
+ - name: worker-2
+   type: pi
+   enabled: true
+-  task_types: [decide, execute]
++  task_types: [execute]
+   max_running: 1
+   priority: 1
+   env: {}
+ - name: worker-3
+   type: pi
+   enabled: true
+-  task_types: [decide, execute]
++  task_types: [execute]
+   max_running: 1
+   priority: 2
+   env: {}
+ - name: worker-4
+   type: pi
+   enabled: true
+-  task_types: [decide, execute]
++  task_types: [execute]
+   max_running: 1
+   priority: 3
+   env: {}
++- name: decide-1
++  type: pi
++  enabled: true
++  task_types: [decide]
++  max_running: 1
++  priority: 0
++  env: {}
+
+
+Verification already done: full suite in container = 292 passed, 6 failed (the same 6 pre-existing environmental failures as baseline; zero new). The updated template test cannot run inside the container (repo-root file path env issue) but DispatchConfig.load on the new dispatch.yaml was checked directly: max_workers=13, max_project_workers=8, max_steps=8, 5 workers (4 execute-only + decide-1), decide-1 inherits common_env model config.
+
+Questions:
+1. Correctness: is the admission split right? Any path where decide can over-admit (exceeding max_workers/max_running_projects) or get starved again? Note project_slot_allowed is computed once per project cycle (same as before).
+2. In `_dispatch_single_project`, after removing decide's snapshot admission, a decide can now dispatch while `len(futures) == 12` (12 executes) and max_workers=13 → capacity was 1, then decremented to 0. OK? Any path where capacity accounting now misbehaves (capacity shared across projects in the outer loop)?
+3. Tests: rewrote `test_decide_blocked_by_project_slot_reports_no_project_slot` (now blocks via max_running_projects=1 with an "other" project future), updated anchor test tail + added dedicated-lane snapshot anchor, added `test_decide_runs_when_execute_quota_is_full` (8/8 claimed + breakthrough → decide admitted) and `test_running_decide_does_not_reduce_execute_quota` (7 executes + 1 running decide → 8th execute admitted). Correct encodings?
+4. Any NEGATIVE interaction with the Phase 0a supply gate (condition b gate uses proposal_target — unchanged)? Or with the Phase 2 backlog refill to come?
+5. Verdict: PASS / PASS-WITH-NITS / FAIL.
+
+Answer in English. Be brief and concrete.

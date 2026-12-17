@@ -1,0 +1,13 @@
+Approve with one required change: **separate the reported execute ceiling from the shared project quota.** Keep `limit = min(global_total, project_limit)` for the header, but compute `free` with `project_limit - occupied` and compare execute admission against `project_limit`, not `limit`.
+
+1. **Signature:** `open_steps` and `dispatchable` are fine for the three post-fetch consumers. Keep the adapter thin and the arithmetic pure. Use project-scoped step IDs and `worker is not None` for claims. Keep the report’s hypothetical decide reservation separate from live admission state.
+
+2. **Report and gate:** Keep `(proposal_target, limit)` and the current header. With the quota fix, values match the old report wherever union and `max` agree. As proposed, one execute slot, a project quota of two, and one unmatched claim gives old idle `1` but new free `0`, even though union and `max` agree. For (b), `proposal_target == free` when the queue is empty; any change should come from the intended union correction.
+
+3. **Admission:** Use `occupied + running_decide >= project_limit`. Otherwise a decide on a separate worker can block the only execute slot even when the project quota allows both. Refresh or advance admission state after each successful submission; a frozen pre-loop snapshot is not a binding check. Verify that local execute futures have unique, non-null step IDs; if not, use `running + stale_claimed + running_decide` for admission so every future consumes a slot. Don’t discount claims locally by age: let the sweeper release them, and test that admission resumes afterward.
+
+4. **Deletion:** Delete `_worker_capacity` once all callers are rewired. No wrapper.
+
+5. **Pre-filter:** Keep the cheap local-count check. It can rule scheduling out; passing it does not prove a slot is available. Use `no_project_slot` when that check actually blocks decide, not when condition (b) is supply-gated.
+
+6. **Scope and tests:** Leave starvation and signature logic alone; a supply-gated (b) must leave the dirty signature pending. Add regressions for the quota-versus-ceiling cases above and a multi-candidate execute pass that fills the last project slot and stops.

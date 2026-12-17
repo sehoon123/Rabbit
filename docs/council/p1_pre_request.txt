@@ -1,0 +1,52 @@
+Phase 1 PRE-IMPLEMENTATION council. Autonomous multi-agent security assessment (authorized HTB-style labs). Prior phases: Phase 0a hotfix (supply gate on decide condition (b), commit 53b4c32) and Phase 0a-2 (CapacitySnapshot single-source refactor, commit 527bac2) shipped and deployed. New measurement insight: the earlier "75% zero-yield no-op" was a measurement bug; true zero-yield ~10%. So the throughput problem rests on the structural facts you already diagnosed: peak concurrent executes == 7-8 (project cap 8), sawtooth valleys, and — this phase's target — the shared worker pool + shared project task quota starving decide and capping executes below the 12-worker pool.
+
+## Current code facts (verified)
+
+1. Config (dispatch.local.yaml): 12 workers, each `task_types: [decide, execute]`, `max_running: 1`; `max_workers: 12`; `max_project_workers: 8`; `max_running_projects: 4`; `tasks.decide.max_steps: 8`.
+2. `_dispatch_single_project` computing `scheduling_allowed`:
+   ```
+   project_tasks = [t for t in self.futures.values() if t.project_id == summary.id]
+   scheduling_allowed = (
+       len(project_tasks) < max_project_workers          # includes decide tasks!
+       and (summary.id in running_project_ids or len(running_project_ids) < max_running_projects)
+   )
+   ```
+   This gates both decide dispatch AND the execute dispatch loop. With 8 executes running, `len(project_tasks)==8` → a breakthrough/starvation decide cannot start; and the 12-worker pool cannot exceed 8 concurrent tasks for one project.
+3. Decide admission (after `worker = self._worker("decide")` and `capacity = max_workers - len(futures)`):
+   ```
+   decide_admit = self._capacity_snapshot(...)
+   if decide_admit.occupied + decide_admit.running_decide >= decide_admit.project_limit or not scheduling_allowed:
+       reason = "no_project_slot"
+   else: <dispatch: build_decision_context(worker_capacity=(reserved_snap.proposal_target, reserved_snap.report_total)), claim_decide, submit>
+   ```
+   So decide counts `running_decide` against `project_limit` AND `scheduling_allowed` counts all project tasks — decide consumes project quota twice.
+4. Execute dispatch loop break: `capacity <= 0 or not scheduling_allowed or loop_snap.occupied + loop_snap.running_decide >= loop_snap.project_limit`.
+5. `_worker("decide")` picks the first worker with `"decide" in task_types and counts[worker.name] < max_running` (counts = tasks by worker_name in futures).
+6. `capacity = self.config.runtime.max_workers - len(self.futures)` computed once per cycle, decremented per dispatch across projects.
+7. `CapacitySnapshot`: `project_limit = max_project_workers` (raw), `report_total = min(global_total, project_limit)` where `global_total = min(max_workers, sum(max_running for execute-capable workers))`; `free = max(0, min(worker_idle, global_idle, project_limit - occupied))`; `running_decide` field exists, `proposal_target = max(0, free - queued_ready)`.
+8. Tests use `DispatcherLoop.__new__` fixtures with tiny configs (e.g. max_workers=1, max_project_workers=1, single worker `task_types=[decide]` or `[execute]`).
+9. `dispatch.local.yaml` is gitignored (live config, mounted into containers); `dispatch.yaml` is a tracked template with the same structure (used by some tests).
+
+## Proposed Phase 1 change
+
+A. CONFIG (dispatch.local.yaml — live; mirror into tracked dispatch.yaml):
+   - 13 workers: 12 with `task_types: [execute]` (unchanged names worker-1..worker-12), plus a NEW 13th worker (e.g. `decide-1` or `worker-13`) with `task_types: [decide]` only, max_running 1, priority 0.
+   - `max_workers: 13`; `tasks.decide.max_steps: 16`.
+   - KEEP `max_project_workers: 8` (Phase 3 raises it to 12); KEEP `max_running_projects: 4`.
+
+B. CODE (loop.py): make `max_project_workers` an EXECUTE-only project quota (decide no longer consumes it):
+   - `scheduling_allowed` split: execute gating uses `len(execute_project_tasks) < max_project_workers`; decide gating uses ONLY the max_running_projects clause (plus existing single-flight `decide_in_flight` and worker availability).
+   - Decide admission: drop the `occupied + running_decide >= project_limit` condition entirely (a dedicated decide worker should be able to run even when all 8 execute slots are busy — that is the point of the lane, e.g. breakthrough replan).
+   - Execute loop admission: `loop_snap.occupied >= loop_snap.project_limit` (drop `running_decide`).
+   - `running_decide` stays in the snapshot as observability.
+
+## Questions
+
+Q1. Is dropping the decide project_limit check entirely right? With 8/8 execute slots busy and the 13th worker free, a breakthrough decide runs (good), but a condition-(a)/(d) decide also can. Any harm? Is there any scenario where decide should still be blocked by project occupancy?
+Q2. `scheduling_allowed` split: exact shape you'd ship. Should the `max_running_projects` clause apply to decide and execute identically? What waiting reason should decide show when blocked by max_running_projects — keep "no_project_slot" or rename (e.g. "no_running_project_slot")? The `no_project_slot` reason now has only this meaning left.
+Q3. `capacity = max_workers - len(futures)` with max_workers=13: is 13 the right max_workers value given `global_total` inside the snapshot is min(max_workers, sum(execute workers' max_running)); any hidden assumption that max_workers equals worker count?
+Q4. `max_steps: 16`: council earlier suggested 16 for capacity+buffer; but Phase 2's backlog doesn't exist yet and Phase 1 keeps project cap 8. Should max_steps be 16 now or stay 8 until Phase 2? (It's a per-round proposal ceiling only.)
+Q5. Any test-fixture implications (fixtures with workers task_types=["decide","execute"] — will they still route correctly through the split scheduling_allowed / admission)? Any subtle behavior change for configs where max_project_workers > max_workers or a single shared worker?
+Q6. Anything else needed for Phase 1 to be coherent (observability, worker naming, choose_worker interplay, the report header now showing "of 8" still)?
+
+Answer in English. Be concrete and brief.

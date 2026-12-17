@@ -1,0 +1,67 @@
+**The direction is sound, but the admission ceiling and preservation claims need adjustment before implementation.**
+
+### Q1. Snapshot signature
+
+Yes—`open_steps` and `dispatchable` are appropriate; counts alone cannot compute the union. From the described call sites, there is no obvious missing-input problem.
+
+Two requirements:
+- Make `_capacity_snapshot(...)` the **thin adapter** collecting futures/configuration; extract a pure calculation underneath.
+- Recompute after launches/completions or update the input state before each binding admission check. A snapshot computed once before the execute loop must not authorize multiple launches against unchanged occupancy.
+
+### Q2. Report compatibility
+
+Use `(snap.proposal_target, snap.limit)` for Phase 0a-2. Do not redesign the header now.
+
+However, **format is preserved; values are preserved only outside the intentional union correction**. For example, with limit 3, running `{A,B}`, claimed `{B,C}`, and no queue:
+- Old MAX accounting could report 1 available.
+- New union accounting reports 0.
+
+The same qualification applies to “gate semantics preserved”: `proposal_target > 0` equals `free > 0` when the queue is empty, but corrected `free` can differ from old capacity. Document those changes as intentional.
+
+### Q3. Admission and stale claims
+
+**Do not automatically compare `occupied + running_decide` against `snap.limit`.** Your `limit` is an execute ceiling:
+
+```python
+min(global_total, project_limit)
+```
+
+The old admission check uses the project limit. When `global_total < project_limit`, adding decide occupancy against the smaller execute ceiling introduces another policy change.
+
+Keep the project-slot ceiling separately, for example:
+
+```python
+snap.occupied + snap.running_decide >= snap.project_limit
+```
+
+Existing worker/global checks continue enforcing execution capacity. Otherwise, explicitly declare and test the additional throttling policy.
+
+Stale claims can indeed leave workers idle until cleanup. **Do not discount them locally solely because their lease timestamp expired**; release/reclaim should remain authoritative. The sweeper is sufficient only if its recovery path is tested and bounded. Add a test demonstrating release → refreshed snapshot → admission resumes, plus visibility into unmatched-claim age. “No local future” does not itself prove an abandoned claim.
+
+### Q4. Delete or wrap?
+
+Delete `_worker_capacity` after checking all references. A deprecated private wrapper provides little value here and risks preserving a second capacity interface. Keep any old-formula oracle in tests only.
+
+### Q5. Keep the cheap pre-filter?
+
+Yes, provided it remains only a pre-filter and the refreshed snapshot is the binding check. No earlier API fetch is necessary.
+
+The new `no_project_slot` reason is useful, but deriving it only from that pre-filter describes **local-task saturation**, not every claim-induced project-slot block. Do not present it as comprehensive occupancy diagnostics.
+
+### Q6. Anything else for single source of truth?
+
+No need to migrate starvation/signature logic now. Keep policy predicates separate from capacity accounting.
+
+Ensure:
+- Global/worker usage includes all relevant projects.
+- Physical worker usage counts futures, not deduplicated step IDs.
+- Reservation accounting is unchanged and applied exactly once.
+- Every consumer uses the same capacity calculation, though snapshots may be taken at different times.
+
+### Test-plan additions
+
+Your four groups are good. Add:
+1. `global_total < project_limit` with an active decide future.
+2. Multiple dispatches in one loop, proving occupancy refresh.
+3. Sweeper release restoring admission.
+4. Union-correction cases explicitly allowing **both report and gate changes**, rather than asserting universal equivalence.

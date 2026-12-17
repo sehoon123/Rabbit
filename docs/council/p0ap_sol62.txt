@@ -1,0 +1,7 @@
+**PASS-WITH-NITS — no blocking fixes.**
+
+1. **Correctness/liveness:** The gate applies only to (b), uses the existing capacity check with no buffer, and leaves (a), (c), and (d) as bypasses. Suppression does not consume the signature, so (b) is retried on the next tick. A successful bypass can consume that signature through the normal reap path. Project cleanup removes both gate entries.
+2. **Episode reset:** Resetting when (b) becomes false is correct: the episode ends when (b) is no longer needed *or* headroom returns. The report reflects the last evaluation.
+3. **Scan cost:** The unconditional `claimed_open_count` scan is acceptable for the hotfix. Make it lazy only if profiling shows it matters.
+4. **Observability:** The counter, transition log, and report show when (b) is blocked, not how many decide tasks were prevented. A bypass can still dispatch, so “signature stays pending” is potentially misleading; shorten the log to “(b) blocked: no execute headroom.” Verify the ~75% → <20% target with the same DB metric before and after, using only decides whose full 180s window has elapsed.
+5. **Threading:** Dispatch and reap being on the same thread rules out a race between them. Confirm the state report and cleanup also run on that thread; `getattr` handles missing attributes, not synchronization.

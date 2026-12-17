@@ -1,0 +1,9 @@
+## Verdict: PASS-WITH-NITS
+
+The gate in `cairn/src/cairn/dispatcher/scheduler/loop.py` applies only to **(b)**; (a), (c), and (d) still bypass it. Suppression does not consume the signature. Liveness still depends on headroom being observed on a later tick, successful scheduling, or a bypass becoming eligible.
+
+- **Bookkeeping:** The counter measures episodes where the **(b) branch** is gated, not necessarily episodes where a decide was suppressed: a bypass may still dispatch one. Document that distinction in the report and log, or count effective suppressions separately. A successful bypass can consume the signature. Reported state also reflects the last evaluation, not necessarily instantaneous capacity.
+- **Reset:** Clearing the state when (b) is false correctly ends a branch-gating episode.
+- **Scan:** The unconditional `open_steps` scan adds work on ticks that previously avoided it, but is reasonable absent evidence of a performance issue. Make it lazy if profiling warrants it.
+- **Yield:** The new metrics alone cannot verify the <20% goal. Compare pre/post DB yields using the same definition and completed 180-second windows; check attribution and overlapping activity. Also compare decide volumes.
+- **Threading:** No worker-thread access to the new dicts is shown, but the diff does not establish which thread reads the state report. Confirm reporting and cleanup share the loop thread; otherwise synchronize access and snapshotting.

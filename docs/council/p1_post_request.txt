@@ -1,0 +1,26 @@
+POST-IMPLEMENTATION review — Phase 1 (dedicated decide lane / execute-only project quota). Autonomous multi-agent security assessment (authorized HTB-style labs).
+
+Your pre-council converged on:
+- 13 workers: 12 `task_types: [execute]` + 1 dedicated `decide-1` `task_types: [decide]`; `max_workers: 13`.
+- Keep `max_project_workers: 8` (Phase 3 raises it); keep `max_steps: 8` for Phase 1.
+- Code: `max_project_workers` is an EXECUTE-only project quota — decide no longer consumes it.
+  - Drop decide's `occupied + running_decide >= project_limit` admission check entirely (a dedicated decide worker may run even at 8/8 execute occupancy; breakthrough etc.).
+  - `scheduling_allowed` split: `project_slot_allowed` (max_running_projects clause only); decide admission = worker exists + capacity>0 + project_slot_allowed; execute loop = capacity>0 + project_slot_allowed + `loop_snap.occupied >= loop_snap.project_limit` (running_decide removed).
+  - `running_decide` stays in snapshot as observability only.
+- Worker name `decide-1`; waiting reason kept as `no_project_slot` (narrowed meaning: max_running_projects only); docstring updated.
+- Mirror config into dispatch.local.yaml (live, gitignored) and dispatch.yaml (tracked template); update the template test.
+- Optional: split report `worker_capacity.busy` into `busy_execute`/`busy_decide` (implemented).
+
+=== THE DIFF ===
+{DIFF}
+
+Verification already done: full suite in container = 292 passed, 6 failed (the same 6 pre-existing environmental failures as baseline; zero new). The updated template test cannot run inside the container (repo-root file path env issue) but DispatchConfig.load on the new dispatch.yaml was checked directly: max_workers=13, max_project_workers=8, max_steps=8, 5 workers (4 execute-only + decide-1), decide-1 inherits common_env model config.
+
+Questions:
+1. Correctness: is the admission split right? Any path where decide can over-admit (exceeding max_workers/max_running_projects) or get starved again? Note project_slot_allowed is computed once per project cycle (same as before).
+2. In `_dispatch_single_project`, after removing decide's snapshot admission, a decide can now dispatch while `len(futures) == 12` (12 executes) and max_workers=13 → capacity was 1, then decremented to 0. OK? Any path where capacity accounting now misbehaves (capacity shared across projects in the outer loop)?
+3. Tests: rewrote `test_decide_blocked_by_project_slot_reports_no_project_slot` (now blocks via max_running_projects=1 with an "other" project future), updated anchor test tail + added dedicated-lane snapshot anchor, added `test_decide_runs_when_execute_quota_is_full` (8/8 claimed + breakthrough → decide admitted) and `test_running_decide_does_not_reduce_execute_quota` (7 executes + 1 running decide → 8th execute admitted). Correct encodings?
+4. Any NEGATIVE interaction with the Phase 0a supply gate (condition b gate uses proposal_target — unchanged)? Or with the Phase 2 backlog refill to come?
+5. Verdict: PASS / PASS-WITH-NITS / FAIL.
+
+Answer in English. Be brief and concrete.

@@ -1,0 +1,58 @@
+I read `loop.py` and `test_scheduler_liveness.py` in full. Overall verdict: the change is sound and correctly targeted — `occupied` already counts only execute step IDs, so removing `running_decide` from admission checks aligns the code with the snapshot's own semantics. Answers per question:
+
+## Q1 — Dropping the decide project_limit check: yes, drop it entirely
+
+I can't construct a scenario where blocking decide on project occupancy is correct, and several where it's actively harmful:
+
+- **Condition (a) retry-cap deadlock**: `active_open_steps` filters out steps with `failure_count >= recovery_attempts`. A project can have `occupied == project_limit` (all steps claimed/failed) AND `not active_open_steps` simultaneously. Decide is the only escape (abandon/redirect). Any residual occupancy check deadlocks this.
+- **Condition (b)** is already supply-gated by `proposal_target > 0` (your Phase 0a hotfix). That gate is the correct supply control — it's capacity-aware; a raw occupancy count is not.
+- **Breakthrough/starvation** are exactly the decides you want to run when the lane is saturated — that's the point of the dedicated worker.
+
+A condition-(a)/(d) decide running at 8/8 occupancy is harmless: it's single-flight per project, and the decision context already receives `worker_capacity=(proposal_target, report_total)` so the model knows headroom is 0 and won't flood. Worst case it proposes steps that queue — same as today.
+
+## Q2 — Exact shape of the split
+
+Ship this:
+
+```python
+project_tasks = [t for t in self.futures.values() if t.project_id == summary.id]
+project_running = summary.id in running_project_ids or len(running_project_ids) < self.config.runtime.max_running_projects
+execute_scheduling_allowed = project_running and (
+    sum(1 for t in project_tasks if t.task_type == "execute") < self.config.runtime.max_project_workers
+)
+decide_scheduling_allowed = project_running
+```
+
+Notes:
+- **Derive the execute count at each check point, don't precompute a frozen list** — both dispatch paths already `project_tasks.append(...)`, so on-the-fly filtering stays correct within the cycle.
+- **max_running_projects applies identically to both lanes, and must.** If decide bypassed it, a 5th project's decide would `running_project_ids.add(summary.id)` and then admit its executes, violating the cap. Also note `running_project_ids` includes decide-only projects — that's required, otherwise a freshly-decided project couldn't start executes while 4 projects run.
+- **Rename the reason to `no_running_project_slot`.** `no_project_slot` now means exactly one thing; the old name lies. Consumers are only `report_scheduler_state` and tests — rename now while the surface is small.
+- Decide admission becomes: `worker is not None and capacity > 0 and not decide_in_flight and decide_scheduling_allowed`. Execute loop break: `capacity <= 0 or not execute_scheduling_allowed or loop_snap.occupied >= loop_snap.project_limit`.
+
+## Q3 — max_workers=13: correct, no hidden assumption breaks
+
+`capacity = max_workers - len(futures)` is thread-pool headroom; the pool is sized `max_workers`, so 13 is right. Inside the snapshot, `global_total = min(13, 12) = 12` and `report_total = min(12, 8) = 8` — both correct. `global_idle = 13 - len(futures)` does count a running decide against global idle, but `worker_idle` (execute-only, unaffected by decide tasks since counts are per-worker-name) is the binding constraint and stays ≤ global_idle in every reachable state — e.g., 12 executes + 1 decide: both are 0; 12 executes + 0 decide: worker_idle 0, global_idle 1, `free = min(0, 1, ...) = 0`. The 13th slot is effectively a decide-only lane. The only assumption `max_workers == worker count` ever fed was `worker_capacity.total` in the scheduler-state report, which now shows 13 — cosmetic and fine.
+
+## Q4 — max_steps: 16 now, but commit/tag it separately
+
+There's a Phase-1-relevant benefit you're underselling: sawtooth valleys. With max_steps=8 and 8 concurrent executes, the ready queue can drain to exactly zero at a valley, forcing a wait-for-next-decide. 16 gives queue buffer that auto-fills valleys without a new decide round. It's safe because condition-(b) decides remain gated by `proposal_target > 0`, so no proposal flood. Queued-unclaimed steps hold no lease and don't suppress anything (they're dispatchable, so condition (b) stays false). Ship 16 now, but as a separate commit or clearly noted config change so any queue-staleness regression is attributable to it, not the lane change. (Assumption: max_steps is consumed by `run_decide_task`/prompting as a per-round ceiling only — worth a 2-minute confirm before shipping.)
+
+## Q5 — Test-fixture implications: two tests break, several need review
+
+**Must rewrite:**
+1. `test_decide_blocked_by_project_slot_reports_no_project_slot` — its scenario (2 claimed steps, `max_project_workers=2`, `occupied=2 >= limit`) **no longer blocks after the change**; the decide will dispatch. Rewrite it to fill `running_project_ids` with other projects (pre-populate `loop.futures` with tasks on 4 other project IDs, or set `max_running_projects` tight) and assert the new `no_running_project_slot` reason.
+2. `test_capacity_snapshot_matches_old_worker_capacity_anchors` — the final block explicitly asserts the old admission semantics (`s.occupied + s.running_decide < s.project_limit`). Delete/update that assertion, and add a new-config anchor: 13 workers (12 execute + 1 decide, max_workers=13), verifying that a running decide on `decide-1` leaves `worker_idle`/`free` for executes unchanged (anchor 2 recomputes to the same `(2, 8)` under the new config — a nice invariant to pin).
+
+**Verified unchanged (still pass):** `test_claimable_step_dispatches_while_decide_is_in_flight`, `test_supply_gate_suppresses_decide_and_keeps_signature_pending`, `test_needs_decide_does_not_dispatch_second_decide_while_one_is_in_flight`, `test_decide_and_execute_dispatch_in_same_tick_when_capacity_allows`, `test_execute_dispatch_respects_project_limit_within_one_cycle`, `test_signature_change_dispatches_decide_only_when_no_step_is_claimable`, and the retry/backoff tests.
+
+**Edge configs:** `max_project_workers > max_workers` — harmless (pool bounds it). Single shared `[decide, execute]` worker — `_worker()` filters by task_types and per-worker `counts`, so routing is unchanged; a running decide on the shared worker still blocks execute selection on it via `max_running`. No behavior change from the split itself.
+
+**Action item:** grep tests for `dispatch.yaml` loads — if any test asserts worker count or `max_workers` from the tracked template, the 13-worker mirror breaks it.
+
+## Q6 — Coherence items
+
+- **Report header "of 8"**: still correct — `report_total = min(12, 8) = 8`. No change.
+- **Worker naming**: use `decide-1`, not `worker-13`. Routing is unaffected (`_worker` filters by `task_types`), but `claim_decide`/scheduler reports surface the name, and `decide-1..N` scales into Phase 2's decide pool. Self-documenting.
+- **Serialize point to flag**: one decide worker with `max_running: 1` means cross-project decides serialize (project 2's decide waits while project 1's runs → `no_worker`). Acceptable for Phase 1 (decides are short), but note it in the phase doc; Phase 2 should add `decide-2`+.
+- **Observability polish (optional)**: `worker_capacity.busy = len(futures)` now mixes decide+execute — split into `busy_execute`/`busy_decide` in `report_scheduler_state` so the dashboards show the lane. Also consider splitting the `no_worker` reason, which currently doubles for "no decide worker" and "pool exhausted" — with a dedicated lane these are now distinct failure modes worth distinguishing.
+- **Docs**: update the `CapacitySnapshot` docstring — it says admission uses raw `project_limit`; after this change, admission uses it for execute only, and `running_decide` is observability-only. The docstring should say so explicitly, since it's the "single source of truth" narrative from 527bac2.
