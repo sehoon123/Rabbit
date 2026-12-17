@@ -1,0 +1,5 @@
+PASS — based on the supplied summary; code and tests were not independently inspected.
+
+The telemetry placement, completion logging, and docstring changes address the prior nits. Deferring the prompt/headroom mismatch is acceptable while server-side admission remains authoritative.
+
+Retain the cap-8 baseline, loaded-config and telemetry checks, and observation gate before deploying cap 12.

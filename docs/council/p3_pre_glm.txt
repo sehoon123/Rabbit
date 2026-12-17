@@ -1,0 +1,95 @@
+Read the relevant code before answering: `dispatch.yaml`, `cairn/src/cairn/dispatcher/config.py`, `cairn/src/cairn/dispatcher/scheduler/loop.py`, `cairn/src/cairn/dispatcher/tasks/decide.py`, `cairn/src/cairn/dispatcher/prompting.py`, `prompts/default/decide.md`, and `cairn/src/cairn/server/db.py`. Answers below are grounded in that code.
+
+**Verdict up front: two deploys (8→10, gate, 10→12), keep BUFFER 4, raise `max_steps` to 12 only at the second deploy, and add one small telemetry log line now.**
+
+---
+
+## Q1. Sequencing — two deploys, with a pre-committed gate
+
+Go 8→10→12, not straight to 12. Reasons:
+
+- The only genuinely untested dimension is **per-target load** (12 concurrent tool-wielding agents on one lab box is +50% over anything observed), and it's the one failure mode that is nonlinear (sshd `MaxStartups`, app lockups, fail2ban-style behavior).
+- At cap 12 you hit a never-exercised scheduler state: all 12 execute workers busy + decide-1 running → `capacity = max_workers − len(futures) = 0`. I verified in `loop.py` this is handled (decide dispatch checks `capacity > 0` *before* executes claim the last slot, so decide-1 still runs at 12 busy executes), but it deserves one observation window.
+- The intermediate step costs you only one observation window; straight-to-12 saves a window but destroys attribution if something degrades.
+
+**Gate at 10 (pre-commit to these, don't renegotiate):** ≥12h runtime AND ≥150 execute completions (or one full project completion, whichever first), then check: execute failure rate within +3pp of cap-8 baseline, decide p90 < 600s, dedup drop ratio < 20%, max graph-silence gap < 900s, no sustained execution_error spike. All green → ship 12 same day. Any red → hold and diagnose.
+
+## Q2. `max_steps` — raise to 12 at deploy 2, not 16, not now
+
+Actual fill behavior (verified in `loop.py`): at cap 12, empty project, `proposal_headroom = 12+4−0−0 = 16`, `requested = min(16, max_steps)`.
+
+- **max_steps 8:** first decide proposes ≤8 → occupied 8, queue 0 → `top_up` true (0 < low_water 3, headroom 8) but post-completion cooldown (60s healthy) gates it → second decide fills to 12 occupied + 4 queued. Ramp cost ≈ one cooldown + one decide latency.
+- **Crucial correction to the premise:** the ramp penalty is usually *smaller* than 60s, because once the first batch of executes completes, new facts bump `_evidence_rev`, and the evidence-review trigger (30s floor, bypasses yield cooldown) fires a decide that can propose up to full headroom — it is not review-only when headroom > 0. The system partially self-heals the ramp.
+- **max_steps 16:** buys only faster buffer fill (~60s, one time). Costs: bigger single responses on a serial decide lane (decide-1 is the only decide worker; one slow 16-step decide blocks top-up *and* evidence review), higher padding/duplicate risk late in a 16-item list (dedup drops ↑), p90 latency closer to the 900s timeout with `PI_DECIDE_THINKING_LEVEL: high`. No steady-state throughput benefit — top-up supply (8–12 per ~60s) already exceeds completion demand at realistic step durations.
+- **max_steps 12:** preserves the clean invariant "one decide can fill the entire execute pool from empty" at final cap, without 16's downsides.
+
+Decisive: **keep 8 at deploy 1** (at cap 10 it fills 80% immediately; evidence-review masks the rest), **raise to 12 together with deploy 2**. One changed variable per deploy where it matters.
+
+## Q3. Config sanity at cap 12 — one real trap, rest is clean
+
+- **Trap #1 — env overrides silently win.** `config.py` field validators let `CAIRN_MAX_WORKERS` / `CAIRN_MAX_PROJECT_WORKERS` / `CAIRN_MAX_RUNNING_PROJECTS` override the YAML. Before each deploy, verify these are unset in the dispatcher's environment (docker-compose env / `.env` / launcher). This is the classic "changed the YAML, nothing happened" failure.
+- Validation `max_project_workers <= max_workers` (12 ≤ 13) passes.
+- `_decide_low_water(12) = max(3, (12+3)//4) = 3` — confirmed identical to cap 8. The low-yield "healthy" threshold (`created >= min(3, requested)`) is cap-invariant across 8/10/12, so cooldown escalation semantics don't shift.
+- `DECIDE_READY_BUFFER = 4` is a module constant in `loop.py`, not YAML — "keep 4" requires no action.
+- Thread math: pool = 13 threads; 12 executes + 1 decide fits exactly. `global_idle`/`free` hit 0 at full occupancy — used only for the `# Worker capacity` prompt header and execute admission; decide admission uses the separate `capacity` counter and is never starved by a full execute pool (verified in `_dispatch_single_project`).
+- `report_total = min(min(13, Σ execute max_running=12), project_limit)` = 12 at cap 12, 10 at cap 10 — header stays truthful.
+- `choose_worker`: 12 execute workers (priority 0–11, random tiebreak) + decide-1 — no change needed.
+- **Tests:** the request states tests assert `max_project_workers == 8` in `dispatch.yaml` plus snapshot anchors; sweep `cairn/tests/` for pins on `max_project_workers`, `max_steps`, and any dispatch.yaml golden snapshots and update them in the same commit (I could not enumerate the test files in this session — grep for `max_project_workers` and `max_steps: 8`).
+
+## Q4. Metrics — record baseline from live proj_021 at cap 8 BEFORE deploy 1
+
+SQLite (WAL, `datas/cairn/` DB). Windows: baseline = trailing 24h of proj_021 at cap 8; after = ≥12h at each cap.
+
+1. **Time-weighted execute utilization** (against the cap — this is the "did decide keep the pool fed" metric; if it *drops* after a raise, that's your max_steps/buffer signal):
+```sql
+SELECT SUM((julianday(MIN(finished_at,:end)) - julianday(MAX(started_at,:start))) * 86400.0)
+     / (:cap * (julianday(:end) - julianday(:start)) * 86400.0) AS util
+FROM executions
+WHERE kind='execute' AND started_at IS NOT NULL AND finished_at IS NOT NULL
+  AND started_at < :end AND finished_at > :start;
+```
+2. **Useful completions/min:** `COUNT(*)` of `steps WHERE to_fact_id IS NOT NULL AND concluded_at BETWEEN :start AND :end`, divided by window minutes. Gate: ≥1.15× baseline at 10, ≥1.3× at 12.
+3. **Execute failure rate:** `AVG(outcome='failed')` over concluded steps; plus `AVG(kind='execution_error')` over new facts. Gate: within +3pp / 1.5× baseline. **Rollback if failure rate doubles.**
+4. **Decide p90 latency and count/hr:** durations from `executions WHERE kind='decide'` (`(julianday(finished_at)-julianday(started_at))*86400`), p90 by ordering. Gate: p90 ≤ 600s.
+5. **Dedup drops:** log-grep `decide dedup dropped` — ratio of dropped/total proposals. Gate: <20%; rising trend = padding.
+6. **Graph-silence (starvation proxy):** max gap between consecutive `facts.created_at` for the project. Gate: < 900s (`STARVATION_NO_PROGRESS_SECS`).
+7. **Stale dispatch / lease churn:** log-grep `dispatch revalidation abandoned stale step` and `expired N stale execution lease(s)`. Gate: <1/hr sustained.
+8. **Evidence-review triggers:** currently *not distinguishable* — `decide_trigger` on the claim is only `'initial'/'graph'`, and review decides aren't logged as such. See Q5.
+
+## Q5. Code changes warranted — mostly no, plus one 3-line yes
+
+- **No** prompt change: `decide.md` uses the `{max_steps}` token and already frames capacity as a ceiling; the headroom clause is rendered per-dispatch in `prompting.build_decision_context`. Raising max_steps requires zero prompt edits.
+- **No** new config validation: `max_project_workers <= max_workers` already exists.
+- **Yes (strongly recommended, tiny):** one `LOG.info` in `_dispatch_single_project` at decide dispatch: reason (`drain|top_up|breakthrough|starvation|evidence_review` — all already computed), `requested`, `headroom`, `occupied`, `queued_ready`. Without it, Q4's evidence-review and refill metrics are guesswork, and the prior council's "raise BUFFER to 5 only after telemetry shows pruning works" gate can never be evaluated. Also update the `DECIDE_READY_BUFFER` comment in `loop.py` to record that decision.
+- **Mandatory:** test updates for the 8→10→12 and max_steps pins (Q3).
+- Optional cosmetic: warn in config validation when `max_project_workers` equals the execute-worker pool size (zero spare execute capacity) — nice-to-have, not required.
+
+## Q6. Underweighted risks
+
+1. **Target load is the big one.** The prompt's "Protect target health" clause is advisory and model-dependent; nothing mechanically caps concurrent load on one service. Watch execution_error/inconclusive share in the first 2h at each cap — that's your rollback canary.
+2. **Decide-1 is a single serial lane.** At 12 workers, fact arrival rises ~1.5×; evidence-review fires at most every 30s but each is a full high-thinking decide. Combined with a large `max_steps`, review latency and top-up latency compete on one worker. This is the main reason to reject 16.
+3. **Provider rate limits / cost:** 12 concurrent xhigh executes + more frequent decides; 429 storms show up as `execute failed ... backoff` log lines while throughput silently collapses. Track that log line too.
+4. **Host contention (local execution):** 12 concurrent pi worker processes on the host — RAM/CPU, not the 13-thread pool, is the ceiling.
+5. **SQLite write contention:** 12 concurrent fact commits; WAL + 30s busy_timeout should hold, but grep server logs for `database is locked`.
+6. **Step-quality dilution:** forcing ~12 distinct non-overlapping steps per round on an *easy* lab pushes the model toward speculative padding. Symptom: dedup ratio and inconclusive-fact share rise. The low-yield cooldown is your existing mitigator and its threshold is unchanged (Q3).
+7. **Multi-project starvation (future):** with `max_running_projects: 4` and per-project cap 12 = entire execute pool, the first project in iteration order can monopolize workers. Single project now — flag for whenever a second project runs concurrently.
+
+## Q7. Exact change set and deploy order
+
+**Deploy 1 (now):**
+1. `dispatch.yaml` and the live `dispatch.local.yaml`: `runtime.max_project_workers: 8 → 10`. Nothing else.
+2. Update test pins/snapshots asserting 8; run `pytest -q tests/` from `cairn/`.
+3. Add the decide-dispatch telemetry log line + BUFFER comment (Q5) — ride along, it's observability only.
+4. **Capture the cap-8 baseline SQL numbers from proj_021 first** (it's live — this is your only chance).
+5. Verify `CAIRN_MAX_PROJECT_WORKERS` unset in the deployment env; restart dispatcher.
+6. Expect restart churn: in-flight executes lose their claims until lease sweep; `_seen_fact_ids` resets → one baseline evidence-review decide fires shortly after startup (per design). Don't count the first ~30min in after-metrics.
+7. Time the restart at a shallow-queue moment if convenient; lease-expiry recovery makes any time safe but noisy.
+
+**Gate:** Q1 criteria, ≥12h / ≥150 completions.
+
+**Deploy 2 (after gate):**
+1. `max_project_workers: 10 → 12` and `tasks.decide.max_steps: 8 → 12` in both YAMLs.
+2. Update remaining test pins; pytest; verify env overrides unset; restart; confirm 12 concurrent executes and `report_total` 12 in the capacity header.
+3. Same observation window; record after-metrics against baseline.
+
+**Rollback triggers (either deploy, pre-committed):** execute failure rate > 2× baseline or >15% absolute; execution_error fact share > 1.5× baseline sustained 2h; decide p90 > 700s; graph-silence gap ≥ 900s; lab unresponsive; dedup drop ratio > 30%. Rollback = revert the YAML value + restart (config-only, minutes).

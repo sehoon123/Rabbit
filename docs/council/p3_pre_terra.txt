@@ -1,0 +1,90 @@
+## Recommendation
+
+Roll out **8 → 10 → 12**, with `tasks.decide.max_steps` raised to **16 at the 10-worker rollout**. Keep `DECIDE_READY_BUFFER=4` and `max_workers=13`.
+
+The intermediate step is worthwhile because peak concurrency of 8 establishes that the configured cap was reached; it does **not** establish that the target, planner, or useful throughput will tolerate 12. Raising both the cap and `max_steps` at 10 makes the first rollout representative, although it means their effects cannot be independently attributed.
+
+**I cannot inspect the repository or live telemetry in this session.** File names below follow the request; schema, exact test paths, scheduler gates, and existing log fields need verification before deployment.
+
+## Q1–Q2. Sequencing and `max_steps`
+
+At cap 12, an empty project has headroom 16. With `max_steps=8`, an initial decide can propose at most eight steps. If all eight are claimed and still running:
+
+- Occupied = 8, queued = 0, so headroom = 8.
+- Top-up is eligible on queue depth and headroom, but normally waits for the **60-second post-decide cooldown**, unless a configured bypass applies.
+- A subsequent decide can propose up to eight more: four could fill execution slots and four could remain queued, assuming all are valid and accepted.
+
+If executions finish during that wait, idle capacity can be larger. Evidence review is not a guaranteed remedy: its stated trigger requires a dispatchable queued step. Model output, deduplication, dependencies, and dispatch revalidation can also reduce the accepted batch.
+
+With `max_steps=16`, the initial batch can fill 12 slots and retain the intended four-step buffer. At cap 10, the equivalent initial headroom is 14. This is a **maximum**, not a promise the model will produce enough good work.
+
+The tradeoff is potentially more decide tokens, latency, and proposals that become obsolete. Evidence review and dispatch revalidation reduce that risk but do not eliminate it—particularly for steps dispatched before review. Measure it; do not increase the buffer simultaneously.
+
+### Gate at 10
+
+Use the preceding cap-8 period as a baseline. At 10, observe **60–120 minutes with at least 100 terminal executions**, if the project remains active that long. Aim for at least 20 decide completions before interpreting p90; smaller samples are descriptive only. These are operational gates, not statistical guarantees.
+
+Proceed to 12 only if:
+
+1. Target health remains acceptable and execution failures/timeouts do not materially rise.
+2. Useful throughput is not down more than **15%** versus a comparable baseline, and there is evidence that extra capacity is useful.
+3. Decide latency or review backlog is not steadily growing; no scheduling/worker-selection anomalies appear.
+4. There is meaningful demand for the capacity—for example, sustained high occupancy or runnable work waiting for execution slots. Low occupancy should trigger investigation, not an automatic increase.
+
+If the project completes before the gate, **do not generate artificial lab load merely to pass it**; wait for another representative project.
+
+## Q3. Configuration and scheduler checks
+
+Before touching the live dispatcher, verify these against the implementation and tests:
+
+- There are exactly **12 eligible execute workers** plus the separate decide worker; `choose_worker` cannot assign an execute task to `decide-1` or strand a free execute worker.
+- A decide can actually start when 12 executes are running. In particular, for the cited expression `global_idle = max_workers − len(futures) − reserved`, `reserved=1` would make `global_idle=0`; whether that blocks decide depends on the surrounding branch. Test this rather than assuming the 13th slot is sufficient.
+- Project quota, global capacity, and `max_running_projects=4` interact as intended. Twelve execute workers are shared globally; a single project at 12 may leave other projects waiting. Verify fairness and decide scheduling if multiple projects become active.
+- Headroom and `max_steps` are enforced where proposals are accepted, not solely described in the prompt. Confirm what counts as `queued` versus `queued_ready`, including blocked/dependent steps.
+- Find and update assertions, fixtures, and snapshots that encode `max_project_workers=8` or `max_steps=8`. Add or run a scheduler test for **12 executes active plus a decide eligible**.
+
+## Q4. Metrics and rollback signals
+
+Record the same metrics for cap 8, 10, and 12, with deploy/restart times marked. Exclude dispatcher downtime from rate denominators, but record downtime separately. Compare similar workload periods; a single easy project can change character over time.
+
+| Metric | Calculation / signal |
+|---|---|
+| Execute utilization | Integrate `occupied_execute × seconds / (project_limit × seconds)` over each constant-occupancy interval. Also record average occupied workers and ready-work waiting time: a lower percentage at a larger cap can still mean more work completed. |
+| Useful throughput | Distinct terminal **useful** completions per active minute. Use a documented outcome classification or sample results; a successful process exit or non-error fact alone is not necessarily useful. |
+| Decide | Completions/minute, p50/p90 start-to-completion latency, and trigger-to-start delay, grouped by trigger reason where available. |
+| Proposal quality | Proposed, accepted, dedup-dropped, revalidation-rejected, and dispatched counts. Use `dedup drops / proposals` only if both counts are logged consistently. |
+| Evidence review | Trigger and completion counts; queued steps reviewed and abandoned **because of that review**, if the reason is recorded. Also measure trigger-to-start delay. |
+| Execution reliability | Execution errors and timeouts / terminal executions, separately, plus worker crashes and retries. |
+| Target health | Existing target-response latency and timeout/error rate, or a lightweight authorized health check with an expected response. Record p95 and request counts. |
+| Staleness proxy | For each dispatch, whether a new relevant fact arrived after its last known review and before claim, if revisions/timestamps are available. Report this as a proxy, not proof the step was stale. Revalidation drops and queue age are useful separate signals. |
+
+For example, from an event stream seeded with occupancy at the start of a window, the utilization calculation is:
+
+```text
+sum(occupied_i * interval_seconds_i) / sum(limit_i * interval_seconds_i)
+```
+
+Use intervals bounded by every occupancy or limit change and the window endpoints. Actual SQL depends on the repository’s DB schema and database dialect; do not assume the desired review or dedup fields already exist.
+
+**Pause or roll back** for sustained target-health degradation—for example, target p95 over twice baseline for five minutes with adequate samples—or execution error/timeout rates reaching 10% or rising by roughly five percentage points with at least 30 terminal executions. Treat these as conservative operational alarms, not proofs of causality. Also roll back for runaway decide backlog, dispatch anomalies, or a sustained useful-throughput regression. Investigate immediately for a target that becomes unresponsive, regardless of sample size.
+
+## Q5–Q7. Changes, risks, and deploy order
+
+**Change set**
+
+1. In the mounted `dispatch.local.yaml`, set:
+   - `max_project_workers: 10`
+   - `tasks.decide.max_steps: 16`
+2. Make the corresponding tracked-template changes in `dispatch.yaml`; update affected test fixtures/snapshots.
+3. Keep `max_workers: 13` and `DECIDE_READY_BUFFER: 4`.
+4. After the gate, change `max_project_workers: 10 → 12` in both configurations and their applicable tests.
+
+Do not add speculative scheduler, prompt, or buffer changes to this rollout. If the decisive telemetry or the full-capacity decide test is absent, add the **minimum necessary instrumentation/test in a separate change** before relying on that gate. A validation comparing project capacity only to `max_workers` would be insufficient by itself: the decide worker is not an execute worker.
+
+**Deploy safely**
+
+1. Verify restart behavior for in-flight tasks—drain or use documented reconciliation so a restart does not duplicate execution. Capture the cap-8 baseline and back up the mounted configuration.
+2. Run configuration and scheduler tests, including the full-capacity decide case. Deploy cap 10 plus `max_steps=16`; confirm the loaded values after restart.
+3. Observe against the gate above. If it passes, deploy cap 12 and repeat the same observation. Revert the cap, and if necessary `max_steps`, on a rollback signal.
+
+The principal risks are **target saturation**, more obsolete queued work from larger batches, and decide contention as fact arrival increases. Evidence review has a 30-second completion-based minimum interval under the stated trigger, but other decide triggers can still add load; watch actual decide frequency and queueing rather than assuming review alone bounds total decide traffic.

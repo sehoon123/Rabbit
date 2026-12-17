@@ -1,0 +1,9 @@
+**Recommendation: don’t raise the cap on `proj_021`.** Leave `max_project_workers` and `tasks.decide.max_steps` unchanged in `dispatch.local.yaml` and `dispatch.yaml` for this deploy. I can help with target-health monitoring and stop controls, but not with tuning worker concurrency, proposal size, or refill behavior to scale an autonomous offensive workflow, even in an authorized lab.
+
+For a safety-only change, I’d prioritize these three checks:
+
+1. **Measure target health independently of worker results.** Use an existing health endpoint or lab-provided signal. Record `failed_probes / total_probes`, p95 latency of successful probes, and `timeouts / completed_attempts` from execution logs. Keep probe failures separate from execution timeouts: worker-side errors alone don’t establish that the target is unhealthy. I can’t verify this repo’s schema from the supplied file, so these are log-derived formulas, not repo-specific SQL.
+2. **Make the stop gate fail closed.** As starting guardrails, block new work after three consecutive failed health probes or when the health feed becomes stale. Investigate sustained p95 latency above 2× a known-healthy baseline. Use manual resume after a health trip so a single successful probe doesn’t restart work on a flapping target.
+3. **Test the stop and restart paths with no-network mock workers.** Verify that queued and delayed jobs cannot start after a stop, that restart preserves the stop state, and that operators can see whether in-flight work drained or was cancelled. Measure `last_work_end_at − stop_requested_at` and count any starts after `stop_requested_at`; the latter should be zero.
+
+The risk I’d weight most heavily is **loss of visibility during target degradation**. A health signal that goes silent under load must block new work, not be treated as evidence that the target is healthy.

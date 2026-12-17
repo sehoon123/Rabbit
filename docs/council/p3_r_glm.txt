@@ -1,0 +1,12 @@
+Verdict: PASS.
+
+All pass-1 nits are either applied (telemetry placement/naming with `queued_dispatchable=` and `max_steps=`, completion log in `_reap`, docstring fix) or consciously deferred per reviewer recommendation (prompt Output-Format vs headroom mismatch — correctly assessed as non-blocking since headroom is advisory and server-side admission is authoritative). Deferring that to a later deploy alongside the cap-12 change is the right sequencing.
+
+Test results (317 passed, 6 pre-existing env failures) are consistent with baseline. Config left unchanged is appropriate for this pass.
+
+Two advisory (non-blocking) notes for the deploy:
+
+1. When verifying telemetry during the cap-8 baseline capture, confirm the completion log actually emits a numeric `created_steps` — if the stats dict key is absent in any path it will log `created=None`, which is tolerable but worth eyeballing once live.
+2. Since the dispatch log now fires after submit, a claimed-but-failed submit becomes silent in telemetry. If submit failures are already logged elsewhere (exception path), no action needed; just confirm during baseline observation.
+
+Proceed with the deploy plan as stated: push, rebuild, graceful restart with proj_021 live, verify loaded config and both telemetry lines, capture cap-8 baseline before gate and deploy 2 (cap 12).

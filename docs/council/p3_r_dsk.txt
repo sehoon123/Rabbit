@@ -1,0 +1,11 @@
+VERDICT: PASS-WITH-NITS
+
+Rationale: All four pass-1 nits are addressed or explicitly deferred with sound reasoning. Telemetry now logs only after successful submit (correct ordering — no "dispatched" log for failed admissions), includes `queued_dispatchable` and `max_steps`, and completion logging in `_reap` gives the requested-vs-created observability needed to validate the gate. Docstring correction is accurate. No blocking issues.
+
+Nits (non-blocking, carried forward):
+1. Deferred: prompt Output-Format says "New Steps (up to `{max_steps}`)" while effective headroom can be lower (first divergence at cap 10, max_steps 16, headroom 14). Server-side admission remains authoritative, so no correctness risk; track for a later deploy.
+2. Minor: `created_steps = stats.get("created_steps")` — confirm `_record_decide_completion` returns/populates a dict keyed exactly `created_steps`; otherwise the log silently prints `None`. Worth a one-line assertion or default `0` for clearer telemetry.
+
+Deploy plan is acceptable: graceful stop → lease expiry/reclaim → capture cap-8 baseline before restart → verify effective config and emitted telemetry → observe gate before deploying cap 12. Recommend confirming the `created_steps` key name during the post-restart log check.
+
+Note: verdict based on the described change set; I have not re-read `loop.py` in this pass.

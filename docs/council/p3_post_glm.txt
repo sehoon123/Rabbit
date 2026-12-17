@@ -1,0 +1,45 @@
+I verified the diff against the actual sources: `Rabbit/dispatch.yaml`, `cairn/src/cairn/dispatcher/scheduler/loop.py`, `cairn/src/cairn/dispatcher/config.py`, `cairn/src/cairn/dispatcher/tasks/decide.py`, `cairn/src/cairn/dispatcher/prompting.py`, and `prompts/default/decide.md`. Findings below.
+
+## Q1 — Correct and safe?
+
+**No blocking gap found.** Verified:
+
+- `dispatch.yaml`: `max_project_workers: 10`, `max_steps: 16`, `max_workers: 13`, `max_running_projects: 4` — matches the diff. Cross-check: 12 execute workers × `max_running: 1` + decide-1 = 13 = `max_workers`; `global_total = min(13, 12) = 12` > project cap 10, so the project limit is the binding constraint as intended. Config validation (`max_project_workers ≤ max_workers`) passes.
+- Env-override hazard: `config.py` field validators let `CAIRN_MAX_PROJECT_WORKERS` silently override YAML — you checked the container env, which is the right check. Residual risk: if compose/systemd injects env at restart that differs from where you checked, re-verify inside the restarted container (your post-restart config confirmation covers this — make it a hard gate).
+- Test pins: the only other `8` I found is the dead `getattr(..., "max_steps", 8)` fallback in `loop.py` (unreachable — `DecideTaskConfig.max_steps` always exists). `validate_decide_payload` uses `config.tasks.decide.max_steps` (=16), consistent with the prompt. No stale pin.
+- Log line: values are all ints/ids, no secrets, placed after successful `claim_decide`. Correct.
+
+## Q2 — Telemetry sufficient?
+
+Mostly yes: trigger attribution (incl. `evidence_review` vs `top_up`, multi-reason preserved), `requested`/`headroom`/`occupied`/`queued` cover the dispatch side. Two gaps:
+
+1. **No completion-side `created_steps` log.** `commit_stats["created_steps"]` is collected in `decide.py` and consumed by `_record_decide_completion` for the streak/cooldown, but never logged. Without it, gate yield (created/requested) requires DB joins. One-line fix in the `_reap` success path (both `requested` and `stats` are in hand there): log `decide completed project=%s requested=%d created=%d`.
+2. Minor: consider adding `max_steps` to the dispatch line — with `requested = min(headroom, max_steps)` you can't recover which was binding, which matters when comparing deploy 1 (headroom-binding) vs deploy 2.
+
+Also note for gate analysis: the first post-restart decide for proj_021 will be `evidence_review`-tagged by startup conservatism — exclude it from steady-state attribution.
+
+## Q3 — Confirmed expected
+
+Headroom = 10 + 4 − 0 − 0 = **14**; `requested = min(14, 16) = 14`; execute dispatch admits up to `occupied ≥ project_limit` = 10 running, 4 queued. Math checks out.
+
+One wording mismatch: the `# Worker capacity` header correctly says "proposal headroom: 14 (propose up to this many…)", but the Output Format section says "New Steps (up to `{max_steps}`)" → renders **16**. And the hard validator (`validate_decide_payload`, max_steps=16) does not enforce headroom, so a 15–16-step batch would validate and overfill the queue past 10+4. Harmless (queue absorbs it, dedupe prunes, headroom is advisory by design), but this is the first time headroom < max_steps, so the two ceilings diverge in the prompt. Consider rendering the effective ceiling `min(headroom, max_steps)` in a later deploy. Not blocking.
+
+## Q4 — Restart preconditions
+
+1. Capture cap-8 baseline DB metrics **before** restart (in-memory scheduler state is lost; you planned this — sequence it first).
+2. Prefer graceful stop (SIGTERM) so `close()` cancels tasks and `run_decide_task`'s `finally` releases the decide claim. On SIGKILL, the new instance's `_sweep_expired_leases` runs before `_dispatch` each tick, so stale claims are freed — but you wait on lease TTL.
+3. `dispatch.local.yaml` is gitignored — if the image rebuild bakes it from a CI checkout, the new values may be missing/stale. Your post-restart "confirm effective loaded config" catches this; treat it as blocking-before-walk-away.
+4. Expect: cooldowns/streaks reset → an early decide, plus one `evidence_review` baseline decide for proj_021 when backlog becomes dispatchable. Budget for both.
+5. Ensure the old dispatcher is fully stopped before the new one starts (claims are exclusive, so worst case is contention, not duplication — but avoid the overlap window).
+
+## Q5 — Verdict
+
+**PASS-WITH-NITS:**
+
+1. Add a decide-completion log line with `requested`/`created_steps` (gate yield otherwise needs DB joins).
+2. Prompt ceiling mismatch: Output Format shows 16 while header headroom is 14; validator enforces 16 only. Defer to a later deploy.
+3. `decide dispatched` log fires before `executor.submit`; if submit throws, the claim is released but the log already claimed dispatch. Move the log after successful submit.
+4. `_decide_low_water` docstring says "(3 at caps 8 and 12)" — it's also 3 at cap 10; update the comment.
+5. Deploy-time: verify effective config inside the restarted container (gitignored local yaml + env-injection drift).
+
+None of these block deploy 1; items 1 and 3 are one-line changes you could fold in before the rebuild, items 2 and 4 can ride with deploy 2.

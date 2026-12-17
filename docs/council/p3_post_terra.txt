@@ -1,0 +1,22 @@
+## Verdict: **PASS-WITH-NITS, conditional**
+
+I can’t inspect the diff or runtime from the supplied description, so this is not an independent verification. Don’t restart the live dispatcher until the lease and startup checks in Q4 are satisfied.
+
+**Q1.** The described changes are internally consistent. Before deployment, verify the effective config in the **new dispatcher process**, including environment and command-line overrides, and confirm the six failures match the baseline. Rollback of the *whole deploy* should restore both YAML values, not just the cap.
+
+**Q2.** The line is useful for demand attribution, but not sufficient by itself to prove the evidence-review/pruning gate. The reasons can overlap and represent evaluated conditions, not necessarily a single causal trigger. I’d:
+
+- Rename `queued` to `queued_dispatchable`.
+- Call this a *claim* log, or log successful submission separately: it occurs before submit.
+- Ensure decisions can be correlated with completion and before/after queued-step IDs or pruning outcomes, using existing logs/DB if available.
+
+Also verify all logged counts come from the snapshot used for `requested`.
+
+**Q3.** Yes, assuming the stated headroom formula: empty occupancy gives headroom 14, so requested is `min(14, 16) = 14`; admission can then fill 10 execution slots with up to four queued. Actual proposals may be fewer. The prompt wording is consistent if it renders the numeric headroom and 16 correctly.
+
+**Q4.** Before restarting `proj_021`:
+
+- Capture the cap-8 baseline first.
+- Confirm old in-flight work cannot overlap unsafely with reclaimed work—drain it, or verify fencing/idempotency for side effects, not just lease expiry.
+- Verify startup evidence review completes and stale queued work is handled **before** that work can dispatch.
+- Confirm only the intended dispatcher is active and the effective deployed config is 10/16. Verify the global worker/decide reservation still works as assumed.

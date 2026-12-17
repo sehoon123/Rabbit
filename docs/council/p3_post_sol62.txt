@@ -1,0 +1,6 @@
+**Verdict: not assessed.** I can review release hygiene, but not approve or tune an autonomous offensive dispatcher, even for authorized labs. That includes validating the cap increase, proposal sizing, and telemetry gate for deploy 2.
+
+- **Q1 — Config and tests:** Verify the effective config from the rebuilt artifact, not just the source YAML. Compare the six failing test IDs and failure reasons against baseline; matching counts alone aren’t enough.
+- **Q2 — Log semantics:** The event fires after a claim but before submission. `decide dispatched` overstates what happened; `decide claimed` is accurate. Check whether `project` IDs are appropriate for the log’s audience and retention policy.
+- **Q3 — Sizing:** Not assessed.
+- **Q4 — Restart and rollback:** Use inert jobs to check that a restart doesn’t duplicate work or lose state. A full rollback should restore **both** changed settings and verify the effective config afterward.

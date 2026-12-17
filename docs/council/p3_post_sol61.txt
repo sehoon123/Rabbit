@@ -1,0 +1,20 @@
+**Verdict: PASS-WITH-NITS**, based on the supplied diff/results—not independent source inspection. No blocking defect is apparent.
+
+**Q1 — Correctness/safety.** The staged cap increase, unchanged worker budget/buffer, and increased decision allowance are consistent. The described test/config checks support deploy 1. The log exposes operational counts and a project identifier, not evidence or credentials; no obvious sensitive-content leak.
+
+**Q2 — Telemetry.** Good for dispatch-time context, **not sufficient alone to establish stale-queue pruning or the full deploy-2 gate**:
+- Keep multiple reasons; interpret them as satisfied predicates, not exclusive causal attribution. Ensure they match the actual dispatch predicates.
+- Prefer `queued_dispatchable` over `queued`.
+- Verify `requested` and logged `headroom` describe the same snapshot. If demand calculation precedes reservation, distinguish request-time from claim-time headroom.
+- Correlate with existing logs/DB for decision completion, accepted proposals, stale steps pruned, queue age, and execution utilization. A dispatch log cannot establish those outcomes.
+
+**Q3 — Expected behavior.** Yes: with headroom 14, `min(14, 16) = 14`. If 14 valid proposals are accepted, the intended project-level steady state is up to 10 executing plus 4 queued. Global capacity and other projects can leave more queued temporarily. Rendering headroom **14** and maximum **16** is consistent with “the smaller of”; explicitly rendering “request up to 14 steps” would merely improve clarity. Existing server-side admission limits must remain authoritative, not the prompt.
+
+**Q4 — Before restarting `proj_021`.**
+- Capture the cap-8 baseline with a timestamp and relevant config/version.
+- Follow the established lease-recovery procedure: verify old execution cannot continue alongside reclaimed work. Dispatcher restart alone does not establish that safety.
+- Confirm the startup evidence-review decision occurs as intended without duplicate claims or stale queued work bypassing review.
+- After restart, verify the **running process’s** effective configuration and new log—not just YAML parsing.
+- Ensure rollback changes the actual configuration source; rebuild if it is image-baked. Distinguish cap-only rollback from reverting `max_steps` too.
+
+**Q5 — PASS-WITH-NITS.** Main nits: clarify telemetry snapshot/queue semantics and supplement it with pruning/outcome measurements before judging deploy 2. Unverified safe lease recovery would be an operational blocker; nothing supplied demonstrates that it is broken.

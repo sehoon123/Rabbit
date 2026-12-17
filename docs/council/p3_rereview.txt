@@ -1,0 +1,14 @@
+Phase 3 post-implementation re-review (pass 2). Autonomous multi-agent security assessment (authorized HTB-style labs). Pass-1: sol61 PASS-WITH-NITS, terra PASS-WITH-NITS, glm PASS-WITH-NITS, sol62 not assessed, dsk malformed (tool-call markup). Nits applied in loop.py:
+
+1. Dispatch telemetry log moved to AFTER successful submit (was after claim_decide, before submit); renamed `queued=` → `queued_dispatchable=` and added `max_steps=`:
+   `LOG.info("decide dispatched project=%s trigger=%s requested=%d headroom=%d occupied=%d queued_dispatchable=%d max_steps=%d", ...)` after `self._pending_decide_rev[summary.id] = snapshot_rev`.
+2. Added completion log in `_reap` success path (after `_record_decide_completion`):
+   `LOG.info("decide completed project=%s requested=%s created=%s", pid, requested, created_steps)` where created_steps = stats.get("created_steps").
+3. `_decide_low_water` docstring now "(3 at caps 8, 10 and 12)".
+4. Deferred as recommended: prompt Output-Format "New Steps (up to `{max_steps}`)" vs headroom 14 mismatch (headroom<max_steps first occurs at cap 10 with max_steps 16); glm suggested a later deploy. Note: no blocking; headroom is advisory and server-side admission limits remain authoritative.
+
+Not changed: config values (dispatch.yaml + dispatch.local.yaml: max_project_workers 10, max_steps 16, max_workers 13, buffer 4), test assertion. Suite 317 passed / 6 pre-existing env failures.
+
+Deploy plan after verdict: push, rebuild image, restart dispatcher with proj_021 live (graceful stop via compose; leases expire & reclaim; capture cap-8 baseline first); verify effective loaded config and telemetry lines; then observe gate before deploy 2 (cap 12).
+
+Answer in plain text ONLY (do not emit tool-call markup). Verdict request: PASS / PASS-WITH-NITS (list) / FAIL (blocking only). Brief.

@@ -1,0 +1,27 @@
+# Phase 3 PRE-IMPLEMENTATION council — raise project execute concurrency (8 → 10 → 12)
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). Prior phases shipped & live:
+- Phase 1: 12 execute-only workers + 1 dedicated decide-only worker (`decide-1`), `max_workers: 13`, `max_project_workers: 8`, decide does not consume the execute project quota.
+- Phase 2: V1 level-triggered refill (top-up when `queued_ready < LOW_WATER(3)` and `proposal_headroom = max(0, project_limit + DECIDE_READY_BUFFER(4) − occupied − queued) > 0`; post-completion cooldown 60s healthy → 120/240/480/900 low-yield; breakthrough/starvation bypass; commit dedup; dispatch-time revalidation with `if_unclaimed` guard).
+- Phase 2.5: evidence-review trigger (O1) — new non-execution_error facts bump `_evidence_rev`; if a dispatchable queued step exists and `evidence_rev > reviewed_rev` and ≥30s since last decide completion → evidence-review decide (bypasses yield cooldown, not failure backoff, fires at headroom 0 as review-only). Startup conservatism marks baseline rev 1 unreviewed until a decide consumes it. Prompt v2 has queued-step review clause.
+
+## Proposed Phase 3
+
+CONFIG ONLY (no scheduler code changes expected):
+- `max_project_workers`: 8 → 10 (first deploy) → observe → 12 (second deploy). `max_workers` stays 13 (12 execute workers + decide-1), so cap 12 uses all execute workers.
+- `DECIDE_READY_BUFFER`: KEEP 4 (per prior council: raise BUFFER to 5 only after telemetry shows evidence-review prunes effectively). Note: at cap 12, `_decide_low_water(12)=max(3,ceil(12/4))=3` (same).
+- `tasks.decide.max_steps`: currently 8. With cap 12 + buffer 4, headroom at empty project = 16, so a single decide cannot fill more than 8 — top-up (queue<3) after the first batch would take time (cooldown 60s) to fill the remaining capacity. Candidate: raise max_steps 8 → 16. Or leave 8?
+
+Questions:
+
+Q1. Sequencing: is 8→10→12 in two deploys worthwhile, or is going straight to 12 acceptable given the pool already has 12 execute workers and the prior evidence (peak concurrency was hard-capped at 8 — cap was the only limit)? What gate would you apply at 10 before 12 (time window, sample size, which metric)?
+Q2. `max_steps`: raise to 16 now, or keep 8 (with top-up filling capacity across rounds)? Consider: headroom formula at cap 12 empty = 16; prompt says "up to the smaller of proposal headroom and {max_steps}". With max_steps 8, initial decide proposes ≤8; when those are claimed occupied=8, queue=0 → top_up true after cooldown; when queue... what's the actual fill behaviour? Does max_steps 16 risk overshoot/wasted proposals or higher decide latency/token cost?
+Q3. Configuration sanity at cap 12: `headroom = 12+4−occupied−queued`, LOW_WATER 3, `max_workers 13` (12 execute workers + decide-1), `max_running_projects 4`. Any hidden constraint (e.g. `global_idle = max_workers − len(futures) − reserved`; with 12 executes running global_idle = 1 → decide can still run on decide-1; worker count 12 execute workers exactly at cap; `choose_worker`; tests that assert max_project_workers==8 in dispatch.yaml; snapshot anchors in tests).
+Q4. What baseline/after metrics should be recorded around each raise (from DB/logs, feasible in this repo): time-weighted execute utilization (occupied/limit), useful completions/min, decide p90 latency/count, dedup drops, evidence-review trigger count & queued-step abandons, execute failure/timeout rate, target health (lab responds), stale-dispatch estimate? Give concrete SQL/log-derived formulas if possible and rough go/no-go thresholds.
+Q5. Any code/prompt changes warranted for Phase 3 itself (e.g. tapping into config validation `max_project_workers <= max_workers`, telemetry logs for evidence review, BUFFER comments), or strictly config + test-template updates?
+Q6. Risks we may be underweighting (target load from 12 concurrent workers on one lab box; per-target health; decide load spikes; evidence review floods at higher fact arrival rate).
+Q7. Recommendation: exact change set (files/values) and deploy order.
+
+Live context: single active project (proj_021, easy lab) is running now at cap 8 (8 executes); proj_020 completed on Phase 2. Dispatcher will pick up config after restart (dispatch.local.yaml mounted; template dispatch.yaml tracked and asserted in tests).
+
+Answer in English, concrete and decisive.

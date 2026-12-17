@@ -1,0 +1,33 @@
+# Phase 3 POST-IMPLEMENTATION council (deploy 1 of 2: cap 8→10, max_steps 8→16, dispatch telemetry)
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). Following your pre-council advice (8→10→12 in two deploys; keep DECIDE_READY_BUFFER=4; keep max_workers=13 (12 execute + decide-1); raise max_steps 8→16 at first deploy — majority; add one decide-dispatch telemetry log line + comment).
+
+## Changes in this deploy-1 diff
+
+1. `dispatch.yaml` (tracked template) + `dispatch.local.yaml` (live, gitignored):
+   - `runtime.max_project_workers`: 8 → **10** (max_workers stays 13; max_running_projects stays 4)
+   - `tasks.decide.max_steps`: 8 → **16**
+2. `cairn/src/cairn/dispatcher/scheduler/loop.py`:
+   - `DECIDE_READY_BUFFER` comment added: "Kept at 4 for the Phase 3 cap raise (8→10→12); bump to 5 only after evidence-review telemetry shows stale queued steps are pruned."
+   - Builds `reasons` list at demand evaluation: drain / top_up / breakthrough / starving / evidence_review
+   - After claim_decide succeeds (before submit):
+     ```python
+     LOG.info(
+         "decide dispatched project=%s trigger=%s requested=%d headroom=%d occupied=%d queued=%d",
+         summary.id, ",".join(reasons) or "-", requested,
+         reserved_snap.proposal_headroom, reserved_snap.occupied, len(dispatchable),
+     )
+     ```
+3. Test: `test_default_dispatch_templates_use_65536_max_tokens_and_decide_high` assertions updated to `max_project_workers == 10` and `max_steps == 16`.
+4. Verification: container test suite 317 passed, 6 failed = same 6 pre-existing environmental failures (baseline). Dispatcher env check: no CAIRN_MAX_WORKERS / CAIRN_MAX_PROJECT_WORKERS / CAIRN_MAX_RUNNING_PROJECTS overrides in the container env (only composed YAML applies). Config loads as expected.
+5. Deploy plan (after your verdict): push, rebuild image, restart dispatcher; confirm effective loaded config (max_project_workers 10, max_steps 16) & new log line; capture cap-8 baseline metrics from DB first (proj_021 currently active at cap 8; proj_020 completed). Then observe for the pre-committed gate before deploy 2 (cap 12). Rollback = revert YAML value + restart.
+
+## Questions
+
+Q1. Is this change set correct and safe for deploy 1? Any blocking gap (e.g. missing validation, env-override hazard, test pin elsewhere, log line wrong/leaky)?
+Q2. The telemetry log line: is it sufficient to evaluate the gate (trigger attribution incl. evidence_review vs top_up; requested/headroom/occupied/queued)? Any field missing or should be renamed? Note: `requested` is `min(proposal_headroom, max_steps)`; `occupied` is union count; `queued` is len(dispatchable) (dispatchable queued). `trigger` is comma-joined reasons possibly multiple.
+Q3. max_steps 16 + cap 10 (headroom 14 at empty): initial decide can propose up to 14 (headroom-limited) then dispatch fills 10 + 4 queued. Confirm expected; any issue with prompt wording "up to the smaller of proposal headroom and {max_steps}" showing "14" via headroom and max_steps 16? (prompt renders headroom number and `{max_steps}` token).
+Q4. Any remaining precondition to check before restarting the dispatcher with proj_021 live (restart causes lease expiry & re-claim; startup conservatism forces one evidence-review baseline decide when backlog becomes dispatchable)?
+Q5. Verdict: PASS / PASS-WITH-NITS (list) / FAIL (blocking only).
+
+Answer in English, brief.

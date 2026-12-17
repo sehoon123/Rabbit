@@ -1,0 +1,1 @@
+Telemetry-only verdict: PASS based on the summary. The dispatch log now follows successful submission, and the completion log distinguishes requested steps from created steps. I didn’t inspect the diff or rerun the tests. This is not a deployment sign-off for the autonomous lab workflow.

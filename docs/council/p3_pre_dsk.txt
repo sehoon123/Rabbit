@@ -1,0 +1,173 @@
+## Bottom line
+
+Proceed in **two increments**: first `max_project_workers: 10` with `tasks.decide.max_steps: 16`, then `12` after a defined cap-10 gate. Keep `max_workers: 13`, `max_running_projects: 4`, and `DECIDE_READY_BUFFER: 4`. No scheduler/refill/prompt logic changes. Add only config validation, structured telemetry if missing, and test/snapshot updates.
+
+Going straight to 12 is technically feasible because the pool already has 12 execute workers, but it is **not the best first deploy**: prior evidence proves scheduler capacity, not that one lab box, the evidence-review loop, and the zero-slack worker layout tolerate 12. The cap-10 soak is cheap.
+
+---
+
+## Q1. Sequencing and gate at 10
+
+**Recommendation: 8 → 10 → 12, two deploys.**
+
+Straight to 12 is acceptable only if you need speed, the lab is known robust, and you accept immediate rollback without attributing any failure between concurrency and the larger decide batch. I would not make that the default.
+
+At cap 10, before going to 12, require:
+
+- **Duration/saturation:** at least **30 minutes with execute occupancy ≥ 9/10** while runnable work exists; time-weighted active-window utilization `occupied/limit ≥ 0.90` is the target.
+- **Sample size:** at least **50 successful execute completions**, **10 decide completions**, **3 top-up/refill cycles**, and **at least 1 evidence-review trigger** if `evidence_rev` advanced with a dispatchable queued step.
+- **Safety gate:** no Q4 blocker: execute failure+timeout rate not above baseline + 2pp or 1.5× baseline; decide p90 not above 2× baseline and no new decide timeouts; dedup/stale rejections ≤ 10% of proposals and ≤ baseline + 5pp; evidence-review lag p90 ≤ 120s; queued-step abandon ≤ 5% and ≤ baseline + 2pp; target remains responsive with no clustered transport failures.
+- **Progress gate:** useful completions/min not below 95% of cap-8 baseline, and useful completions per occupied-worker-hour not down more than 10%.
+
+If proj_021 finishes before the gate is met, **do not treat a tiny sample as a pass**; hold at 10 until another active project provides a real saturated window.
+
+---
+
+## Q2. `max_steps`: raise 8 → 16
+
+**Recommendation: raise `tasks.decide.max_steps` to 16.** At cap 12 it is the right ceiling: `headroom = 12 + 4 = 16`, so 16 proposals exactly fills 12 executing slots + 4 queued buffer slots.
+
+With `max_steps = 8` at cap 12, cold-start fill behavior is:
+
+1. Empty project: first decide proposes at most 8.
+2. Dispatcher claims up to 8; `occupied=8, queued=0`.
+3. Top-up condition is already true (`queued_ready=0 < 3`, `headroom=8 > 0`), but it is gated by the post-decide cooldown: **60s healthy**, 120/240/480/900s low-yield.
+4. Only after that cooldown can a second decide add the remaining 4 executing slots and queue buffer. Evidence-review decides can consume decide-1 time and delay that further.
+
+So at cap 12, `max_steps=8` leaves up to **4 execute slots idle for at least the cooldown interval**—4 worker-minutes per cold start/warm refill—plus more under low-yield cooldown. At cap 10 it leaves 2 slots idle for the same interval.
+
+With `max_steps=16`:
+
+- cap 12 empty: `headroom=16` → proposes up to 16 → 12 execute + 4 queued;
+- cap 10 empty: `headroom=14` → proposes up to 14 → 10 execute + 4 queued;
+- cap 8 later: `headroom=12` → capped at 12 → 8 execute + 4 queued.
+
+**Overshoot risk:** no execution overshoot. Headroom counts total queued, the dispatcher enforces the project cap, and dispatch-time revalidation/`if_unclaimed` prevents duplicate claims. Proposal overshoot is limited to the intended 4-slot buffer. If facts change, some of those 4 queued proposals may be pruned—acceptable under the buffer design.
+
+**Cost/latency risk:** proposal count at a cold start rises from 8 to up to 16, so decide p90 latency and token cost per decide will rise, roughly linearly or worse. Total cost per filled slot should fall because fewer cooldown-separated rounds are needed, but a long decide can delay evidence-review work. Monitor decide p90 and **latency per proposed step**. If decide p90 exceeds 2× baseline or decide timeouts appear, revert to 8 while keeping cap 10/12; alternatively consider 12 as a middle value, but 16 is the clean match for cap 12 + buffer 4.
+
+No prompt semantic change is needed if `max_steps` is interpolated from config and the prompt already says “up to the smaller of proposal headroom and `max_steps`”.
+
+---
+
+## Q3. Configuration sanity and hidden constraints at cap 12
+
+Values check out arithmetically:
+
+- `LOW_WATER(10) = max(3, ceil(10/4)=3) = 3`
+- `LOW_WATER(12) = max(3, ceil(12/4)=3) = 3`
+- Empty cap-12 headroom: `12 + 4 = 16`
+- Full cap-12 state: `occupied=12, queued=4` → headroom `= 0`
+
+Hidden constraints to verify/address:
+
+1. **`global_idle = 1` at 12 running executes is the decide worker, not an execute worker.** With 12 executes and decide not running, `global_idle=13−12=1`; that slot is `decide-1`. Ensure `choose_worker`/dispatch cannot assign an execute task to `decide-1` when another project wants capacity. If it does, you either overcommit to 13 executes or consume the dedicated decide worker. With 12 executes + one decide running, `futures=13`, `global_idle=0`; that is fine, but the decide path must not require an additional idle execute worker.
+2. **Zero execute-worker slack.** At cap 12, any leaked/stuck future or worker that is not cleaned up immediately reduces effective concurrency. Check timeout/cleanup paths and alert on DB-running steps versus live futures mismatch.
+3. **Decide must not count toward `occupied` or consume the execute quota.** Confirm `occupied` is execute-only; otherwise effective cap becomes 11.
+4. **Multi-project starvation:** with `max_running_projects: 4` and per-project cap 12, one project can monopolize all 12 execute workers; other active projects get zero. Fine while only proj_021 is active, but do not run cap 12 with multiple active projects unless `choose_worker` has proven fairness. Consider holding 10 or adding fairness if a second project starts.
+5. **`queued_ready` versus `queued_total` mismatch:** top-up uses `queued_ready < 3` but headroom counts total queued. Four blocked/unready queued proposals can make headroom 0 while `queued_ready` is still 0, blocking top-up. Buffer 4 makes this possible; monitor blocked queued count.
+6. **Config/schema/tests:** verify schema allows `max_steps: 16`; update all asserts for `max_project_workers == 8` in `dispatch.yaml` tests and any snapshot anchors. Confirm `dispatch.local.yaml` and tracked `dispatch.yaml` are updated in lockstep. Remove/update any hardcoded prompt text or test fixture containing 8.
+
+---
+
+## Q4. Baseline and after metrics, formulas, and go/no-go
+
+Use a clean **Phase 2.5 cap-8 baseline** window (e.g. last 24h or proj_020/proj_021 before restart), and record the observation window `[t0,t1)` and sample counts for each phase. Adapt table/column names; the formulas are the important part.
+
+| Metric | Formula | Go/no-go |
+|---|---|---|
+| Time-weighted execute utilization | `Σ clipped execute duration / (project_limit × window_seconds)`; clip each step to `[t0,t1)`. Exclude idle periods when no runnable work exists, or report both active-window and full-window. | Cap 10 active-window ≥ 0.85–0.90, with occupancy ≥ 9 for ≥30 min; at cap 12 target occupancy ≥ 11. Occupied worker-hours must rise versus prior cap. |
+| Useful completions/min | `count(completed useful execute steps) × 60 / window_seconds`. If no “useful” flag: completed, non-error, non-duplicate. | ≥ 0.95× baseline; should not decline as concurrency rises. Also compute completions per occupied-worker-hour: ≥ 0.90× baseline. |
+| Decide p90 / count / errors | `percentile_cont(0.9)` of `finished_at - started_at` over decide runs; count per minute; timeout/error share. Also latency per proposed step. | p90 ≤ 2× baseline (allowance for `max_steps 16`), no new errors/timeouts, per-proposal latency ≤ 1.5× baseline. |
+| Dedup / revalidation rejections | `dedup_rejects / total_proposals`; separately `if_unclaimed`/stale dispatch rejects `/ dispatch_attempts`. | Each ≤ 10% of proposals/attempts and ≤ baseline + 5pp. |
+| Evidence-review behavior | Count decisions with `reason='evidence_review'`; review-only when `headroom=0`; p90 trigger-to-completion lag; queued abandons (`pruned/expired/cancelled before dispatch / queued steps created`). | Trigger-to-completion p90 ≤ 120s; abandon rate ≤ 5% and ≤ baseline + 2pp; no evidence-review flood delaying top-up. |
+| Execute failure/timeout | `count(status in failure/timeout) / count(started)`; break out transport/connection errors. | ≤ baseline + 2pp **and** ≤ 1.5× baseline; if baseline is near zero, hard stop above 2pp or any sustained cluster of connection failures/unreachable target. |
+| Stale-dispatch estimate | `(stale/`if_unclaimed` rejects + queued abandons) / dispatch attempts or queued creations`; report separately. Also queued age p90 at dispatch. | Stale rejects ≤ 10% and ≤ baseline + 5pp; queued age p90 not more than 2× baseline. |
+| Target health | Lab probe/manual responsiveness plus error classes: connection refused/reset, HTTP 5xx, timeout clusters. | Target responsive throughout; no sustained outage and no rate-limit/lockout signature. |
+
+Example utilization SQL shape:
+
+```sql
+WITH w AS (SELECT :t0::timestamptz AS t0, :t1::timestamptz AS t1),
+clipped AS (
+  SELECT GREATEST(0, EXTRACT(EPOCH FROM (
+    LEAST(COALESCE(finished_at, :t1), :t1)
+    - GREATEST(started_at, :t0)
+  ))) AS secs
+  FROM execute_steps, w
+  WHERE started_at < :t1
+    AND COALESCE(finished_at, :t1) > :t0
+    -- filter project, executed/running rows
+)
+SELECT SUM(secs) / (:limit * EXTRACT(EPOCH FROM (:t1 - :t0))) AS time_weighted_util,
+       SUM(secs) / 3600.0 AS occupied_worker_hours
+FROM clipped;
+```
+
+For active-window utilization, run the same integral over intervals where the project had runnable/queued work, or use dispatcher occupancy snapshots if available.
+
+---
+
+## Q5. Code/prompt changes warranted
+
+**Behaviorally: strictly config + test-template/snapshot updates. Do not change scheduler, refill, evidence-review logic, prompt v2 wording, or `DECIDE_READY_BUFFER=4`.**
+
+Low-risk supporting changes I would make before or with the first deploy:
+
+1. **Startup validation:** `1 <= max_project_workers <= execute_worker_count`, where execute worker count is `max_workers - dedicated_decide_workers` (= 12 here). Do **not** validate only `<= max_workers`; that would accept 13 and rely on worker shortage. Also validate `max_steps >= 1` and confirm schema allows 16.
+2. **Structured telemetry if not already present:** log decide `reason` (`top_up`, `evidence_review`, etc.), `headroom`, `occupied`, `queued_ready`, `proposal_count`, `evidence_rev`/`reviewed_rev`, `review_only`, latency, cooldown/yield outcome, and dispatch rejection reasons (`dedup`, `if_unclaimed`/stale). This is needed to measure Q4 without parsing prose.
+3. **Comment/documentation only:** update the `DECIDE_READY_BUFFER`/operational note to say Phase 3 keeps 4 and raising to 5 requires evidence-review pruning telemetry. No value change.
+4. **Tests:** update hardcoded assertions and snapshot anchors for `max_project_workers` and `max_steps`; add/reuse validation tests rejecting `max_project_workers=13` and accepting 12.
+
+No prompt rewrite needed. If the prompt template hardcodes `8` for max steps, switch it to the config interpolation; otherwise leave v2 untouched.
+
+---
+
+## Q6. Underweighted risks
+
+- **Single lab-box saturation:** 12 concurrent workers against one easy lab can cause rate limiting, account lockouts, session/cookie contention, DB/application overload, or WAF/IDS responses. Those appear as step timeouts/failures and can look like tool bugs.
+- **Evidence-review flood:** fact arrival scales with concurrency; the 30s debounce still permits many review-only decides, consuming the single decide-1 and delaying top-ups. Long `max_steps=16` decides make evidence-review latency worse.
+- **Zero-slack worker layout:** at 12 executes, the only global idle slot is `decide-1`; any worker leak, stuck future, or execute assignment to decide-1 causes immediate loss of capacity or overcommit.
+- **Multi-project starvation:** one project can take all 12 execute workers; `max_running_projects=4` does not reserve a share.
+- **Stale queued proposals:** buffer 4 becomes stale faster when execution/fact rate rises; evidence review must prune effectively. Wasted proposals/tokens and duplicate intent are the risk, not duplicate execution.
+- **Cooldown interaction:** low-yield backoff 120–900s plus `max_steps=8` can leave several slots idle; `max_steps=16` reduces that, but low-yield still means high cap does not guarantee sustained utilization.
+- **Config drift:** local mounted config versus tracked template/tests/snapshots; restart required for pickup.
+
+---
+
+## Q7. Exact change set and deploy order
+
+### Preflight
+
+- Record the cap-8 Phase 2.5 baseline and confirm telemetry fields/table queries above.
+- Merge small pre-work if needed: config validation `max_project_workers <= execute_worker_count`, structured decide/dispatch telemetry, buffer comment, runbook note.
+- Confirm schema allows `tasks.decide.max_steps: 16`; confirm no execute dispatch path can select `decide-1`.
+
+### Deploy 1 — cap 10
+
+Files/values:
+
+- `dispatch.local.yaml` (runtime):
+  - `max_project_workers: 10`
+  - `tasks.decide.max_steps: 16`
+  - unchanged: `max_workers: 13`, `max_running_projects: 4`, `DECIDE_READY_BUFFER: 4`
+- `dispatch.yaml` (tracked template): same values.
+- Tests/snapshots: update `max_project_workers` expectation `8 → 10` and `max_steps` `8 → 16`; regenerate/update snapshot anchors.
+
+Restart dispatcher so proj_021 picks up config. Run the cap-10 gate above.
+
+Rollback:
+- Target/execute failures or multi-project starvation → revert `max_project_workers` to 8.
+- Decide p90/timeout/evidence-review saturation only → revert `max_steps` to 8 first while keeping cap 10; if still unhealthy, revert both to known-good 8/8.
+
+### Deploy 2 — cap 12
+
+Files/values:
+
+- `dispatch.local.yaml` and `dispatch.yaml`:
+  - `max_project_workers: 12`
+  - `tasks.decide.max_steps: 16` unchanged
+  - all other values unchanged
+- Tests/snapshots: update `max_project_workers` expectation `10 → 12`.
+
+Restart. Verify all 12 execute workers can run simultaneously while decide-1 remains schedulable, and no execute is assigned to decide-1. Monitor for at least **60 minutes / 100 completions** with the same safety blockers. If any blocker appears, roll back to cap 10 (and `max_steps` 16); if decide latency is the only issue, try cap 12 with `max_steps: 8` before dropping concurrency.

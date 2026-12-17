@@ -1,0 +1,297 @@
+## Recommendation
+
+**Deploy 10, then 12. Raise `tasks.decide.max_steps` to 16 in the first deployment. Keep `DECIDE_READY_BUFFER=4` and all scheduler semantics unchanged.**
+
+The intermediate deployment is worthwhile: having 12 workers already provisioned proves pool capacity, **not** that the lab target, decision loop, or recovery path tolerates 12 simultaneous executions.
+
+This assessment uses the behavior in your attachment. I have not inspected the repository, so configuration paths below are supplied paths; SQL schema examples are illustrative, not verified against your DB.
+
+## Q1. Sequencing and the gate at 10
+
+Use two deployments:
+
+| Setting | Current | First deployment | Second deployment |
+|---|---:|---:|---:|
+| `max_project_workers` | 8 | **10** | **12** |
+| `max_workers` | 13 | 13 | 13 |
+| Execute workers | 12 | 12 | 12 |
+| Dedicated decide workers | 1 | 1 | 1 |
+| `tasks.decide.max_steps` | 8 | **16** | 16 |
+| `DECIDE_READY_BUFFER` | 4 | 4 | 4 |
+| `max_running_projects` | 4 | 4 | 4 |
+
+### Gate before 12
+
+Observe at 10 for **at least 60 minutes and 100 execute completions**, with sufficient runnable work to exercise the cap. Collect at least **20 decide completions**; treat p90 latency as provisional at that sample size.
+
+Advance only if:
+
+- **Capacity is actually needed:** sustained demand, with meaningful time at 10 executions—roughly ≥20% of the demand-backed observation window—or a recurring eligible backlog.
+- **Useful throughput improves:** aim for ≥10% higher useful completions/min than the cap-8 baseline under comparable work.
+- **Execution failures/timeouts:** no increase above baseline greater than about **2 percentage points**; investigate a sustained >1.5× increase when counts are sufficient.
+- **Decide p90:** no worse than roughly **1.5× baseline**, with no growing decision backlog or repeated timeouts.
+- **Target health:** no sustained service degradation or repeated loss of responsiveness.
+- **Correctness:** zero quota violations, duplicate claims/executions, or decide starvation.
+
+These are operational gates, not statistically definitive benchmarks.
+
+**If `proj_021` completes before enough data accrues, do not manufacture work or promote solely because nothing broke.** Retain 10 and collect evidence on the next authorized workload. Progress through an easy lab changes task difficulty and remaining opportunity, so before/after throughput is inherently confounded.
+
+## Q2. Raise `max_steps` to 16
+
+### Actual fill behavior with 8
+
+Assume an empty project, enough independent work, and all proposed steps remain valid:
+
+1. Decide proposes at most 8.
+2. Those 8 are claimed: `occupied=8`, `queued=0`.
+3. `queued_ready < 3`, so refill is wanted.
+4. Ordinary refill must still wait for the **60-second healthy cooldown after decide completion**, absent an applicable bypass.
+5. If all 8 executions remain running at that point:
+
+| Cap | Headroom | Second batch, at most | After dispatch |
+|---|---:|---:|---|
+| 10 | `10+4−8=6` | 6 | 10 executing, 4 queued |
+| 12 | `12+4−8=8` | 8 | 12 executing, 4 queued |
+
+Thus, **8 can eventually fill either cap, but it needlessly underfills a cold start for at least the cooldown plus another decide’s latency**. Short executions can make the ramp less predictable: the second batch may replace completions rather than create a sustained full pool.
+
+Evidence-review does not reliably solve this particular gap: when all initial steps are claimed and the queue is empty, its queued-step prerequisite is absent.
+
+### Behavior with 16
+
+At an empty project:
+
+- Cap 10: headroom limits the proposal to **14**.
+- Cap 12: headroom limits it to **16**.
+
+After dispatch, that nominally yields the execute cap plus four queued steps.
+
+At cap 12, subsequent claims can reduce the queue from 4 → 3 → 2. At 2, low-water becomes true; if occupancy remains 12, headroom is only 2. **Later refill requests therefore remain small even though `max_steps=16`.**
+
+### Trade-off
+
+Use **16 as a ceiling, not a requested batch size**. The prompt should continue to mean “up to,” and should not encourage padding with speculative work.
+
+Costs:
+
+- Larger initial planning response and potentially higher latency/token use.
+- More initial proposals exposed to obsolescence.
+- More pressure on output-token limits.
+
+Benefits:
+
+- Removes a known cold-start bottleneck.
+- Allows a single decide to satisfy the configured outstanding-work budget.
+- Does not require changing refill logic.
+
+**Execution overshoot must still be prevented by dispatch admission, independently of the prompt.** Likewise, `occupied + queued ≤ cap + buffer` is only a hard queue bound if commit-time code enforces it; the prompt alone does not establish that invariant.
+
+For the *currently running* project, with eight executions already active, `max_steps=8` can already cover the remaining headroom at either proposed cap. Raising it to 16 primarily fixes future cold starts and depleted-project recovery.
+
+## Q3. Configuration sanity and hidden constraints
+
+The stated configuration is coherent for one active project, subject to these checks:
+
+1. **Do not assume `global_idle=1` without inspecting `reserved`.**
+
+   With 12 execution futures:
+
+   ```text
+   global_idle = 13 − 12 − reserved
+   ```
+
+   This is 1 only when `reserved=0`. If the dedicated decide slot is also subtracted as a reservation, the result is 0. Verify that an execute-admission reservation does not accidentally block decide admission.
+
+2. **Decide must bypass the execute project quota throughout admission.**
+
+   Check the initial scheduling gate, reservation accounting, executor submission, and worker selection—not merely one project-limit conditional.
+
+3. **`choose_worker` must preserve capabilities.**
+
+   At full load, 12 execute workers must be usable for execute tasks, while `decide-1` remains available for decide. No execute task should occupy it.
+
+4. **Thirteen must be the actual submission capacity.**
+
+   Worker configuration alone is insufficient if an executor, semaphore, or other global admission limit is smaller.
+
+5. **Four projects share twelve execution workers.**
+
+   `max_running_projects=4` does not provide four independent pools. Cap 12 allows one project to consume the entire execute pool. Multi-project fairness and the single decide worker’s contention remain separate concerns.
+
+6. **Distinguish queued-ready from all queued work.**
+
+   If headroom subtracts blocked/non-dispatchable queued steps, those can consume the proposal budget without providing executable work. A larger cap does not cure that condition.
+
+7. **Check local/template parity and test anchors.**
+
+   Search for literal `8` expectations attached to project concurrency, including snapshots and fixtures. Do not replace unrelated eights or erase tests that intentionally exercise a cap of eight.
+
+A single-project run validates the principal deployment case, **not** multi-project fairness.
+
+## Q4. Baseline and after metrics
+
+Record an effective-configuration marker at each transition:
+
+```text
+timestamp, project_id, project_limit, max_steps, buffer,
+worker counts, config/code revision
+```
+
+Also retain absolute concurrency. Utilization percentage alone can fall after raising the denominator even while useful work increases.
+
+### Recommended metrics and thresholds
+
+| Metric | Concrete definition | Interpretation/gate |
+|---|---|---|
+| Time-weighted execute utilization | `∫ occupied(t) dt / (limit × window_seconds)` | Interpret only alongside runnable demand |
+| Average execute concurrency | `∫ occupied(t) dt / window_seconds` | Shows whether added slots were used |
+| Demand-backed idle capacity | `∫ max(0, limit−occupied(t)) × I(eligible backlog) dt` | Should not rise because refill or admission stalls |
+| Useful completions/min | Useful completed attempts / elapsed minutes | Target ≥10% gain at 10; roughly ≥5–10% incremental gain at 12 |
+| Decide latency | Start→finish p50/p90, split by trigger | Investigate >1.5× baseline |
+| Decide frequency | Completions/hour by refill, review, bypass, failure/retry | Detect review amplification and retry loops |
+| Dedup rate | Dedup-dropped candidates / candidates reaching dedup | Compare normalized rates, not raw drops |
+| Review pruning | Queued steps abandoned by review / queued steps examined | Also report review counts and unknown attribution |
+| Failure/timeout rate | Failed/timed-out attempts / terminal attempts | Investigate >2 pp increase |
+| Target health | Fixed-probe success rate and p90 latency | Stop on sustained service degradation |
+| Stale dispatch | Invalid-at-claim attempts / claim attempts | Plus a clearly labeled post-dispatch proxy |
+
+**Useful completion should not mean merely “task succeeded” or “a non-error fact was emitted.”** Prefer an accepted, novel, decision-relevant fact or verified objective progress. If that classification is unavailable, report a novelty-based proxy and say so.
+
+### Occupancy calculation
+
+For each execution interval `[start_i, end_i)` and measurement window `[T0,T1)`:
+
+```text
+busy_seconds =
+  Σ max(0, min(end_i, T1) − max(start_i, T0))
+
+average_concurrency = busy_seconds / (T1 − T0)
+utilization = average_concurrency / project_limit
+```
+
+Include attempts that started before the window and those still running at its end.
+
+An illustrative SQLite-style query, **after mapping actual fields**:
+
+```sql
+-- Illustrative execute_attempts:
+-- project_id, started_s, finished_s; timestamps are Unix seconds.
+WITH p AS (
+  SELECT :t0 AS t0, :t1 AS t1, :cap AS cap
+),
+busy AS (
+  SELECT COALESCE(SUM(
+    MAX(
+      0,
+      MIN(COALESCE(a.finished_s, p.t1), p.t1)
+      - MAX(a.started_s, p.t0)
+    )
+  ), 0) AS seconds
+  FROM execute_attempts a
+  CROSS JOIN p
+  WHERE a.project_id = :project_id
+    AND a.started_s < p.t1
+    AND COALESCE(a.finished_s, p.t1) > p.t0
+)
+SELECT
+  busy.seconds / (1.0 * (p.t1 - p.t0))
+    AS average_concurrency,
+  busy.seconds / (1.0 * p.cap * (p.t1 - p.t0))
+    AS utilization
+FROM busy CROSS JOIN p;
+```
+
+That measures **running-worker utilization**. If scheduler `occupied` includes reservations or claimed-but-not-started work, reconstruct its gauge separately from events.
+
+For irregular occupancy snapshots:
+
+```text
+occupied_area = Σ occupied_i × (timestamp_(i+1) − timestamp_i)
+```
+
+Do not take an unweighted average of irregular samples.
+
+### Staleness and evidence review
+
+Use two distinct measurements:
+
+- **Admission staleness:** dispatch revalidation rejects / attempted claims.
+- **Post-start staleness proxy:** executions later determined to have had an invalid premise *at start* / executions started.
+
+A revalidation rejection means the guard worked; it is not itself a stale execution.
+
+Also distinguish **queue abandonment during a review** from **abandonment caused by review**. Without reason or trigger attribution, report correlation rather than claiming causation. Missing telemetry is “unknown,” not zero.
+
+## Q5. Code or prompt changes?
+
+**No scheduler or prompt changes for Phase 3 itself.** Ship configuration and the corresponding tests.
+
+Before deployment, verify—not assume—that existing code provides:
+
+- Atomic claim and dispatch-time quota enforcement.
+- Correct dedicated-decide admission.
+- Review-only behavior at zero headroom.
+- Sufficient output-token capacity for a legitimate 16-step proposal.
+
+`max_project_workers <= max_workers` is a weak validation rule here: it would allow 13 despite only 12 execute-capable workers. If adding validation later, make it capability-aware and decide whether an unattainable configured cap should warn or fail.
+
+If existing logs cannot identify evidence-review triggers, add **minimal structured telemetry in a separate preparatory change**, not bundled scheduler behavior changes. Useful fields are:
+
+```text
+trigger, occupied, queued_ready, queued_total, headroom,
+evidence_rev, reviewed_rev, proposed, dedup_dropped,
+review_abandoned, decide_duration
+```
+
+Do not increase the buffer. A comment clarifying that it budgets queued work rather than extra execute slots is harmless but not operationally necessary.
+
+## Q6. Underweighted risks
+
+- **Target load is not worker count.** Twelve workers may generate far more than twelve simultaneous requests or subprocesses. Watch tool-internal parallelism, target latency, connections, and resource pressure.
+- **More in-flight work becomes invalid before review can help.** Evidence review can prune queued work; it cannot retract every action already executing. Moving 8→12 increases that exposure by 50%.
+- **Evidence-review amplification.** Faster fact arrival can keep the review trigger eligible. The 30-second interval after completion limits frequency, but does not guarantee low decide utilization.
+- **Decision freshness during a long decide.** More facts can arrive while a larger proposal is being generated. Existing revision accounting must acknowledge only evidence actually reviewed.
+- **Shared-infrastructure bottlenecks.** Model-provider limits, DB writes, connection pools, artifact storage, and tool resource limits can become binding before worker capacity does.
+- **Restart/recovery risk.** Because `proj_021` is live, ensure restart does not leave orphan executions and then redispatch their steps. Use the established graceful restart/recovery procedure.
+- **Phase-progress bias.** Later work may naturally be harder, less parallel, or less productive. Do not attribute every throughput change to concurrency.
+
+Use an independent, fixed, low-cost target-health probe. Worker-generated observations are biased by changing task mix.
+
+## Q7. Exact change set and deploy order
+
+### First deployment
+
+Update **`dispatch.local.yaml`** and tracked **`dispatch.yaml`**, where these settings reside:
+
+```yaml
+max_workers: 13
+max_project_workers: 10
+max_running_projects: 4
+
+tasks:
+  decide:
+    max_steps: 16
+```
+
+Preserve the existing 12 execute workers and dedicated `decide-1`. Leave buffer, low-water, cooldown, and evidence-review settings unchanged.
+
+Update:
+
+- Template/config tests asserting the production default of 8 → 10.
+- Applicable snapshots.
+- Expectations asserting the production decide-step default of 8 → 16.
+
+Run existing configuration, dispatch, claim, and dedicated-decide tests. Record the baseline, restart safely, and verify the **effective loaded configuration**, rather than only the mounted file.
+
+### Second deployment
+
+After passing the cap-10 gate:
+
+```yaml
+max_project_workers: 12
+```
+
+Apply that change to both configuration files and relevant default assertions/snapshots. Keep `max_steps=16`; repeat the health, correctness, and throughput checks.
+
+**Bottom line:** use **10/16 → observe → 12/16**. Keep a rollback ready to the last known-good configuration. The strongest reason to pause at 10 is target and control-loop behavior—not doubt that twelve configured execute workers exist.

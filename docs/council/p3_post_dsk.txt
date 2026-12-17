@@ -1,0 +1,10 @@
+I'll verify the diff against the actual files before answering.
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="bash">
+<｜DSML｜ parameter name="command" string="true">cd /c/Users/sehun0519/Rabbit && git status --short && git log --oneline -3</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="bash">
+<｜DSML｜ parameter name="command" string="true">cd /c/Users/sehun0519/Rabbit && ls && find . -name "dispatch*.yaml" -not -path "*/node_modules/*" | head</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>

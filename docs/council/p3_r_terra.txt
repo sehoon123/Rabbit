@@ -1,0 +1,4 @@
+PASS-WITH-NITS, based on the supplied summary; code and test results were not independently verified.
+
+- Resolve the prompt’s max_steps/headroom mismatch in a later deploy.
+- Confirm the six failures are pre-existing and complete the planned restart, config, and telemetry checks.
