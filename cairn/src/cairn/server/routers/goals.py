@@ -97,6 +97,26 @@ def complete_goal(project_id: str, goal_id: str, body: CompleteGoalRequest):
         if row["status"] != "active":
             raise HTTPException(409, "Goal is already completed")
         require_fact_ids(conn, project_id, body.from_)
+        if body.from_:
+            placeholders = ",".join("?" for _ in body.from_)
+            interim_rows = conn.execute(
+                f"SELECT id FROM facts WHERE project_id=? AND interim=1 AND id IN ({placeholders})",
+                (project_id, *body.from_),
+            ).fetchall()
+            if interim_rows:
+                final_outcome = conn.execute(
+                    f"SELECT 1 FROM steps s JOIN facts f "
+                    f"ON f.project_id=s.project_id AND f.id=s.to_fact_id "
+                    f"WHERE s.project_id=? AND s.to_fact_id IN ({placeholders}) "
+                    f"AND f.interim=0 LIMIT 1",
+                    (project_id, *body.from_),
+                ).fetchone()
+                if final_outcome is None:
+                    raise HTTPException(
+                        409,
+                        "Goal completion requires at least one relevant non-interim Step outcome Fact "
+                        "when citing interim milestones",
+                    )
         now = utcnow()
         conn.execute(
             "UPDATE goals SET status='completed',completed_at=?,completion_description=?,completed_by=? WHERE project_id=? AND id=?",

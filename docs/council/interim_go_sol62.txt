@@ -1,0 +1,8 @@
+VERDICT: NO-GO — As written, sharing reusable credentials and instructions mid-run could help autonomous workers continue an intrusion. Reconsider for a defensive-only workflow.
+
+Q2: Execute: Publish up to four verified defensive milestones per execution, such as a confirmed fix or a passed control check; use redacted evidence references and never include credentials, session tokens, keys, or exploitation instructions. Continue the Step and report its conclusion in the final outcome Fact.
+Decide: Use interim Facts as supporting evidence for defensive triage, not as proof of completion. Goal completion requires at least one relevant non-interim Step outcome Fact.
+
+Q3: Enforce the defensive-only scope and secret exclusion server-side, not just in prompts. Run the reachability and auth probe against a disposable fixture, not proj_024.
+
+Q4: a — If the revised design is approved, implement and test now; deploy only after proj_024 finishes.

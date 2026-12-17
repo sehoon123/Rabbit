@@ -718,6 +718,7 @@ class DispatcherLoop:
         supported_facts = tuple(
             fact.id for fact in project.facts
             if getattr(fact, "test_result", None) == "supported"
+            and not getattr(fact, "interim", False)
         )
         finding_ids = tuple(
             finding.id for finding in (getattr(project, "findings", None) or ())

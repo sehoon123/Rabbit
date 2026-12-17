@@ -1,0 +1,12 @@
+Reviewed the request against the actual codebase (`cairn/src/cairn/server/db.py`, `server/models.py`, `dispatcher/scheduler/loop.py`). The contract matches reality: `facts` table lacks `interim` (migration needed as stated), `PublishFactRequest`/`Fact` exist with `extra="forbid"` (both need the field), `breakthrough_sig` is built from `supported_facts`/`finding_ids`/`capability_ids` so interim exclusion is a real and necessary change, `evidence_rev` detection + `EVIDENCE_REVIEW_FLOOR_SECS = 30.0` + single-in-flight decide (partial unique index) all exist as described, and `producer_execution_id` on facts supports the per-execution cap of 4.
+
+VERDICT: GO — design is consistent with the code, changes are additive and rollback-able, and the D2 gate probe correctly front-loads the only real unknown (worker→server reachability/auth).
+
+Q2: APPROVED — both wordings are accurate to D1/D3/D4 and to the tool contract; the Execute bullet runs past the stated ≤2-sentence limit but its content is correct, so no correction required. (Optional tighten: the 409 cap guidance already comes from the server error text, so the prompt need not restate "do not retry".)
+
+Q3: No fatal flaws. Three non-fatal notes:
+- loop.py's starvation `signature` includes every fact description, so each interim publish resets the no-progress clock — keep as-is (publication signals liveness), but make it a conscious choice in the step-2 tests.
+- For worker auth, reuse the existing `CAIRN_INTERNAL_TOKEN` (already supported by `CairnClient`) instead of introducing a new token env; and make the gate probe exercise the compose egress-proxy path specifically, since that proxy is the most likely D2 failure point, not raw reachability.
+- `Fact` is `extra="forbid"` and serialized in API responses, Decide/Execute contexts, and the frontend payload — add `interim` to `Fact`, `PublishFactRequest`, and the DB in one atomic change and run the frontend tests too, since a missing field will fail loudly rather than silently.
+
+Q4: a — proj_024 is mid-run and a rebuild/restart would kill its executions and step leases; implement, test, and commit now, then deploy at the next idle window (or after asking the operator to pause), keeping the v2-flag rollback path intact.

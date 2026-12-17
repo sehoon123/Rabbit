@@ -1,0 +1,16 @@
+```
+D1: C — A turns a false-positive interim into a live capability with no revoke path (and rollback *retains* emitted facts); B's finish-time union needs an outcome→interim citation mechanism that doesn't exist yet; prose proof already serves peers/Decide for v1.
+D2: A — host-network workers reach the host-published 127.0.0.1:8000 directly, and synchronous fact-id/exact-error beats a spool/ack polling protocol — provided rollout is gated on a verified reachability+auth probe (defer rather than silently fall back).
+D3: Y — interim observations may corroborate but never solely prove completion, mirroring the agreed final-only rules for outcome_fact_id / steps.to_fact_id.
+D4: S1 — consistent with existing verbatim-proof Facts; with D1=C, prose is the only mid-run channel, so peers/Decide must be able to act on a stolen session from the description; ≤800 chars + positive-only labels bound exposure.
+D5: R1 — a tagged, capped, fixed-budget section gives Decide unambiguous interim signal; R2's model_dump flag either starves interims in Key-Facts ranking or crowds out confirmed Facts, and the flag is too weak a signal.
+D6: V1 — a new verified observation is knowledge (bump knowledge_revision + event_seq) but must not trigger mid-run replanning churn (planning_revision untouched).
+D7: GO — must-have: gate D2=A rollout on a probe from a real host-network worker (127.0.0.1:8000 / host-gateway + execution-identity headers, not the Compose service name); on unreachable or cap-reject (4/execution) return the exact server error to the model with explicit no-retry guidance — no silent swallow.
+```
+
+Coherence notes on the winning combination (C + A + Y + S1 + R1 + V1):
+
+- **D1=C keeps `DELETE /facts/{fid}` safe as-is** for interim facts — no capability rows are sourced from them, so operator correction is a plain row delete with no side effects. This also composes cleanly with rollback gating: retained emitted interims are inert prose, which is exactly the easy-rollback property wanted.
+- **D5 truncation vs D4 verbatim secrets**: R1's ~400-char truncation can cut a token/credential mid-string. Truncate on whitespace/sentence boundaries and append an omitted-count plus a pointer to the full Fact so Decide/peers can retrieve the complete proof rather than acting on a truncated secret.
+- **D3=Y validation detail**: the `complete` check should be "at least one cited non-interim outcome Fact" — not merely "at least one non-interim Fact" — otherwise a non-outcome final Fact could satisfy the gate alongside interims.
+- **D6=V1 + rejected/dup publishes never bump** (as specified): only successful inserts move knowledge_revision/event_seq, so cap rejections and dedupe hits stay invisible to consumers.

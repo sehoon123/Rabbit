@@ -88,7 +88,7 @@ class PiDriver(WorkerDriver):
                 argv=self._custom_local_argv(
                     worker,
                     session,
-                    tools="read,write,edit,bash,grep,find,ls",
+                    tools="read,write,edit,bash,grep,find,ls,publish_milestone",
                     task_type="execute",
                     project_id=project_id,
                     execution_id=execution_id,
@@ -104,7 +104,7 @@ class PiDriver(WorkerDriver):
                 argv=self._local_argv(
                     worker,
                     session,
-                    tools="read,write,edit,bash,grep,find,ls",
+                    tools="read,write,edit,bash,grep,find,ls,publish_milestone",
                     task_type="execute",
                     project_id=project_id,
                     execution_id=execution_id,
@@ -118,7 +118,7 @@ class PiDriver(WorkerDriver):
             worker,
             prompt,
             session,
-            tools="read,write,edit,bash,grep,find,ls",
+            tools="read,write,edit,bash,grep,find,ls,publish_milestone",
             task_type="execute",
             project_id=project_id,
             execution_id=execution_id,
@@ -298,6 +298,7 @@ class PiDriver(WorkerDriver):
             argv.extend(["--session", session])
         if is_execute:
             argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
+            argv.extend(["-e", str(Path(__file__).with_name("pi_milestone.mjs"))])
         argv.append("-p")
 
         # Credentials and PI_CODING_AGENT_DIR are passed in the subprocess
@@ -343,6 +344,7 @@ class PiDriver(WorkerDriver):
             pi_argv.extend(["--session", session])
         if is_execute:
             pi_argv.extend(["-e", str(Path(__file__).with_name("pi_tool_timeout.mjs"))])
+            pi_argv.extend(["-e", str(Path(__file__).with_name("pi_milestone.mjs"))])
         pi_argv.append("-p")
         return [*self._local_command_argv(worker), *pi_argv]
 
@@ -362,6 +364,17 @@ class PiDriver(WorkerDriver):
         agent_dir = PurePosixPath(self._agent_dir(worker, local=False))
         models_path = str(agent_dir / "models.json")
         prompt_path = str(agent_dir / f"prompt-{uuid.uuid4().hex}.txt")
+        files = {
+            models_path: self._models_json(worker),
+            prompt_path: prompt,
+        }
+        if tools and "bash" in tools.split(","):
+            files["/opt/cairn/pi_tool_timeout.mjs"] = (
+                Path(__file__).with_name("pi_tool_timeout.mjs").read_text(encoding="utf-8")
+            )
+            files["/opt/cairn/pi_milestone.mjs"] = (
+                Path(__file__).with_name("pi_milestone.mjs").read_text(encoding="utf-8")
+            )
         return DriverResult(
             argv=self._container_argv(
                 worker,
@@ -374,10 +387,7 @@ class PiDriver(WorkerDriver):
                 session_root=session_root,
             ),
             session=session,
-            files={
-                models_path: self._models_json(worker),
-                prompt_path: prompt,
-            },
+            files=files,
         )
 
     def _container_argv(
@@ -494,7 +504,13 @@ class PiDriver(WorkerDriver):
                 'exec 0<"$prompt_file"\n'
                 'rm -f "$prompt_file"\n'
                 'if [ -f /opt/cairn/pi_tool_timeout.mjs ]; then\n'
+                '  if [ -f /opt/cairn/pi_milestone.mjs ]; then\n'
+                '    exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_tool_timeout.mjs -e /opt/cairn/pi_milestone.mjs --session-dir "$session_dir" "$@"\n'
+                '  fi\n'
                 '  exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_tool_timeout.mjs --session-dir "$session_dir" "$@"\n'
+                'fi\n'
+                'if [ -f /opt/cairn/pi_milestone.mjs ]; then\n'
+                '  exec env PI_CODING_AGENT_DIR="$agent_dir" pi -e /opt/cairn/pi_milestone.mjs --session-dir "$session_dir" "$@"\n'
                 'fi\n'
                 'exec env PI_CODING_AGENT_DIR="$agent_dir" pi --session-dir "$session_dir" "$@"\n'
             )

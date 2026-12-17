@@ -1,0 +1,13 @@
+D1: C — Keep capability commits finish-only; the final outcome must include still-valid acquisitions.
+
+D2: A — Use synchronous HTTP; gate rollout on verified worker reachability and authentication.
+
+D3: Y — Allow interim support, but require a relevant final Fact for completion.
+
+D4: S1 — Permit verbatim proof under the same access controls as existing Facts.
+
+D5: R1 — Give milestones a bounded separate section without displacing confirmed Facts.
+
+D6: V1 — Signal new knowledge without unnecessarily invalidating planning state.
+
+D7: GO — Serialize dedupe and cap checks per execution so concurrent publishes cannot exceed the cap.

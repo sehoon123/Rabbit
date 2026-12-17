@@ -159,7 +159,8 @@ CREATE TABLE facts (
   id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   description TEXT NOT NULL, producer_step_id TEXT, producer_execution_id TEXT,
   kind TEXT NOT NULL DEFAULT 'observation', test_result TEXT, test_key TEXT,
-  test_question TEXT, test_method TEXT, test_condition_fact_ids TEXT, created_at TEXT NOT NULL,
+  test_question TEXT, test_method TEXT, test_condition_fact_ids TEXT,
+  interim INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
   PRIMARY KEY(id, project_id)
 );
 CREATE TABLE fact_sources (
@@ -259,6 +260,11 @@ def migrate(path: Path) -> None:
                 }
                 if "mode" not in project_columns:
                     conn.execute("ALTER TABLE projects ADD COLUMN mode TEXT")
+                fact_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(facts)").fetchall()
+                }
+                if "interim" not in fact_columns:
+                    conn.execute("ALTER TABLE facts ADD COLUMN interim INTEGER NOT NULL DEFAULT 0")
                 conn.executescript(FINDINGS_SCHEMA)
                 finding_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(findings)").fetchall()

@@ -1,0 +1,49 @@
+# Council — Final adjudication: remaining design choices for v1 interim positive milestones
+
+Follow-up to the pre-implementation review (`interim_impl`). The operator delegates the remaining open choices to the council; majority decision will be implemented. Fixed/agreed already (do not re-litigate unless fatal): explicit immutable `facts.interim` column; `interim=true` validated on `publish_fact` (description non-blank ≤800 chars; positive labels only — `test_result` in {None, supported} / no negative_result/execution_error/not_observed/inconclusive); server hard cap 4 interim Facts per execution (dedupe BEFORE cap; dedupe identity includes `interim`; final outcome exempt); atomic transaction; `finish_step` rejects interim `outcome_fact_id`; `steps.to_fact_id` final-only; interim Facts excluded from `breakthrough_sig`/`breakthrough_pending`; no retraction schema (later correcting Fact / operator DELETE); findings finish-only; v2 prompts only, `default` untouched; Execute-only pi tool `publish_milestone(description, source_fact_ids?[])`; no mid-run artifact registration; tests + rollback gating (disable publication on rollback, retain emitted facts).
+
+Context: existing Facts include verbatim credentials/tokens/hashes/paths when verified (v2 Execute: "Preserve exact commands, endpoints/targets, status codes, credentials, tokens, hashes, keys, flags, paths, and outputs verbatim (never mask or redact)"). Decide context already ~150 KB and 2–7 min latency. Worker containers run `network_mode: host`; server is published at `127.0.0.1:8000` on the Docker host (Compose service `http://rabbit-pentest-server:8000` is not resolvable from host-network workers unless routed); pi runs inside the worker container, and both dispatcher and worker mount the shared sessions volume at `/cairn/sessions`. `publish_fact` is unauthenticated by token today, guarded only by execution identity headers + lease; server auth middleware/internal token availability in the worker container is verifiable (env injection possible). Capabilities router upserts active rows by (type, scope) and lacks a revoke endpoint; `DELETE /facts/{fid}` exists and currently doesn't touch capabilities.
+
+## Decide each item explicitly (majority wins)
+
+**D1. Capabilities in v1** — which?
+- **A. Immediate upsert on interim publish**: extend PublishFactRequest with optional `acquired`; publish_fact transactionally upserts capabilities with source_fact_id = interim fact id; also extend delete_fact to revoke capabilities sourced by/value_ref'd to the deleted Fact. Peers/Decide see stolen session/credential in `# Acquired Capabilities` immediately. Risk: a false-positive interim yields a live capability until corrected/deleted (no revoke endpoint today).
+- **B. Finish-time union**: add `facts.acquired_json` (+ Fact/PublishFactRequest.acquired), persist `acquired` on every Fact, commit deduped capabilities at `finish_step` from the final outcome Fact PLUS interim Facts cited by it (final wins on key); false positives never become live; no immediate structured capability visibility.
+- **C. Finish-only (no interim capability change)**: keep today's behavior — only final outcome Fact's `acquired` commits; interim Facts carry proof in description only. Simplest; no structured capability visibility mid-run.
+
+**D2. Emission transport** — which?
+- **A. Direct HTTP from worker container** to the existing `/projects/{pid}/steps/{sid}/facts` route, using dispatcher-injected env (base URL, project/step/execution/generation, plus existing auth if required). Tool returns Fact id or exact server error synchronously. Requires verifying reachability (e.g., `127.0.0.1:8000` / host-gateway) and the right auth from the real host-network worker config before rollout; if unreachable, defer rollout rather than silently fallback.
+- **B. Shared-volume spool**: extension atomically writes JSON milestone into `/cairn/sessions/...`; dispatcher watches the active execution's spool, validates and publishes with its own client, writes an ack file (fact id or error) the tool polls briefly. Portable/offline, no server URL/credentials in worker, adds polling/ack protocol.
+- **C. A primary, B fallback** (implement A; auto-fallback to spool on failure). More surface/complexity.
+
+**D3. `complete` (goal completion) treatment of interim Facts** — which?
+- **X. Reject** any `complete` citation of an interim Fact (outcome Fact only).
+- **Y. Allow citing interim Facts as supporting evidence, but completion must include at least one non-interim outcome Fact (or otherwise satisfy normal proof with a final Fact)** — interim cannot be the sole/required proof.
+- **Z. Allow an interim Fact alone if it directly satisfies the Goal's normal evidence standard** (publication is not itself proof, but no final-Fact requirement).
+
+**D4. Secrets/credentials in interim descriptions** — which?
+- **S1. Allow brief verbatim proof including credentials/session/keys** (consistent with existing Facts; ≤800 chars; needed for peers/Decide to use the finding when D1=C or in prose).
+- **S2. Forbid raw secrets in interim descriptions**; secrets only via structured `acquired` (only workable if D1=A or B; changes peer usage).
+- **S3. Non-secret proof only**; credentials usable only after finish (weakest, likely defeats purpose).
+
+**D5. Decide context rendering** — which?
+- **R1. Dedicated compact section** (e.g., `# Interim Milestones`, tagged "interim — verified observation; step not concluded"), cap newest 8–12, truncate each to ~400 chars, fixed budget ~4–12 KB separate from existing confirmed Key Facts budget, omitted-count; confirmed Facts keep priority.
+- **R2. No new renderer**: rely on `interim: true` appearing via Fact model_dump inside existing Key Facts budget/ranking; only verify byte growth.
+
+**D6. Project revisions on new interim insert** — which? (duplicates/rejected publishes never bump)
+- **V1. Bump `knowledge_revision` + `event_seq` only** (not `planning_revision`).
+- **V2. Bump none** (rely on dispatcher fact-id scan/evidence_rev; keeps publish inert for easier rollback).
+- **V3. Bump all three** (including `planning_revision`).
+
+**D7. One-line must-have correction** (if any) before coding this v1, and final GO / NO-GO.
+
+Answer format (plain text, brief, English, no tool-call markup):
+```
+D1: <A|B|C> — <one-line reason>
+D2: <A|B|C> — <one-line reason>
+D3: <X|Y|Z> — <one-line reason>
+D4: <S1|S2|S3> — <one-line reason>
+D5: <R1|R2> — <one-line reason>
+D6: <V1|V2|V3> — <one-line reason>
+D7: GO|NO-GO — <one-line must-have correction, or none>
+```

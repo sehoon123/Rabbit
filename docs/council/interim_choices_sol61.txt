@@ -1,0 +1,7 @@
+D1: C — Keep v1 minimal: capabilities remain finish-only; interim descriptions provide immediate usable evidence.
+D2: A — Direct HTTP provides synchronous Fact IDs/errors without a spool protocol; block rollout unless real-worker reachability and auth are verified.
+D3: Y — Permit supporting interim citations, but require substantive final-Fact proof; an unrelated final Fact must not qualify.
+D4: S1 — Allow necessary brief verbatim credentials/session/key proof, consistent with existing Facts and D1=C.
+D5: R1 — Use a separate byte-bounded section with truncation and omission counts; exclude interim from confirmed Key Facts and preserve confirmed priority.
+D6: V1 — Advance knowledge_revision and event_seq for new knowledge without triggering planning_revision churn.
+D7: GO — Gate rollout on a real host-network worker test verifying publication, auth requirements, and rejection of stale execution/lease identities.

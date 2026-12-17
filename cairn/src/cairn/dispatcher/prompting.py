@@ -38,6 +38,9 @@ DECISION_CONTEXT_FACT_CAP = 200
 CAPABILITY_LEDGER_BYTE_LIMIT = 16 * 1024
 DECIDE_FINDINGS_MAX_BYTES = 32 * 1024
 EXECUTE_FINDINGS_MAX_BYTES = 12 * 1024
+_INTERIM_MILESTONE_MAX_ITEMS = 8
+_INTERIM_MILESTONE_DESC_MAX_CHARS = 800
+_INTERIM_MILESTONE_BYTE_BUDGET = 10 * 1024
 EXECUTE_UNREF_CAP_FACT_MAX_BYTES = 20 * 1024
 EXECUTE_UNREF_CAP_FACT_MAX_COUNT = 8
 _RECENT_DECISION_FACT_WINDOW = 8
@@ -122,6 +125,69 @@ def serialize_graph(project, byte_limit: int = GRAPH_CONTEXT_BYTE_LIMIT) -> str:
         ordered[largest].pop()
         rendered = yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
     return rendered
+
+
+def _interim_step_status(step_id: str | None, steps_by_id: dict[str, object]) -> str:
+    step = steps_by_id.get(step_id or "")
+    if step is None:
+        return "unknown"
+    if getattr(step, "to", None):
+        return f"concluded -> {step.to}"
+    if getattr(step, "abandoned", False):
+        return "abandoned"
+    if getattr(step, "worker", None):
+        return f"in flight ({step.worker})"
+    return "queued"
+
+
+def _interim_milestone_section(
+    interim_facts: list,
+    steps: list,
+    referenced_fact_ids: set[str],
+) -> str:
+    """Render a compact, bounded section for interim positive milestone Facts."""
+    if not interim_facts:
+        return ""
+    steps_by_id = {getattr(step, "id", None): step for step in steps}
+    ordered = sorted(
+        enumerate(interim_facts),
+        key=lambda item: (
+            getattr(item[1], "id", "") in referenced_fact_ids,
+            getattr(item[1], "created_at", None) or "",
+            item[0],
+        ),
+        reverse=True,
+    )
+    lines = [
+        "# Interim Milestones (worker-verified positive observations published mid-run; "
+        "not independently confirmed; not Step conclusions)"
+    ]
+    used_bytes = len(lines[0].encode("utf-8")) + 1
+    shown = 0
+    omitted = 0
+    for _, fact in ordered:
+        if shown >= _INTERIM_MILESTONE_MAX_ITEMS:
+            omitted += 1
+            continue
+        description = " ".join(str(getattr(fact, "description", "") or "").split())
+        if len(description) > _INTERIM_MILESTONE_DESC_MAX_CHARS:
+            description = description[: _INTERIM_MILESTONE_DESC_MAX_CHARS - 3].rstrip() + "..."
+        status = _interim_step_status(getattr(fact, "producer_step_id", None), steps_by_id)
+        entry = (
+            f"- id: {fact.id} | step: {getattr(fact, 'producer_step_id', None) or '?'} ({status}) "
+            f"| created: {getattr(fact, 'created_at', None) or '?'}\n"
+            f"  description: {description}\n"
+        )
+        entry_bytes = len(entry.encode("utf-8"))
+        if used_bytes + entry_bytes > _INTERIM_MILESTONE_BYTE_BUDGET:
+            omitted += 1
+            continue
+        lines.append(entry.rstrip("\n"))
+        used_bytes += entry_bytes
+        shown += 1
+    if omitted:
+        lines.append(f"- ... (+{omitted} additional interim milestones omitted)")
+    return "\n".join(lines) + "\n"
 
 
 def fact_relevance_score(
@@ -717,6 +783,8 @@ def build_decision_context(
             f"{int(graph_age_seconds)}s\n"
         )
     known_fact_ids = {fact.id for fact in project.facts}
+    interim_facts = [fact for fact in project.facts if getattr(fact, "interim", False)]
+    normal_facts = [fact for fact in project.facts if not getattr(fact, "interim", False)]
     deduped_caps = _dedup_capabilities(capabilities)
     capability_fact_ids = {
         ref
@@ -743,7 +811,7 @@ def build_decision_context(
         if isinstance(fid, str) and fid in known_fact_ids:
             breakthrough_fact_ids.add(fid)
     non_origin_facts = sorted(
-        ((idx, fact) for idx, fact in enumerate(project.facts) if fact.id != "origin"),
+        ((idx, fact) for idx, fact in enumerate(normal_facts) if fact.id != "origin"),
         key=lambda item: (item[1].created_at or "", item[0]),
     )
     stagnant_streak = 0
@@ -867,15 +935,17 @@ def build_decision_context(
                 if omitted_total > 0:
                     finding_lines.append(f"- ... (+{omitted_total} additional findings omitted)")
                 findings_section = "\n".join(finding_lines) + "\n"
+    interim_section = _interim_milestone_section(interim_facts, project.steps, referenced_fact_ids)
     prefix = (
         header + operator_context(project) + project_section + goals_section + steps_section + findings_section
+        + interim_section
         + "# Key Facts (by relevance, budget-limited)\n"
     )
 
     recent_fact_ids = {
         fact.id
         for _, fact in sorted(
-            ((idx, f) for idx, f in enumerate(project.facts) if f.kind != "execution_error"),
+            ((idx, f) for idx, f in enumerate(normal_facts) if f.kind != "execution_error"),
             key=lambda item: (item[1].created_at or "", item[0]),
             reverse=True,
         )[:_RECENT_DECISION_FACT_WINDOW]
@@ -889,7 +959,7 @@ def build_decision_context(
         ][:_RECENT_ERROR_FACT_WINDOW]
     }
     ranked_facts = sorted(
-        enumerate(project.facts),
+        enumerate(normal_facts),
         key=lambda item: (
             fact_relevance_score(
                 item[1],
@@ -904,7 +974,7 @@ def build_decision_context(
         reverse=True,
     )
     rendered_facts = {}
-    for fact in project.facts:
+    for fact in normal_facts:
         fact_data = fact.model_dump(mode="json", exclude_none=True)
         fact_data.pop("producer_execution_id", None)
         fact_data["description"] = fact.description
@@ -914,7 +984,7 @@ def build_decision_context(
             sort_keys=False,
         )
     fact_sizes = {fact_id: len(text.encode("utf-8")) for fact_id, text in rendered_facts.items()}
-    total_kind_counts = Counter(fact.kind for fact in project.facts)
+    total_kind_counts = Counter(fact.kind for fact in normal_facts)
     selected = [fact for _, fact in ranked_facts if fact.id in referenced_fact_ids]
     selected_kind_counts = Counter(fact.kind for fact in selected)
     selected_facts_size = sum(fact_sizes[fact.id] for fact in selected)
@@ -922,7 +992,7 @@ def build_decision_context(
 
     def summary(selected_count: int, kind_counts: Counter) -> str:
         omitted_kind_counts = total_kind_counts - kind_counts
-        return _decision_summary(len(project.facts), selected_count, omitted_kind_counts)
+        return _decision_summary(len(normal_facts), selected_count, omitted_kind_counts)
 
     required_summary = summary(len(selected), selected_kind_counts)
     summary_bytes = len(required_summary.encode("utf-8"))

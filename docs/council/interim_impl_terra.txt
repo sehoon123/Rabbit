@@ -1,0 +1,44 @@
+VERDICT: REVISE — sound direction, but fix deduplication, triggering, security, and consumer semantics before implementation.
+
+Based on the supplied mechanics; I could not inspect the repository or verify container connectivity.
+
+Q1. The scope is reasonable for v1. Main corrections:
+- A published milestone is a persistent, worker-reported Fact, not independently confirmed and not a completed Step. It survives failure unless explicitly corrected or deleted.
+- Include `interim` in deduplication identity; otherwise an identical final Fact could resolve to an interim Fact and fail finish.
+- Enforce the cap and deduplication atomically, with lease/generation validation in the same transaction.
+- A cap of four applies to interim Facts per execution, not all Facts per Step: the existing API still permits multiple non-interim publications. Do not claim a total server-enforced cap without changing that contract.
+- Do not put credentials or other secrets in milestone descriptions.
+
+Q2. Use the explicit column: deriving from `to_fact_id` misclassifies all Facts while a Step runs and can change their meaning later. Cap at four per execution, including after retries. Check deduplication before the cap, so an identical retry succeeds even at the limit.
+
+Reject whitespace-only or over-800-character descriptions, negative/error kinds, and test results other than `None` or `supported`. Preserve existing test metadata validation; do not fabricate a supported test result merely to publish a milestone. These checks cannot prove the claim is positive or verified. Require a concise account of what was verified, but do not require an artifact or source: valid observations need not have either.
+
+Return 409 on a new fifth milestone: “Milestone limit reached; continue work and include further results in the final outcome.”
+
+Q3. Choose (c): no interim capability commits; findings remain finish-only. This deliberately leaves the capability-visibility and timeout-omission gaps unresolved. Do not compensate by putting secrets verbatim in Facts; use existing approved secure references if available.
+
+No capability schema or client change is needed for v1. Correct a false milestone with a later correcting Fact or outcome. Do not rely on DELETE as correction until its effects on citations, capabilities, and graph integrity are verified. If immediate capability sharing is essential, design scoped secret storage and revocation before choosing (a).
+
+Q4. Choose (A), conditional on verified reachability and authentication. Host networking does not establish that the Compose service name resolves or that the server is safely reachable. Do not expose an otherwise unauthenticated server broadly just to make this work. Execution identity headers alone are not necessarily authentication; use existing authentication or a narrowly scoped execution credential. Keep credentials out of tool arguments, output, and logs.
+
+Tool: `publish_milestone(description, source_fact_ids?)`. It sets `interim=true`, uses an existing valid Fact kind, and returns a structured Fact ID or actionable error. Use bounded timeouts; retries must be idempotent. No mid-run artifact registration in v1. If safe direct connectivity is unavailable, defer rollout or use (B) with per-execution mailboxes, acknowledgements, and idempotency; a spool need not permanently forgo returning an ID.
+
+Q5. Render, for example: “Interim milestone — worker-verified; not independently confirmed; Step not concluded.” Show at most 10, with an additional 12 KB total UTF-8 budget; prioritize confirmed Facts, then diversity across executions and recency. Keep IDs and provenance intact; never present a summary as a citable Fact. Ensure omitted milestones remain discoverable through normal graph/search paths.
+
+Increment `knowledge_revision` on a new milestone. Emit the normal fact-created event and advance `event_seq` through the existing event mechanism; do not increment a sequence independently of its event. Do not bump `planning_revision` unless testing shows it is required for correctness of decision validation.
+
+Use the existing evidence-review floor and single in-flight Decide, but exclude interim Facts from the breakthrough signature so they cannot bypass cooldown. Preserve breakthrough behavior for other evidence. Coalesce changes during an in-flight Decide and ensure at least one later review sees milestones absent from its snapshot; test this rather than assuming the current cursor behavior.
+
+Exact v2 wording:
+
+Execute: “Publish up to four concise milestones when you have verified a positive result useful before this Step concludes. Include what was verified; do not publish attempts, negative results, or secrets. Use `publish_milestone`. Continue the work and provide a final outcome; cite relevant milestones where supported.”
+
+Decide: “Interim milestones are worker-reported evidence, not independent confirmation or Step completion. Use them where justified, but account for in-flight work and avoid duplicating it.”
+
+Q6. Keep `to_fact_id` final-only; an interim Fact never closes a Step. Audit consumers that equate “Fact from a Step” with its outcome or assume one Fact per Step: recent-closed lists, reports, graph/search, `from` validation, completion citations, and capability/finding provenance. Preserve interim provenance and citations after timeout or abandonment. Completion may cite a milestone if the existing completion criteria are actually satisfied; publication alone is insufficient. The final outcome should summarize consequential results and cite milestones where the current interface permits.
+
+Q7. Add tests for concurrent cap/dedupe races, final/interim identical payloads, migration idempotency, event/revision behavior, in-flight Decide coalescing, omitted-context discoverability, authentication, secret leakage, and timeout/abandonment. Verify all existing consumer assumptions and run the existing suite.
+
+Canary v2 against a comparable baseline. Roll back immediately for unauthorized access, secret exposure, invalid citations, or lost/corrupted Facts. Investigate and pause expansion for sustained >2× Decide calls, >25% p95 Decide latency increase, or a material increase in duplicate work or decline in solved rate; use sufficient samples rather than treating small counts as conclusive.
+
+Rollback the v2 prompt/tool exposure first, but retain server support and correct rendering for already-published milestones until active executions drain and existing citations remain usable.

@@ -1,0 +1,144 @@
+VERDICT: REVISE — approve the direction, with corrections to deduplication, trigger behavior, lifecycle semantics, and rollout gating.
+
+Q1. Overall design
+
+This is appropriately scoped for v1. Keep interim publication small; do not add capability persistence, a spool processor, or mandatory artifact uploads yet.
+
+Required corrections:
+- Include interim in deduplication identity.
+- Make deduplication, cap enforcement, and insertion atomic.
+- Exclude interim-only evidence from the breakthrough cooldown bypass.
+- Do not describe verified observations as “unconfirmed”; distinguish observation validity from step completion.
+- Gate tool exposure explicitly, not just through prompt wording.
+- Do not force a worker to conclude merely because it reached the publication cap.
+
+This review relies on the supplied mechanics. Network reachability, revision consumers, and downstream single-Fact assumptions still need code-level verification.
+
+Q2. Schema, cap, and validation
+
+Choose the explicit interim column. Derived status is incorrect before finish, when every Fact differs from to_fact_id, and after abandonment, when no final pointer may exist.
+
+Treat interim as immutable publication provenance: “published before the execution’s conclusion,” not “currently running” or “unverified.” Finishing does not clear it.
+
+Cap 4 is reasonable. Enforce:
+- Existing execution identity, generation, lease, ownership, and running-state checks.
+- Nonblank description, at most 800 characters after trimming.
+- Existing valid kind/test combinations, additionally excluding negative_result, execution_error, and test_result values other than None/supported.
+- Deduplication including interim, before the cap check.
+- Atomic count-and-insert, scoped to the execution.
+- No revision changes for duplicate requests.
+
+A final payload otherwise identical to an interim payload must create or resolve to a non-interim Fact, never return the interim Fact.
+
+Do not require source IDs or artifacts: direct observations can be original evidence. Require the prompt to describe what was actually checked; the server cannot establish truth from metadata.
+
+Change the cap error to: “Milestone cap reached; continue work and report the final outcome normally.”
+
+Q3. Capabilities and findings
+
+Choose (c) for v1.
+
+Exact changes:
+- Do not add acquired to PublishFactRequest or facts persistence.
+- Leave capability commitment tied to the final outcome’s acquired list.
+- Tell Execute to carry forward all still-valid acquired capabilities into its final output.
+- Keep findings finish-only.
+
+This deliberately does not solve immediate structured capability availability or guarantee recovery of capabilities omitted during timeout wrap-up. Do not advertise either benefit.
+
+Do not require credentials verbatim in descriptions. Follow existing secret-handling rules and use resolvable references where available; do not assume a worker-local path is accessible to peers.
+
+No retraction schema is required for this pilot. A disproved milestone needs an explicit correcting final Fact citing it, promptly if other work could be misled. Operator deletion is exceptional cleanup, not a reliable retraction mechanism: verify reference handling first. Immediate machine-readable correction while continuing execution would require additional scope.
+
+Q4. Transport and tool contract
+
+Choose (A), direct HTTP, provided reachability is demonstrated from the actual worker container.
+
+Use:
+publish_milestone(description, source_fact_ids=[])
+
+The extension supplies the project, step, execution, generation, and interim=true. These must not be model-controlled arguments. Use the actual /projects/{pid}/steps/{sid}/facts route.
+
+Return the committed fact_id and a clear success indicator; otherwise return a classified error. Never claim success after an ambiguous network failure. Retry transient failures only with the identical payload so server deduplication remains effective.
+
+Requirements:
+- Test authenticated publication from the real host-network worker configuration.
+- Configure one reachable base URL; do not assume Compose service DNS works there.
+- Preserve existing authentication and lease enforcement. Execution IDs and generation are identifiers/fencing data, not sufficient authentication by themselves.
+- Use bounded request timeouts; avoid logging credentials or sensitive request bodies.
+- Expose the extension only to enabled Execute sessions.
+
+No new artifact registration path in v1. Keep the description sufficiently self-contained to be useful without opening an unavailable workspace.
+
+If connectivity fails, fix the deployment route before rollout. Do not silently introduce a second spool transport.
+
+Q5. Decide rendering, triggers, revisions, and prompts
+
+Render:
+“Interim milestone — verified observation; step not concluded”
+Include Fact ID, producer step, current step status, and description. Preserve the label after failure/abandonment, showing that status explicitly; failure does not automatically invalidate an earlier observation.
+
+Budget:
+- At most 8 interim entries.
+- At most 8,000 characters total, including metadata.
+- Fit within the existing overall budget, not in addition to it.
+- Prefer relevant/referenced entries, then newest entries.
+- Prefer final outcome Facts under budget pressure; expose an omitted-count indicator.
+
+Choose to increment knowledge_revision and event_seq transactionally for each newly inserted interim Fact, but not planning_revision. Duplicates increment neither. Before merging, verify that these updates do not invalidate every in-flight Decide merely because additive evidence arrived; correct such coupling rather than introducing decision starvation.
+
+Keep evidence_rev detection and the existing floor/single-flight mechanism, but exclude interim Facts from breakthrough_sig. Otherwise supported interim publications can bypass the intended cooldown.
+
+Also verify that evidence arriving during Decide remains pending: acknowledge only the evidence snapshot consumed by that run, not whatever revision exists when it finishes.
+
+Exact Execute addition:
+
+“During execution, use publish_milestone for a verified positive observation that could materially help other work before this step finishes. State what you observed and how you verified it; do not publish plans, attempts, routine progress, negative results, or inconclusive results. Keep descriptions concise and use at most four milestones. Publication does not finish the step; continue normally after reaching the limit. Return the normal final outcome, citing useful milestones, correcting any invalidated observations, and retaining all still-valid acquired capabilities.”
+
+Exact Decide addition:
+
+“Interim milestones are verified observations published before a step’s conclusion; they may support follow-up work but do not mean the producing step has finished or its entire objective succeeded. Account for in-flight work to avoid duplication, and prefer explicit later corrections over the observations they correct.”
+
+Q6. Multiple-Fact consumer semantics
+
+The essential invariant is: to_fact_id identifies the conclusion; neither newest Fact nor non-interim status alone does.
+
+Audit and fix:
+- Queries or maps that assume one Fact per step/execution, including joins that now duplicate step rows.
+- Recent-closed lists: one entry per concluded step, using its final pointer and conclusion time.
+- Reports: distinguish step counts, final outcomes, and interim evidence.
+- Graph/search/from: allow multiple Facts and citations to interim Facts without implying producer completion.
+- Complete/goal decisions: an interim can be evidence where permitted, but cannot substitute for required producer-step completion.
+- Capability/finding commitment: use the selected final outcome only; do not accidentally commit once per Fact.
+- Timeout, cancellation, failure, and retries: preserve already-published Facts with their original execution provenance; a new execution gets its own cap.
+- Summary/context builders: do not concatenate all Fact descriptions into another unbounded section.
+
+Do not require every interim to be cited by the final Fact. Omission is not retraction, and non-interim does not itself mean “selected final.”
+
+Q7. Tests, rollout, rollback, and metrics
+
+Keep the proposed tests and add:
+- Concurrent publication at the cap.
+- Retry after a committed request whose response was lost.
+- Duplicate retry after cap exhaustion.
+- Identical interim/final payloads.
+- Publish racing with finish, cancellation, or lease expiry.
+- New generation cannot publish under or finish with the previous execution’s identity.
+- Revision/event increments exactly once per insertion.
+- Interim-only publications never bypass cooldown.
+- Evidence arriving during Decide produces a later eligible review.
+- Multiple-Fact joins do not duplicate steps or corrupt aggregates.
+- Rollback with existing interims and already-running sessions.
+
+Roll out first to a small v2 cohort. Gate both tool availability and server acceptance of new interim publications. Leave default unchanged.
+
+Rollback must disable new publication, including calls from existing sessions; reverting prompts alone is insufficient. Retain existing Facts and keep finalization working. Suppressing interim Decide context also requires suppressing their trigger contribution.
+
+Suggested initial stop thresholds:
+- Immediate: cross-execution publication, lease bypass, broken finalization, secret exposure, or false tool success.
+- Pause expansion: any attributable severe false-positive action or repeated cap/deduplication failures.
+- Roll back after sufficient comparable samples: over 20% regression in p95 Decide latency or over 10% relative increase in duplicate-work rate without offsetting outcome gains.
+
+Measure publication-to-Decide-consumption latency, not just API visibility. Also track rejected stale decisions, in-flight evidence backlog, timeout finalization failures, and credentials/capabilities omitted from final output.
+
+Before coding, settle the network route, revision semantics, and correction expectations. Those are the remaining design gates.

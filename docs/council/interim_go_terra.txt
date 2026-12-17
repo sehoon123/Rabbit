@@ -1,0 +1,13 @@
+VERDICT: GO — implement only after an isolated real-worker reachability and authentication probe passes.
+
+Q2: Corrected wording:
+Execute: “When you verify a positive result useful before this Step finishes, call `publish_milestone` with a description of at most 800 characters explaining what was verified and how to use it; include brief verbatim proof where useful, including credentials, session details or keys as permitted by existing Fact rules. Publish at most four milestones per execution and never publish attempts, recon notes, negatives, inconclusive results or speculation; continue working, cite useful milestones in the final outcome, and retain all still-valid acquired capabilities there.”
+Decide: “Facts marked `interim: true` report positive milestones from Steps that may still be running, failed or abandoned; use and cite them as evidence or leads, while checking their scope and freshness and avoiding unnecessary duplicate work. They may be corrected or superseded and do not establish Step or goal completion: completing a goal requires citing at least one relevant non-interim Step outcome Fact.”
+
+Q3:
+- Bind publication to an authorized, active execution and generation; serialize against finish and concurrent inserts, with database-enforced deduplication and cap.
+- Retry only ambiguous transient failures with the identical payload; specify the exact 409 message and return it without retrying.
+- Run the gate probe against an isolated test project, not the active project; verify actual injected credentials and network configuration.
+- Enforce D3 against cited, relevant Facts actually referenced by `steps.to_fact_id`, not merely any non-interim Fact.
+
+Q4: a — implement, test and commit now; deploy when no project is active to avoid interrupting proj_024.

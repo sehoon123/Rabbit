@@ -1,0 +1,47 @@
+# Council — Mid-run positive milestone Facts + multiple Facts per Execute Step
+
+Autonomous multi-agent security assessment (Cairn, authorized labs). Team taste: "elegance is in simple", maximum agent autonomy, light shackles — "shackle the warrant, never the verdict space". Active prompt group is `v2`; `default` prompt stays untouched. The ask: judge the idea and give a minimal, safe design (not implementation yet).
+
+## Current architecture (relevant facts)
+
+- A Decide step assigns one bounded task to one Execute worker. The worker runs up to 20 minutes (execute timeout 1200s; pi max_steps 16). While it runs, Decide sees **no new Facts** from it — everything is published at the end when the worker returns its single JSON Fact (or at timeout wrap-up).
+- Server already has `POST /projects/{pid}/steps/{sid}/facts` (`publish_fact`), callable while the execution is `claimed`/`running` with the execution identity + generation and valid lease. It inserts a new Fact row (`producer_step_id`, `producer_execution_id`, kind, test_result, sources, artifacts, optional test metadata) and **already dedupes** identical description/kind/test/source/artifact tuples. There is no DB uniqueness limit of one Fact per step/execution.
+- `POST /projects/{pid}/steps/{sid}/finish` takes ONE `outcome_fact_id`; server sets `steps.to_fact_id = outcome_fact_id` and `concluded_at` (so `steps.to_fact_id` is singular). `execute.py` today calls `publish_fact` once, then `finish_step` with that Fact. Findings and `acquired` capabilities (credential/session/key/exploit/...) are committed at finish from the outcome Fact's `acquired` array.
+- Note: `publish_fact` currently does not bump project `knowledge_revision/planning_revision/event_seq` (only `finish_step` does). The dispatcher loop detects newly appeared Fact IDs each tick and bumps its `evidence_rev`, so a mid-run Fact can still trigger evidence-review Decide; Decide only sees graph Facts.
+- Facts table columns: `id, project_id, description, producer_step_id, producer_execution_id, kind, test_result, test_key, test_question, test_method, test_condition_fact_ids, created_at`. There is no provisional/interim/retracted/superseded field today. There is an operator `DELETE /facts/{fid}` endpoint.
+- Decide prompt context is already large: Key Facts ≈ 148–152 KB (43–45 Facts × ~3.4 KB average), Decide latency 2–7 min at times (very long model thinking). Decide has `read artifact/<id>` and can cite Fact IDs in `from`; `# Acquired Capabilities` is fed from committed capabilities.
+
+## Observed pain (from recent same-type lab runs)
+
+1. A 20-min step confirmed the full mid-chain: victim XSS session theft at ~minute 11, SQL injection dumping the admin password, admin login (~minute 12 of its 20-min run). Its final wrap-up Fact omitted a Java-serialized `admin-prefs` cookie header it had already captured in its workspace artifact. During the remaining ~10 minutes and after, Decide had no visibility and spawned 7 parallel steps guessing answer candidates / unrelated routes. When the 20-min limit hit, wrap-up text lost the cookie lead.
+2. Another run's worker achieved: authenticated SQLi at 04:07:44 → admin login 04:08:20 → Java-deserialization cookie decoded 04:13:47 → ysoserial attempts at 04:14:42, but published nothing until its wrap-up at ~04:17. Decide spent that window creating duplicate SQLi/admin steps.
+3. Multiple 20-min timeouts occurred in 3 of the last 4 runs (some completed useful work internally but returned only a brief wrap-up). Slots and time are wasted while the planner cannot build on confirmed positive results.
+
+## User's key argument
+
+- Negative/benign conclusions **must stay conservative** (only at step completion after controls): a premature `not_observed` can wrongly close a surface and is costly to undo.
+- Positive findings are additive and re-verifiable: if a mid-run positive Fact were a false positive, other agents/Decide can re-test it. The damage from withholding positive progress for 10–20 minutes (invisibility, duplicate steps, late handoff) is larger.
+- Also: during a 20-minute step, a worker may legitimately discover **several** distinct Facts (e.g., XSS execution, stolen session, SQLi dump, admin password, admin login, serialized cookie). The user asks whether one Step should be allowed to emit **multiple Facts** (not just one), both mid-run and at completion.
+
+## Questions
+
+Q1. Verdict on **mid-run positive milestone Facts** emitted by an executing Step: APPROVE / REVISE / REJECT? Strongest argument against your own verdict. Same for **multiple Facts per Step** (e.g., up to several milestones + final outcome): approve, cap, or reject?
+
+Q2. If approved, what is the minimal safe contract?
+   - Which Facts qualify mid-run (e.g., only newly verified reusable assets/capability transitions/acquisitions? What about `supported` observations, findings, `inconclusive`, `not_observed`, `execution_error`?)
+   - What evidence bar must each carry (verbatim proof/control/artifact; replayable), and should there be a provisional/interim mark or source flag (`interim` vs final `outcome_fact_id`), sequence ordering, or "supersedes/retracts" relationship?
+   - How to keep false positives from poisoning the graph/report (can a later Fact correct/retract an interim one; how should Decide treat interim Facts; can `complete` cite an interim Fact)?
+
+Q3. Per-step multiplicity: how many Facts should a step be allowed to emit, and under what rule? (e.g., unbounded positive milestones? 1–3? "only when new capability/asset or a new trust/attack-surface boundary is reached"?). How do we prevent spam, duplicate Facts from siblings, and `to_fact_id` confusion — what should `steps.to_fact_id` point to (final outcome Fact only? first/last?), and how should facts without `to_fact_id` be treated by graph consumers (completed/abandoned steps, reporting, recent-closed list, capabilities, findings)?
+
+Q4. Capabilities/Findings: should mid-run Facts be able to contribute `acquired` capabilities immediately (session/key/credential/exploit) so peers/Decide see them? Should Findings ever be emitted mid-run, or only at finish? What about the `acquired`/findings coupling currently done only from the final Fact — any duplication risk to guard against?
+
+Q5. Trigger/context mechanics: each new Fact bumps `evidence_rev` and can trigger evidence-review Decide. Should every milestone Fact trigger Decide immediately, or should milestones be debounced/batched? How to prevent Decide context bloat (already ~150 KB Key Facts, 2–7 min latency) when a single 20-min step can add many Facts — suggested description length/caps, and whether interim Facts should be ranked/filtered differently in Key Facts?
+
+Q6. Simplicity & mechanics: given `publish_fact` already supports multiple Facts per execution and `finish_step` takes one `outcome_fact_id`, what is the **simplest** way for a running worker to emit mid-run facts? (e.g., a small pi tool / internal callback to the existing endpoint with execution identity; driver-side marker parsing; workspace spool polled by dispatcher; other). What minimal server changes are required (revision/event bump on interim publish? a flag column? tests)? Where would you draw the line to avoid over-engineering? Mention whether the lack of `knowledge_revision` bump on `publish_fact` matters.
+
+Q7. Prompt changes if any (v2 Execute only? Decide?): exact minimal wording (WHAT not HOW) so workers emit major verified positive milestones promptly but do NOT flood the graph with routine recon/negatives or overclaim. Keep generic (no lab-specific nouns).
+
+Q8. Metrics and rollback: what to watch (time from discovery to Fact visibility, duplicate/overlap steps, decide prompt bytes/latency, Facts per step, provisional/false-positive/retraction rate, time-to-goal/solved rate, partial-state incidents) and what threshold would justify reverting the change?
+
+Answer in English, brief, plain text only (no tool-call markup). Start with: VERDICT: APPROVE / REVISE / REJECT (+ one line on multiple facts per step). Then Q1–Q8.

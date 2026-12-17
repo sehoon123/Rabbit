@@ -1,0 +1,66 @@
+VERDICT: REVISE — approve verified mid-run positive milestones with provenance, correction, and bounded context.
+Multiple Facts per Step: approve; use a small soft target, not a rigid cap that hides important discoveries.
+
+Q1. Verdict
+
+The benefit is earlier handoff and less duplicated work. The strongest counterargument: a convincing but wrong or stale positive can cause parallel agents to build on bad evidence, including an invalid capability, before correction reaches them. Positive claims are not inherently harmless.
+
+Q2. Contract
+
+- Publish mid-run only a material, positively verified observation: a reusable asset, capability or access transition, finding, or newly crossed trust boundary. “Supported” qualifies only when it asserts such a positive result. Routine recon does not.
+- Keep not_observed, inconclusive, execution_error, and negative conclusions for completion after appropriate controls. Runtime problems can remain in logs.
+- Each Fact states the precise claim, scope, time, and relevant conditions, with a short proof and durable, accessible artifact or source sufficient to verify it. Distinguish observed behavior from inference. Never put raw secrets in descriptions.
+- Mark its origin as a milestone; this is provenance, not a guarantee that it is true. The final outcome is identified by the finish pointer, not by publication order.
+- Allow the producing execution, while its lease is valid, or an operator to retract a Fact with a reason; retain it for audit. Corrections are new Facts. Flag dependent claims and capabilities for revalidation rather than silently deleting history. Retraction must also trigger evidence review.
+- Decide may use and cite an unretracted milestone immediately, with its conditions and freshness. Complete may cite one only if the evidence actually satisfies the goal’s normal proof standard; publication alone is not proof, and worker completion need not be required.
+
+Q3. Multiplicity and graph semantics
+
+Aim for roughly 3–5 milestones per Step plus one final outcome. Treat that as a prompt and monitoring target, not a hard limit. Emit another only for a distinct, useful verified result, not each intermediate command or rephrasing.
+
+Use the existing exact deduplication, plus idempotent publication for retries. Do not merge distinct evidence merely because sibling workers describe it similarly. Show Decide active assignments and recent milestones to discourage overlap.
+
+steps.to_fact_id points only to the final outcome selected by finish. Other Facts remain first-class graph evidence even if their Step times out or is abandoned; show their producer and Step status. Recent-closed views remain Step/outcome-oriented. Reports may use other supported Facts, but must exclude retracted or unreviewed dependent claims.
+
+Q4. Capabilities and Findings
+
+Make a verified, usable acquisition available immediately if the capability can be stored securely and committed atomically with its supporting Fact. Record scope, freshness and provenance; handle expiry or revoked support. A retracted source must not leave a solely supported capability presented as valid.
+
+This requires extending the current publish path: publishing the Fact alone does not commit acquired. Make capability materialization idempotent across milestones, retries and finalization. If that atomic path is not available, publish the evidence but do not pretend the capability is committed.
+
+Publish verified finding evidence mid-run, but defer authoritative Finding materialization to finish for the minimal first version. At finish, consider supported milestone evidence as well as the final outcome, and deduplicate. Reports can still use valid evidence from an interrupted Step.
+
+Q5. Trigger and context
+
+Coalesce milestones arriving within approximately 10–30 seconds into one evidence review. Permit only one review in flight; if evidence changes during it, schedule one follow-up. Do not wait for the worker to finish.
+
+Target 400–800 characters per milestone description, with a reasonable hard size limit and details in artifacts. Rank by relevance, freshness and materiality; retain compact IDs, scope and provenance for discoverability. Bound the milestone section and compact older Key Facts too—otherwise the existing 150 KB problem remains. Ensure omitted detail remains retrievable; add Fact retrieval if artifacts alone cannot provide it.
+
+Q6. Mechanics
+
+Use a small Execute-side tool/internal callback to publish through the existing endpoint. The driver supplies execution identity and generation; the server checks project, ownership, lease and scope. This is simpler and more reliable than parsing output markers or polling a workspace spool.
+
+Minimal server work:
+- Record milestone origin and retraction state/reason; preserve history and validate referenced artifacts.
+- Atomically update the relevant knowledge/event revisions on a new publication or retraction. Update planning_revision if required by its existing staleness contract. Deduplicated retries should not cause extra revisions.
+- Ensure the dispatcher notices retractions and capability changes, not just new Fact IDs. A single committed change should not cause duplicate reviews through multiple notification paths.
+- If immediate acquisitions are included, add the atomic, idempotent capability commit described above.
+- Test lease/generation rejection, retries and concurrent duplicates, timeout/finish races, retraction and dependent evidence, revision visibility, and final outcome selection.
+
+The missing knowledge_revision bump matters whenever consumers use it for cache invalidation or staleness; the dispatcher’s new-ID scan does not protect those consumers or detect retractions. Avoid a general event-sourcing or workflow redesign.
+
+Q7. Minimal v2 prompt wording
+
+Execute:
+“Publish a milestone promptly when you verify a material positive result another worker can use. State only what the evidence proves, its scope and conditions, and link durable proof. Do not publish routine activity, speculation, or premature negative conclusions. Correct or retract your own milestone if you discover it is wrong. Continue the assigned task within its bounds.”
+
+Decide:
+“Consider verified milestones from running Steps alongside final outcomes. Check their evidence, scope and freshness; do not treat publication as proof. Use active assignments and recent milestones to avoid duplicate work. Do not rely on retracted or unreviewed dependent evidence.”
+
+Leave the default prompt unchanged.
+
+Q8. Metrics and rollback
+
+Measure discovery-to-visibility and publish-to-visibility separately, overlap Steps, Facts per Step, retractions/false positives, capability partial-state incidents, Decide prompt bytes and latency, time-to-goal and solved rate. Compare with similar baseline runs; discovery timestamps are best-effort telemetry.
+
+Immediately disable milestone publication or immediate capability commits for unsafe cross-project access, stale capabilities presented as valid, or completion based on known retracted evidence. After a meaningful sample, investigate or revert if prompt size or time-to-goal worsens by roughly 20% without a compensating reduction in overlap or improvement in solved rate. Rollback should stop new emissions while preserving existing evidence and corrections for audit.

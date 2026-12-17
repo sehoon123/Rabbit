@@ -1,0 +1,40 @@
+# Council — Final GO/NO-GO for implementing v1 interim positive milestones (+ exact prompt wording & rollout order)
+
+Prior rounds fixed the design by majority:
+- D1=C: capabilities & findings remain finish-only (no interim capability/finding commit; final outcome carries still-valid acquired).
+- D2=A: direct HTTP from worker container to `POST /projects/{pid}/steps/{sid}/facts` with execution identity env; rollout gated on a real host-network worker reachability+auth probe; fail closed/defer if unreachable (no silent spool fallback).
+- D3=Y: interim Facts may be cited as supporting evidence, but goal `complete` requires at least one **relevant non-interim outcome Fact (`steps.to_fact_id`)**.
+- D4=S1: brief verbatim proof incl. credentials/session/keys allowed inside ≤800-char interim description (same as existing Fact rules).
+- D5=R1: Decide gets a dedicated compact `# Interim Milestones` section (tagged, capped newest 8–12, truncated ~400 chars at whitespace/sentence boundary, omitted count + full Fact ID pointer, fixed budget ~4–12 KB separate from confirmed Key Facts).
+- D6=V1: new interim insert bumps `knowledge_revision` + `event_seq` only (never `planning_revision`; duplicates/rejections bump nothing).
+- Plus: explicit immutable `facts.interim` column (migration in db.py); `PublishFactRequest.interim`; interim validation (non-blank ≤800 chars; `test_result` only `supported` or None; no negative_result/execution_error/not_observed/inconclusive); atomic transaction `dedupe (interim included in key) → cap count 4 per execution → insert`; 5th returns 409 exact error to the model with "continue and return final outcome, do not retry" guidance; `finish_step` rejects interim `outcome_fact_id`; interim Facts excluded from `breakthrough_sig`/`breakthrough_pending`; evidence_rev detection + 30s floor + single in-flight Decide stay; no retraction schema (later correcting Fact / operator DELETE); v2 prompts only, default untouched; Execute-only pi tool `publish_milestone(description, source_fact_ids?[])` registered via a pi extension; no mid-run artifact registration; rollback disables publication (tool + server acceptance gated to v2 / flag) while retaining emitted tagged Facts.
+
+## Proposed exact v2 prompt additions (please approve or supply final corrected wording, ≤2 sentences each)
+
+**v2/execute.md** (new bullet near Handoff):
+> - **Publish verified milestones mid-run**: when you verify a positive result that could help other work before this Step finishes, call `publish_milestone` immediately with a concise description (≤800 characters) of what was verified and how to use it, including brief verbatim proof (credentials/session/keys allowed as in a Fact). Publish only verified positive results — never attempts, recon notes, negatives, inconclusive results, or speculation; at most 4 milestones per execution. Publishing a milestone does not complete the Step: continue working, and your final outcome Fact remains the Step's conclusion — cite useful milestones and keep all still-valid `acquired` capabilities in the final outcome.
+
+**v2/decide.md** (one line in Strategy):
+> Facts marked `interim: true` are verified positive milestones published before a Step's conclusion (the Step may still be running, failed, or abandoned): use them as evidence/leads and you may cite them in `from`, but they are not Step completion and may be superseded or corrected by later Facts — do not duplicate work they already cover and never treat publication as completion.
+
+## Proposed implementation order
+
+0. **Gate probe**: from an actual host-network worker container, verify HTTP reachability to the server (e.g., `http://127.0.0.1:8000`) and whether `POST .../facts` works with execution identity headers + whatever auth env we can inject; if not reachable/auth-able → stop and report (NO-GO for D2=A).
+1. Server/DB: `facts.interim` migration; `Fact.interim`; `PublishFactRequest.interim`; publish_fact validation/dedupe/cap/atomic + D6=V1 revision bumps; `finish_step` rejects interim outcome; complete path (wherever goal completion validates cited Facts) enforces D3=Y (≥1 relevant non-interim outcome Fact); tests.
+2. Dispatcher: loop.py `breakthrough_sig` excludes interim Facts; verify evidence_rev/evidence_review still sees them (and coalesces while Decide in flight); tests.
+3. Context: prompting.py render R1 compact `# Interim Milestones` section with caps/budget; ensure confirmed Key Facts untouched and interim facts available for `from` citations; tests for bytes/truncation.
+4. Worker tool: new pi extension tool `publish_milestone` (Execute only) calling the publish_fact endpoint; execute.py injects env (`CAIRN_API_BASE_URL`, project/step/execution/generation, token if needed); bounded timeout; same-payload retry once; exact error text returned; no secret logging; tests (extension invocation/unit where feasible).
+5. Prompt edits v2 execute/decide (above); run full test suite + forbidden-word/overfit tests.
+6. Deploy: note server change requires container rebuild/restart; **an active project is currently running (proj_024)** — deployment would interrupt it. Decide whether to (a) implement + test + commit now and deploy only when no active project, or (b) deploy immediately regardless, or (c) ask operator to run next lab after deploy (normal pipeline). Keep rollback path.
+
+## Questions
+Q1. FINAL VERDICT: GO / NO-GO for implementing v1 now (with gate probe first)?
+Q2. Exact prompt wording approved, or give final minimal corrected text for Execute and Decide.
+Q3. Any fatal flaw/omission in the implementation order or contract above? One line each if so.
+Q4. Deployment timing with active project (a/b/c) — one-line recommendation.
+
+Answer in English, plain text only, brief:
+VERDICT: GO|NO-GO — one line.
+Q2: APPROVED | <corrected wording>
+Q3: <corrections or none>
+Q4: a|b|c — one-line reason

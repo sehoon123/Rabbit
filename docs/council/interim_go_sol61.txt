@@ -1,0 +1,8 @@
+VERDICT: GO — Implement with the gate probe first; stop and report NO-GO for D2=A if authenticated worker-to-server publication fails.
+
+Q2: Execute: “Publish verified positive results that can help other work immediately via publish_milestone (≤800 characters; at most 4 per execution), describing what was verified and how to use it with brief verbatim proof (credentials/session/keys allowed); never publish attempts, recon notes, negatives, inconclusive results, or speculation. Publication does not complete the Step: continue working, cite useful milestones in your final outcome, and retain all still-valid acquired capabilities there.”
+Decide: “Facts marked interim: true are verified positive milestones, not Step conclusions; their Steps may still be running, failed, or abandoned, so check for later corrections, use still-valid milestones as evidence/leads, cite them in from, and avoid unnecessarily duplicating verified work. Goal complete requires at least one relevant non-interim Step outcome Fact (referenced by steps.to_fact_id); interim Facts alone never suffice.”
+
+Q3: Authenticate and bind publication to project/step/execution/generation rather than trusting identity headers; test server-side v2/flag rejection and rollback. Make the gate probe non-disruptive to proj_024.
+
+Q4: a — Implement, test, and commit now after the probe; defer rebuild/restart until no project is active, then run the next lab.

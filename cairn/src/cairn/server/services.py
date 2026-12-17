@@ -107,7 +107,9 @@ def fact_model(
         ]
     return Fact(
         id=row["id"], description=row["description"], producer_step_id=row["producer_step_id"],
-        producer_execution_id=row["producer_execution_id"], kind=row["kind"], created_at=row["created_at"],
+        producer_execution_id=row["producer_execution_id"], kind=row["kind"],
+        created_at=row["created_at"],
+        interim=bool(row["interim"]) if "interim" in row.keys() else False,
         source_fact_ids=sources, artifact_ids=artifacts,
         test_result=row["test_result"], test_key=row["test_key"], test_question=row["test_question"],
         test_method=row["test_method"],

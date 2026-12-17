@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import time
 import uuid
@@ -714,6 +715,14 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
         watch_dir = getattr(command, "watch_dir", None)
         stdin_text = getattr(command, "stdin_text", None)
         env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
+        env.setdefault("CAIRN_API_BASE_URL", "http://127.0.0.1:8000")
+        env["CAIRN_PROJECT_ID"] = project.project.id
+        env["CAIRN_STEP_ID"] = step.id
+        env["CAIRN_EXECUTION_ID"] = identity.execution_id
+        env["CAIRN_GENERATION"] = str(identity.generation)
+        internal_token = os.environ.get("CAIRN_INTERNAL_TOKEN")
+        if internal_token:
+            env["CAIRN_INTERNAL_TOKEN"] = internal_token
         # Always enforce the configured outer step timeout in both container and local modes
         # so a runaway loop can never hold a worker slot indefinitely.
         step_timeout = config.tasks.execute.timeout

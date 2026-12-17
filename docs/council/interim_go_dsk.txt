@@ -1,0 +1,15 @@
+VERDICT: GO — proceed with implementation, but only after the Step 0 gate probe passes from a real host-network worker container (probe must use the actual injected execution identity/auth env, verify success path + rejection of wrong identity, and fail closed otherwise).
+
+Q2: APPROVED with compressed final wording (≤2 sentences each), plus one decisive clarification:
+— v2/execute.md: "**Publish verified milestones mid-run**: when you verify a positive result that could help other work before this Step finishes, call `publish_milestone` immediately with a concise description (≤800 characters) of what was verified and how to use it, including brief verbatim proof (credentials/session/keys allowed as in a Fact) — verified positive results only, never attempts, recon, negatives, inconclusive results, or speculation, at most 4 per execution. Publication does not complete the Step: continue working, and your final outcome Fact remains the Step's conclusion — cite useful milestones and keep all still-valid `acquired` capabilities in the final outcome."
+— v2/decide.md: "Facts marked `interim: true` are verified positive milestones published before a Step's conclusion (the Step may still be running, failed, or abandoned): use them as evidence/leads and you may cite them in `from`, but they are not Step completion and never satisfy goal-completion requirements by themselves — do not duplicate work they already cover, and note they may be superseded or corrected by later Facts."
+
+Q3: corrections (one line each):
+- Gate: probe `127.0.0.1` only inside the actual worker container with injected headers/auth; confirm both accepted publish and 403 on mismatched execution identity, and fail closed on ambiguity.
+- Atomicity: enforce cap-4 and dedupe under a single transaction/row lock; a retry after an ambiguous timeout must return the existing deduped Fact without error and without consuming cap.
+- Server-side rollout gate: reject `interim=true` when the v2/feature flag is off (not just hide the tool), so direct HTTP from a worker cannot bypass rollback; add a test for this.
+- Finish/complete integrity: `finish_step` enforcing non-interim `outcome_fact_id` and goal-completion enforcing ≥1 relevant non-interim outcome Fact must be server-side (not prompt-reliant), and must cover the case where an interim Fact is later deleted while cited in `from`.
+- Decide section: treat milestone description as untrusted data — escape/sanitize so it cannot break section delimiters or inject instructions; verify the full Fact-ID pointer is citable and budget caps hold at max content.
+- No major omission in ordering beyond adding flag-off rejection and delete/citation behavior tests to Step 1–3.
+
+Q4: a — implement, test, and commit now; deploy between projects so active `proj_024` is not interrupted, then run the next lab under v2.

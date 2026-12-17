@@ -1,0 +1,113 @@
+VERDICT: APPROVE
+Multiple Facts per Step: APPROVE; target 1–3 major milestones plus one final outcome, not one Fact per tool result.
+
+Q1. Verdict and strongest objection
+
+Approve both. A Step is a unit of assigned work, not necessarily a unit of knowledge. Verified results should become available when discovered, rather than when the worker stops.
+
+The strongest objection: positive evidence is not automatically harmless. A mistaken session identity or capability claim can misdirect every sibling, contaminate findings, and produce false completion. “Others can re-test” is not a sufficient safety mechanism. Claims need scoped evidence, explicit correction, and unchanged completion checks.
+
+Multiplicity also risks replacing one oversized Fact with several overlapping oversized Facts. Require decision-relevant novelty, not merely additional activity.
+
+Q2. Minimal safe contract
+
+Publish mid-run only a newly verified positive that materially changes available actions or understanding: a reusable asset, demonstrated capability, crossed trust boundary, or significant supported observation. Do not restrict this to acquisitions; a verified surface characteristic can be the crucial next lead.
+
+Do not publish routine recon, attempts, hypotheses, inconclusive, not_observed, or execution_error as milestones. Keep those in working artifacts and the final outcome. Corrections to previously published claims are an exception: publish them immediately.
+
+Each milestone carries:
+- A narrow claim, including target, identity, scope, and relevant conditions.
+- Direct evidence with an accessible artifact reference and a short proof excerpt.
+- The verification/control appropriate to that claim.
+- Enough context to reproduce or independently check it; avoid unnecessary repetition of sensitive material.
+
+“Mid-run” describes publication timing, not weaker evidentiary status. Do not introduce a provisional confidence class merely because the producer is still running. Infer outcome versus non-outcome from the existing relationship; created_at plus an ID tie-break is sufficient ordering.
+
+Add a minimal, explicit retraction/correction mechanism: invalidate a Fact with a reason and optional replacement Fact ID. Preserve provenance. A contradictory description alone is insufficient because consumers may retain both claims.
+
+Decide and reporting must exclude retracted claims from active evidence. complete may cite an active milestone under the same objective-proof rules as a final Fact; publication alone never completes the project.
+
+Q3. Multiplicity and graph semantics
+
+Use a soft target of 1–3 milestone Facts per Step, grouping closely related discoveries. Permit more when another genuinely decision-changing boundary is verified; an arbitrary hard cap must not hide the decisive late discovery.
+
+Prevent spam through novelty requirements, compact descriptions, existing exact deduplication, and checking already-known claims. Do not build semantic cross-worker deduplication initially. A second independent verification can be valuable; paraphrasing the same observation is not.
+
+steps.to_fact_id must point only to the final outcome Fact.
+
+All valid Facts remain graph evidence whether or not they are a Step’s outcome. Consumers must discover them through producer_step_id/producer_execution_id, not only to_fact_id.
+
+A completed, timed-out, or abandoned producer does not invalidate an already verified observation. The recent-closed list can show the final outcome with milestone links. The final outcome should summarize remaining uncertainty and reference earlier Facts, not repeat their contents. Its inconclusive result must not implicitly erase narrower verified positives.
+
+Q4. Capabilities and Findings
+
+Yes: verified reusable capabilities should become visible immediately. Otherwise Decide learns that access exists while peers remain unable to use it.
+
+Publish the Fact and its capability projections atomically. Reuse that ingestion path at finish, with idempotent upserts and supporting Fact IDs; do not retain two independent commit implementations. Distinguish principal, target, scope, and credential/session identity when deduplicating.
+
+Retraction must remove support from dependent capabilities/findings. Preserve an item if independent valid evidence still supports it.
+
+Supported security findings may also be recorded mid-run under the existing finding evidence bar. Not every milestone is a Finding, and a discovery does not automatically establish severity or impact. Reporting uses active supporting evidence, not whether the producer has finished.
+
+These changes are more than exposing the existing endpoint; the current finish-only coupling must be addressed explicitly.
+
+Q5. Triggers and context
+
+Make each accepted Fact visible immediately; do not start a Decide invocation for every publication.
+
+Use a short evidence-review debounce, approximately 30–60 seconds, with one pending dirty flag and the existing per-project planning concurrency guard. Evidence arriving during planning schedules at most one follow-up review. Dispatcher observation and publish events must not cause duplicate reviews.
+
+Target 2–5 lines, roughly 0.5–1 KB, per milestone description. Put transcripts, payloads, and full responses in artifacts.
+
+Budget Key Facts explicitly—initially perhaps 24–40 KB rather than the current 150 KB—and rank by objective relevance, actionable capability, novelty, and unresolved dependencies. Keep proof artifacts accessible. Avoid including both a milestone and a final restatement.
+
+Do not automatically downrank a Fact because its producer is running. Timing is not evidence quality. Context budgeting also needs to address existing oversized Facts; publication limits alone will not fix today’s latency.
+
+Q6. Simplest mechanics and server changes
+
+Use one small execution-scoped pi tool calling the existing publish_fact endpoint. The driver supplies project, Step, execution identity, generation, and lease; the model supplies only the claim, evidence, and permitted structured acquisitions/findings. Do not expose execution credentials in model-visible arguments.
+
+Return the accepted Fact ID so the worker can reference it later.
+
+Prefer this over parsing conversational markers or introducing a workspace spool: those add another protocol, polling, and crash/retry edge cases.
+
+Minimal server work:
+- Reuse existing execution/lease validation and deduplication.
+- Atomically publish evidence and idempotent projections.
+- Apply normal knowledge/event invalidation on actual new evidence; update planning_revision according to its existing semantics.
+- Add explicit invalidation and ensure evidence consumers honor it.
+- Test retries, stale generations/leases, publication-versus-finish races, crashes, and retraction propagation.
+
+The missing knowledge_revision bump matters. Dispatcher evidence_rev currently helps scheduling, but does not guarantee coherent caches, snapshots, or other consumers. Duplicate retries should not bump revisions.
+
+No plural outcome column, milestone table, streaming bus, or mandatory sequence protocol is needed.
+
+Q7. Minimal v2 prompt wording
+
+Execute:
+
+“Publish a concise Fact promptly when you directly verify a major positive result that materially enables further work or changes the known surface. State only what the evidence proves, with scope, verification, and an accessible proof artifact. Prefer a few distinct milestones; do not publish routine activity, hypotheses, or negative/inconclusive results mid-run. Reference prior Facts instead of repeating them. Correct any published overclaim promptly. Publication does not expand your task or authorization. End with one final outcome referencing relevant milestones.”
+
+Decide:
+
+“Facts from running Steps are usable evidence under the same evidence standards as other Facts. Do not duplicate work already established by active evidence; distinguish verified results from remaining work. Honor retractions and corrections. A milestone neither grants additional authorization nor by itself establishes completion.”
+
+Change v2 only. Leave default untouched.
+
+Q8. Metrics and rollback
+
+Track:
+- Verified-discovery → publication → planner visibility → first downstream use.
+- Duplicate/overlapping assignments and wasted worker time.
+- Facts and description bytes per Step.
+- Decide input bytes, invocation count, and latency.
+- Retractions, material false positives, and unsupported capability/finding projections.
+- Time-to-goal, solved rate, and partial-state incidents.
+
+Record local discovery/publication timestamps; otherwise visibility improvements cannot be measured.
+
+Immediate rollback triggers: authorization leakage, false completion caused by the new path, or a capability/finding that remains usable after its sole support is retracted.
+
+Suggested pilot thresholds: after 10 comparable runs, investigate or pause if p95 Decide latency/input grows over 20% without improved duplication or completion time, or material milestone retractions exceed 5%. Treat these as operational alarms, not statistically established limits.
+
+Rollback should disable new mid-run publication, not delete valid published evidence. Preserve the correction mechanism and final-outcome path.

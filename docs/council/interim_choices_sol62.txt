@@ -1,0 +1,7 @@
+D1: C — Keep interim milestones as observations; they must not create or activate capabilities.
+D2: B — Use an execution-isolated spool; the dispatcher validates execution ownership and publishes without exposing server credentials to workers.
+D3: X — Require final outcome evidence for goal completion; interim observations cannot prove completion.
+D4: S3 — Publish only non-secret proof; exclude raw credentials, session tokens, and keys from milestone text.
+D5: R1 — Give interim observations a compact, labeled section with a hard byte budget so they never displace confirmed facts.
+D6: V1 — Record new evidence in `knowledge_revision` and `event_seq` without invalidating the plan.
+D7: NO-GO — Restrict the feature to defensive reporting, explicitly override v2’s verbatim-secret rule for milestones, and enforce that restriction at ingestion.

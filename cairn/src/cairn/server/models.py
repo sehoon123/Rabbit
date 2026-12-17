@@ -28,6 +28,7 @@ class Fact(BaseModel):
     created_at: str | None = None
     source_fact_ids: list[str] = Field(default_factory=list)
     artifact_ids: list[str] = Field(default_factory=list)
+    interim: bool = False
     test_result: TestResult | None = None
     test_key: str | None = None
     test_question: str | None = None
@@ -333,6 +334,7 @@ class PublishFactRequest(BaseModel):
     artifact_ids: list[str]
     test_result: TestResult | None = None
     test: FactTestIdentity | None = None
+    interim: bool = False
 
 
 class FinishStepRequest(BaseModel):

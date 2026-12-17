@@ -1,0 +1,19 @@
+VERDICT: REVISE — approve multiple Facts per Step and operator-visible interim status, not interim-driven offensive planning or credential sharing.
+
+Q1. Keep v1 to status reporting. The proposal treats interim Facts as unconfirmed in the prompt but lets them trigger planning and supply inputs to new work. A prompt warning won’t enforce that boundary. Keep interim records out of automated planning, and keep the final Fact as the only step conclusion.
+
+Q2. Use an explicit `interim` column, default false. “Not `to_fact_id`” also describes ordinary supporting Facts and changes meaning when a step finishes. Keep the cap of 4 per execution and an 800-character limit. Check lease and generation before dedupe; make dedupe, cap check, and insert atomic. Include `interim` in the dedupe key so a final Fact can’t resolve to an interim ID. For status-only v1, require `test_result=None` and reject negative/error kinds. Allow authorized evidence references, but don’t require sources or artifacts: a reference is not proof.
+
+Q3. Choose (c), minus the verbatim secrets. No `acquired` field or capability writes on interim publish; findings stay finish-only. Don’t put credentials, session material, or keys in status descriptions. Correct mistakes with a visible note referencing the original ID; reserve deletion for sensitive-data exposure, not ordinary corrections.
+
+Q4. For a separate defensive status-only deployment, choose A if approved connectivity and authentication already exist; otherwise defer rather than add a spool. Execution ID and generation are lease checks, not authentication. Scope the publisher credential to status writes for one execution. `publish_milestone(description, source_fact_ids?)` returns the existing or new Fact ID, or a clear rejection. No mid-run artifact uploads. Don’t enable the tool in offensive Execute sessions.
+
+Q5. Show the latest eight notices in a separate operator view, labeled “Interim — worker-reported, not a final outcome.” Keep them out of Decide context and filter them before both `evidence_rev` and `breakthrough_pending`; the 30s floor doesn’t constrain the bypass. Leave `planning_revision`, `knowledge_revision`, and `event_seq` unchanged in v1; refresh the status view separately.
+
+Execute wording for defensive v2 only: “Report only verified progress worth surfacing before the step ends. Keep each milestone concise and secret-free; publish at most four. Still return a separate final outcome.”
+
+Decide wording: No change. Enforce the exclusion in code. Leave `default` untouched.
+
+Q6. Keep `steps.to_fact_id`, recent-closed reporting, and completion citations final-only. Operator history can show multiple records per step, including notices from abandoned executions, without implying success. Keep interim IDs out of planner-facing graph/search/`from` and capability/finding inputs. Audit consumers that choose the latest Fact or assume one Fact per Step; neither is a safe way to find the conclusion.
+
+Q7. Add concurrent cap/dedupe tests, retry-at-cap, stale lease, cross-project references, timeout retention, final-pointer integrity, and a regression proving interim publication cannot trigger Decide or reach planner inputs. Use a server-side flag, not just a prompt gate. Rollback disables new writes and preserves history. Roll back immediately on any auth bypass, secret exposure, or planner leak. Track publish-to-view latency, cap hits, and corrections; investigate a sustained >10% p95 project-read latency regression against baseline.

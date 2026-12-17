@@ -1,0 +1,7 @@
+D1: B — Finish-time union gives structured capability commits from the final Fact plus cited interim Facts while keeping false-positive interim claims from becoming live.
+D2: A — Direct synchronous HTTP is simplest and gives immediate Fact-id/error feedback; gate rollout on verified worker→server reachability/auth and fail closed if unavailable.
+D3: Y — Interim Facts may support completion, but completion must still include at least one non-interim outcome Fact.
+D4: S1 — Brief verbatim proof including credentials is consistent with existing verified Facts and needed for mid-run peer/Decide use.
+D5: R1 — A dedicated compact, capped, truncated section preserves confirmed-Fact priority and bounds context growth.
+D6: V1 — Bump knowledge_revision and event_seq because interim publication changes knowledge, not planning.
+D7: GO — none beyond gating enablement on verified direct-HTTP reachability/auth with fail-closed behavior.

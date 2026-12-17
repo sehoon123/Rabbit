@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -20,6 +21,14 @@ from cairn.server.services import (
 
 router = APIRouter()
 LOG = logging.getLogger(__name__)
+
+MAX_INTERIM_FACT_DESCRIPTION_CHARS = 800
+MAX_INTERIM_FACTS_PER_EXECUTION = 4
+
+
+def _interim_facts_enabled() -> bool:
+    raw = os.environ.get("CAIRN_ENABLE_INTERIM_FACTS", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 
 def _step(conn, project_id: str, step_id: str):
@@ -240,6 +249,25 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
     if len(body.artifact_ids) != len(set(body.artifact_ids)):
         raise HTTPException(422, "Artifact IDs must be unique")
     execution_id, generation = _identity(request)
+    interim = bool(body.interim)
+    if interim:
+        if not _interim_facts_enabled():
+            raise HTTPException(409, "Interim milestone publication is disabled")
+        description = body.description.strip()
+        if not description:
+            raise HTTPException(422, "description is required")
+        if len(description) > MAX_INTERIM_FACT_DESCRIPTION_CHARS:
+            raise HTTPException(
+                422,
+                f"Interim milestone description must be at most {MAX_INTERIM_FACT_DESCRIPTION_CHARS} characters",
+            )
+        if body.test_result not in (None, "supported"):
+            raise HTTPException(422, "Interim milestones require test_result 'supported' or omitted")
+        interim_kind = fact_kind_for_test_result(body.test_result) if body.test_result else body.kind
+        if interim_kind not in {"observation", "inference"}:
+            raise HTTPException(422, "Interim milestones must be positive observations")
+    else:
+        description = body.description
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         active_project(conn, project_id)
@@ -274,11 +302,12 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
             "WHERE project_id=? AND producer_step_id=? AND producer_execution_id=? "
             "AND description=? AND kind=? "
             "AND test_result IS ? AND test_key IS ? AND test_question IS ? "
-            "AND test_method IS ? AND test_condition_fact_ids IS ? "
+            "AND test_method IS ? AND test_condition_fact_ids IS ? AND interim=? "
             "ORDER BY rowid DESC",
             (
-                project_id, step_id, execution_id, body.description, kind,
+                project_id, step_id, execution_id, description, kind,
                 body.test_result, test_key, test_question, test_method, test_cond_json,
+                1 if interim else 0,
             ),
         ).fetchall()
         for existing in existing_rows:
@@ -288,15 +317,27 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
                 and candidate.artifact_ids == expected_artifacts
             ):
                 return candidate
+        if interim:
+            interim_count = conn.execute(
+                "SELECT COUNT(*) FROM facts WHERE project_id=? AND producer_execution_id=? AND interim=1",
+                (project_id, execution_id),
+            ).fetchone()[0]
+            if interim_count >= MAX_INTERIM_FACTS_PER_EXECUTION:
+                raise HTTPException(
+                    409,
+                    "Milestone cap reached (4 per execution); continue working and include remaining "
+                    "results in your final outcome Fact. Do not retry this milestone.",
+                )
         fact_id = next_id(conn, project_id, "fact", "f")
         conn.execute(
             "INSERT INTO facts("
             "id,project_id,description,producer_step_id,producer_execution_id,kind,created_at,"
-            "test_result,test_key,test_question,test_method,test_condition_fact_ids"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "test_result,test_key,test_question,test_method,test_condition_fact_ids,interim"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                fact_id, project_id, body.description, step_id, execution_id, kind, now,
+                fact_id, project_id, description, step_id, execution_id, kind, now,
                 body.test_result, test_key, test_question, test_method, test_cond_json,
+                1 if interim else 0,
             ),
         )
         conn.executemany(
@@ -307,6 +348,11 @@ def publish_fact(project_id: str, step_id: str, body: PublishFactRequest, reques
             "INSERT INTO fact_artifacts(project_id,fact_id,artifact_id) VALUES(?,?,?)",
             [(project_id, fact_id, artifact) for artifact in body.artifact_ids],
         )
+        if interim:
+            conn.execute(
+                "UPDATE projects SET knowledge_revision=knowledge_revision+1,event_seq=event_seq+1 WHERE id=?",
+                (project_id,),
+            )
         inserted = conn.execute(
             "SELECT * FROM facts WHERE project_id=? AND id=?", (project_id, fact_id)
         ).fetchone()
@@ -348,10 +394,13 @@ def finish_step(project_id: str, step_id: str, body: FinishStepRequest, request:
         ):
             raise HTTPException(409, "Execution identity is stale")
         fact = conn.execute(
-            "SELECT producer_execution_id FROM facts WHERE project_id=? AND id=?", (project_id, body.outcome_fact_id)
+            "SELECT producer_execution_id, interim FROM facts WHERE project_id=? AND id=?",
+            (project_id, body.outcome_fact_id),
         ).fetchone()
         if fact is None or fact["producer_execution_id"] != execution_id:
             raise HTTPException(409, "Outcome Fact is not owned by this execution")
+        if fact["interim"]:
+            raise HTTPException(409, "Outcome Fact cannot be an interim milestone")
         if current_step["abandoned"]:
             conn.execute("UPDATE executions SET status='succeeded',finished_at=? WHERE id=?", (now, execution_id))
             conn.execute(
