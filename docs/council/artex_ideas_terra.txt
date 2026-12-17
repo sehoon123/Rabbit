@@ -1,0 +1,51 @@
+TOP PICKS: 1) Competing-vs-independent planning plus scoped pivot guidance; 2) compact, retrievable Decide evidence; 3) optional hypothesis framing for complex worker tests.
+
+Q1
+
+1. Planning and pivot guidance — S, prompt-only. Should reduce unrelated probes and duplicate work while preserving parallel exploration. Risk: over-focusing on a plausible but unproductive chain; keep alternatives discretionary.
+
+2. Compact Decide evidence — M, code. Directly targets the measured context bloat. Risk: hiding a condition, contradiction, or caveat and causing an invalid conclusion. This is inspired by the article’s graph discipline, not a feature to copy directly.
+
+3. Lightweight hypothesis framing — S, prompt-only. May improve complex tests and handoffs. Risk: extra prose and latency; make it optional and reuse existing metadata.
+
+Defer the asset graph, OSINT pipeline, code graph, CBOM and formal-verification integrations. They add infrastructure or serve workflows that are not the current bottleneck. Reject fixed route caps and mandatory hypothesis templates: they conflict with light shackles.
+
+Q2
+
+a) ADOPT NOW. Add this to v2 Decide:
+
+“For competing Steps toward the same objective, prioritize advancing supported Facts or capabilities and resolving blockers; add mechanistically distinct alternatives when useful rather than filling capacity with unrelated Steps. For independent claims whose outcomes do not retire one another, cover each as warranted by the Goal and evidence.”
+
+Do not impose a hard 2–3 route limit. Waiting for useful in-flight work is preferable to manufacturing breadth, even when top-up fires.
+
+b) ADOPT NOW, minimally. Add: “Before repeating completed work, identify the changed conditions, method, evidence, or purpose; for blocked or exhausted work, inspect available outcomes and milestones before continuing, changing angle, or waiting.”
+
+Use actual available statuses and history, not new assumed completion enums. A scoped not_observed result does not rule out other conditions; inconclusive rules out nothing. Retries for execution errors, repeatability, or probabilistic tests can be valid. Interim milestones are useful leads, not final outcomes; existing completion safeguards remain.
+
+c) ADAPT MINIMALLY. For Execute, optionally add: “For a nontrivial test, state the hypothesis, distinguishing check, and observed result; scope the judgment to what was tested.” No mandatory template or new schema; existing test metadata and provenance rules already do much of this.
+
+d) DEFER. A cross-task asset graph is substantial work. GET and POST are usefully distinct surfaces, but that distinction can live in Step descriptions or existing test metadata for now. Do not copy the distance-0 rule literally: scope is engagement policy, not domain distance. Cross-project state would require explicit isolation, authorization, provenance and freshness rules.
+
+e) DEFER. Targeted recon is useful when authorized, but a packaged OSINT layer is not the measured bottleneck. I cannot verify which Exegol tools are installed from the supplied information. Check the container before assuming availability; active and passive collection both need engagement-policy boundaries.
+
+f) DEFER integration; ADAPT the principle. Code scanning and CPGs matter when source auditing is in scope. Existing provenance rules likely cover the general lesson: state method limits; call reachability alone does not establish attacker-controlled data flow. Add wording only if workers routinely miss that distinction.
+
+g) DEFER. CBOM is valuable for a specific inventory or migration engagement, not a general fix for current planning problems.
+
+h) DEFER integration. Treat existing proofs as evidence for their stated model and assumptions, not automatic proof of implementation behavior. Current secondary-reference and provenance rules largely cover this; no general-purpose proof-review machinery is needed now.
+
+Q3
+
+Ship two changes:
+
+1. Prompt-only: add the exact depth/breadth rule in Q2(a) and the pivot sentence in Q2(b) to v2, leaving default untouched. Monitor whether Decide can wait without repeatedly issuing low-yield top-ups; adjust trigger behavior only if measured churn persists.
+
+2. Code: introduce a compact Decide view of Facts, retaining IDs, test results and available test metadata, with clearly marked truncated descriptions; prioritize full detail for active-chain evidence and counterevidence. Preserve full Facts in storage. Decide must be able to retrieve full content before relying on a truncated Fact for completion or a scoped negative conclusion. If it cannot retrieve Facts today, add that path first or do not truncate decision-critical evidence. Measure before choosing a permanent budget; do not assume shorter input alone fixes reasoning latency.
+
+Q4
+
+Do not copy the fixed route count, wholesale recon stack, distance-based scope policy, cross-project graph, mandatory hypothesis form, or specialized analysis integrations.
+
+Track Decide input size and latency, calls per goal, duplicate-step rate, time-to-goal, and sampled irrelevant-negative-Fact ratio. Also sample interim milestone accuracy and check whether compact views hide material caveats. Compare similar goals and budgets; legitimate negative coverage is not inherently waste.
+
+The 89.7% CyberGym figure is not evidence of the same success rate in Cairn/Rabbit labs. Benchmark task mix, environment, budgets, tool access, scoring and cost may differ; the supplied summary does not establish a comparable baseline.

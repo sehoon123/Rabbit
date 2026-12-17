@@ -1,0 +1,42 @@
+# Council — PRE-IMPLEMENTATION: ARTEX-inspired prompt rules + Decide context compaction with Fact retrieval
+
+Follow-up to the ARTEX ideas round. Last round's consensus top picks: (1) competing-vs-independent depth/breadth rule in v2 Decide, (2) "state what differs" re-ask/pivot gate in v2 Decide, (3) method-limits sentence in v2 Execute, (4) Decide context compaction for negative Facts + on-demand full-Fact retrieval (code, prerequisite: retrieval path). We now need final wording, concrete compaction design, and a GO/NO-GO. Team taste: simple, maximum autonomy, light shackles, no lab overfit; `v2` active, `default` untouched.
+
+## Current state (relevant)
+
+- v2 `decide.md` Strategy bullets: Verify before completing a Goal; Cover honestly; Worker capacity ceiling; Evidence hierarchy; Leverage existing assets; Prune dead ends cleanly; Interim milestones; Protect target health; Write boundary-scoped autonomous Steps. No depth-vs-breadth/dependency rule; no explicit re-ask gate.
+- v2 `execute.md`: has "Match prose certainty to tested evidence" (scoped negatives, untested question open) and "Direct evidence & preserve shared state", plus "Publish verified milestones mid-run" (just added), etc.
+- `build_decision_context` (`prompting.py`): renders all project Facts in `# Key Facts` YAML with relevance ranking and global byte budget (`DECISION_CONTEXT_BYTE_LIMIT=256KB`, `DECISION_CONTEXT_FACT_CAP=200`); recent observations show Key Facts ~150KB (43–45 Facts × ~3.4KB), Decide latency 2–7 min (output thinking 100k–270k chars at ~600 chars/s). Interim Facts already have separate `# Interim Milestones` section (max 8, 10KB) and are excluded from normal Key Facts.
+- Decide worker uses pi with `tools="read"` only (no bash); Execute workers use read/write/edit/bash/grep/find/ls + new `publish_milestone`. Workers run in per-project containers `network_mode: host`; server at `127.0.0.1:8000` reachable (verified); auth header `X-Cairn-Internal-Token`; env injection pattern already used for `publish_milestone` in `execute.py` (`CAIRN_API_BASE_URL`, project/step/execution/generation/token; extension captures env then deletes from process.env).
+- Existing `GET /projects/{pid}` returns full ProjectDetail; `GET /projects/{pid}/facts` returns list of all facts; no single-fact GET endpoint. Fact schema: id, description, producer_step_id, kind, created_at, source_fact_ids, artifact_ids, interim, test_result, test_key/question/method/condition_fact_ids. Long descriptions (>4000 chars) are stored as artifacts with `[Full output: artifact/<id>]`; most 3–4KB negative Facts have no artifact pointer. `read` tool only accesses files/artifacts, not Facts by ID.
+
+## Proposed changes
+
+### A. v2 `decide.md` — add two Strategy bullets (prompt-only)
+
+Proposed text (merge your best wording; keep ≤4 sentences total):
+1. **Depth vs breadth by dependency**: "When routes toward the same objective are competing, deepen the chain best supported by current Facts/capabilities and keep at most ~2–3 mechanistically distinct routes active rather than inventing unrelated Steps just because the critical chain is blocked or waiting. When claims are independent and one outcome does not retire another, cover each with a non-overlapping Step — covering every such claim is itself the deliverable."
+2. **Before repeating a concluded question**: "Re-open or retry a concluded question only when you can state what differs since the last attempt (new Fact/capability, changed condition, or different method): `not_observed` retires only its tested conditions and `inconclusive` rules out nothing — inspect available outcomes/milestones and state the new condition or method instead of re-issuing the same Step."
+
+### B. v2 `execute.md` — one method-limits sentence (prompt-only)
+
+Append to "Match prose certainty to tested evidence" (or "Direct evidence"): "State what the method establishes and what it leaves untested — e.g., a reachable call path or pattern match alone does not establish attacker-controlled data flow, exploitability, or impact." (No mandatory hypothesis template.)
+
+### C. Decide context compaction (`prompting.py`) + Fact retrieval (code)
+
+Proposed v1:
+- Keep **full/normal rendering** for: Facts referenced by open Steps (`from`), interim Facts (existing separate section unchanged), and a bounded top selection of recent/supported/actionable Facts (e.g., highest relevance, maybe top N / target ~32–40KB).
+- **Compact `not_observed`/negative_result (and stale/older) Facts**: render as short one-line/index entries in `# Key Facts` preserving `id`, `created_at`/age, `kind`/`test_result`, `test_key`/`test_question` short, `producer_step_id`, and description preview ~300–500 chars truncated safely at whitespace/sentence boundary + `...`; group/cap total negative previews (e.g., ≤24–32KB or latest K). Overall Key Facts target ~40–60KB (soft, under existing 256KB limit).
+- **Full-text retrieval**: add a small Decide pi tool `read_fact(fact_id)` (new `pi_fact_read.mjs` or shared extension) that GETs a single Fact; add server endpoint `GET /projects/{pid}/facts/{fid}` returning `Fact`. Decide pi invocation gets `read_fact` in `--tools read,read_fact` plus injected env (`CAIRN_API_BASE_URL`, `CAIRN_PROJECT_ID`, `CAIRN_INTERNAL_TOKEN`, captured by extension and removed from `process.env`); tool returns full description/test metadata/sources/artifacts. Prompt context header notes compact entries as navigation-only previews and to call `read_fact` before relying on a compact/truncated Fact for completion or a scoped negative conclusion. Determine if any prompt line is needed or tool description suffices.
+- Preserve full Facts in DB and existing provenance rules; do not silently drop `breakthrough`/capability/finding-referenced facts — if referenced/required, render full or include in top selection.
+
+## Questions
+
+Q1. Approve/adjust the final v2 Decide wording for A (merge/choose). Separate bullets or one? Any over-constraint or conflict with "Cover honestly", interim milestones, capacity bullet, or ability to wait when blocked?
+Q2. Approve/adjust final v2 Execute wording for B and its placement (Match prose certainty bullet vs Direct evidence bullet). Any optional hypothesis-half-sentence worth including, or keep as-is?
+Q3. Review the compaction design (classing/budgets/preview fields/truncation/ordering): will it actually cut context enough, and what hidden risk of missing contradictions/conditions exists? Recommend concrete constants (Key Facts target, negative sub-budget, preview length, count caps) and whether older supported facts should also be compacted. How to ensure required/referenced facts stay full and summary counts stay truthful?
+Q4. Review Fact retrieval approach: `read_fact(fact_id)` tool + `GET /projects/{pid}/facts/{fid}` + Decide env/`--tools read,read_fact`. Simpler alternative (e.g., inline index + expanded full text for referenced only, no tool)? Security/env exposure concerns (Decide has no bash but still)? Failure behavior if retrieval 4xx/network error? Does adding a model tool call per lookup create unacceptable latency—should we instead keep any fact needed for decisions full? Give verdict and exact minimal contract.
+Q5. Rollout order and guardrails: should we ship A+B (prompt-only) first and observe, then C (code), or together? Exact metrics/thresholds for success/rollback (Key Facts bytes target, Decide p50/p95 latency, duplicate-Step rate, unrelated-probe rate, full-Fact retrieval frequency, missed contradictions, time-to-goal). Any needed tests (prompt wording, rendering budgets, endpoint auth, tool behavior)?
+Q6. FINAL: GO / NO-GO and any must-have corrections before coding. Keep actionable list.
+
+Answer in English, plain text only, brief. Start with: VERDICT: GO / NO-GO / REVISE — one line. Then Q1–Q6 (including exact final prompt wording where requested).

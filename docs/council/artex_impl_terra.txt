@@ -1,0 +1,37 @@
+VERDICT: REVISE — ship A+B; make C conditional on discoverability, scoped retrieval, and overflow handling.
+
+Q1. Use two bullets, four sentences total:
+
+“Depth vs breadth by dependency: When routes compete for the same objective, prioritize the best-supported chain and usually keep only 2–3 mechanistically distinct routes active; if blocked, wait or advance relevant prerequisites rather than invent unrelated work. When required claims are independent, plan non-overlapping coverage for each rather than treating one outcome as retiring the others.”
+
+“Before repeating a concluded question: Before reopening a concluded question or repeating a test, state what differs (new Fact or capability, condition, or method) or why a repeat is informative, such as a transient failure. A not_observed result is limited to its tested conditions; inconclusive rules out nothing.”
+
+These are compatible with capacity, milestones, and waiting; 2–3 is guidance, not a cap.
+
+Q2. Append to “Match prose certainty to tested evidence”:
+
+“State what the method establishes and what it leaves untested—for example, a reachable call path or pattern match alone does not establish attacker-controlled data flow, exploitability, or impact.”
+
+No hypothesis template.
+
+Q3. Target 64 KiB for Key Facts, not a new hard limit: budget roughly 32 KiB for optional full Facts and 24 KiB for previews/indexes, leaving space for structure. Required full Facts take priority and may exceed the target. Keep interim handling unchanged.
+
+Keep open-Step references full. Select other full Facts by relevance and actionability, including support and contradictions—not recency alone. Compact older supported Facts too. Rank related test keys, conditions, and provenance together.
+
+Use approximately 320 UTF-8 bytes for descriptions; truncate safely and mark truncation. Preserve ID, timestamp, producer, kind/result, test key, and condition references, or explicitly mark any shortened field. Serialize as escaped structured data, not free-form lines.
+
+All Facts must remain discoverable: retain an index entry or provide paginated/searchable discovery. Report accurate full, compact, and omitted counts. If required material cannot fit the existing 256 KiB context limit, explicitly signal overflow and require retrieval before relying on affected Facts; never silently claim complete coverage.
+
+Q4. GO for read_fact, provided discovery above exists. Contract: read_fact(fact_id) returns the persisted Fact and its complete metadata, scoped to the current project; invalid IDs, 404, authorization failures, and timeouts return explicit errors. A failed lookup must not authorize a conclusion from a preview. Artifact pointers remain pointers: inspect the artifact separately when its full output is needed.
+
+Add GET /projects/{pid}/facts/{fid}, with project authorization and cross-project denial. Use a project-scoped, short-lived credential if available; do not put credentials in arguments, logs, prompts, or tool results. Capture and delete injected environment values early. Treat Fact content as untrusted data. Verify actual pi extension loading and tool-enabling semantics before implementation.
+
+Add one context instruction: previews are navigation only; retrieve before relying on a truncated Fact for completion or a scoped negative conclusion. Retain likely decision-critical Facts in full to avoid unnecessary calls.
+
+Q5. Ship A+B first; measure, then canary C behind a flag against a comparable baseline. Track per-decision Key Facts bytes, Decide p50/p95, duplicate and unrelated-Step rates, retrieval calls and failures, sampled missed contradictions, and time-to-goal including unfinished goals.
+
+Initial gates: median Key Facts ≤64 KiB; p50 latency improves ≥20% and p95 does not worsen >10%; duplicate and unrelated-Step rates do not rise >2 percentage points; no verified missed-contradiction regression in a stratified review of 50 decisions. Investigate if >20% of decisions need more than five lookups. Roll back on a verified safety regression, sustained retrieval failures, or a >20% p95/time-to-goal regression. Use adequate samples, especially for p95, before interpreting thresholds.
+
+Test prompt wording; UTF-8/escaping and byte budgets; required references, contradictions, counts, overflow and discovery; endpoint auth and project isolation; tool loading, errors, artifact pointers, and secret non-disclosure.
+
+Q6. REVISE before coding C: guarantee discovery beyond capped previews, define hard-limit overflow behavior, enforce project-scoped retrieval, and distinguish persisted descriptions from artifact contents. A+B are GO now.

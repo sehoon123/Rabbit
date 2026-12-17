@@ -1,0 +1,56 @@
+# Council — Which ideas from the ARTEX "CyberGym 89%" write-up should Cairn/Rabbit adopt?
+
+We operate **Cairn/Rabbit**, an autonomous multi-agent security assessment system (authorized labs / pentest). Read the distilled summary of a public write-up about another autonomous pentest tool (ARTEX) below, then advise what (if anything) we should adopt, given our architecture and constraints.
+
+Team taste: **"elegance is in simple. Simple is the best"**, maximum agent autonomy, **light shackles** — "shackle the warrant, never the verdict space". Active prompt group is `v2`; `default` stays untouched. Protocol adds must not overfit to any specific lab/target (generic wording only).
+
+## Our current system (Cairn/Rabbit) — relevant facts
+
+- Architecture: SQLite graph. **Decide** (LLM planner) reads a bounded graph context (`# Key Facts`, steps, findings, capabilities, hints) and creates up to 16 **Steps** (proposals) or completes a Goal. **Execute** (LLM workers, pi agent inside per-project container) work one Step, use bash/read/write/edit etc., and return structured **Facts** (description, test_result supported/not_observed/inconclusive/execution_error, optional `test` metadata key/question/method/condition_fact_ids, findings, `acquired` capabilities). Dispatcher loop runs ~3s ticks; decide on dedicated lane (`decide-1`) with 12 execute workers, project cap 12, execute timeout 1200s.
+- Triggers: V1 level-triggered `top_up` when dispatchable steps < low water (3) and headroom>0; `evidence_review` when evidence_rev bumps (any new non-execution_error Fact, 30s floor, single in-flight decide); `breakthrough` on new supported fact/finding/capability signature; starvation; cooldowns on low-yield decides.
+- Evidence discipline (v2 prompts): boundary-scoped steps; method-neutral; provenance rules (negative/benign conclusions grounded only in tested conditions; inconclusive rules out nothing; prose can't upgrade test_result); complete only on directly cited verified Facts; healthy in-flight steps finish (code filter blocks abandoning healthy in-flight steps unless failure_count>=2/deleted goal).
+- Recent addition (just deployed): **interim positive milestone Facts** — executing workers can call `publish_milestone` mid-run (cap 4/execution, ≤800 chars, positive labels only) to publish verified reusable positive results immediately; Decide sees a compact `# Interim Milestones` section (max 8, 10KB budget) separate from confirmed Key Facts; interim Facts excluded from breakthrough signature; negatives stay finish-only; `steps.to_fact_id` final-only; goal completion citing interim needs ≥1 non-interim Step outcome Fact.
+- Current pain points observed in recent runs:
+  1. **Decide context bloat & latency**: `# Key Facts` ≈ 150KB (43–45 Facts × ~3.4KB); decide calls take 2–7 minutes (model produces 100k–270k chars of thinking; ~600 chars/s fixed). This throttles replenishment.
+  2. **Planner breadth drift when the critical chain stalls**: e.g., a chain waiting on a blocked step led Decide to spawn ~30 unrelated negative probes (cache poisoning, request smuggling, HTTP/2/1.0 framing, token prediction, TLS SAN subdomains, source-IP header trust, unlinked API routes, etc.), producing large negative Facts that further bloat context. In another run, one worker obtained victim session + SQLi admin password + admin login inside one 20-min step, but Decide saw nothing until timeout wrap-up and spawned duplicate answer-guess steps. (Interim facts aim to mitigate the latter.)
+  3. Long steps hit the 20-min timeout; some workers meander (external web searches, sibling artifact reading) and return brief/inconclusive wrap-ups.
+  4. Findings/capabilities are committed only at finish; no cross-project asset graph; assets are not first-class entities (only prose/Facts). No source-code repository analysis, no OSINT pipeline, no formal-verification integration.
+  5. We have `# Other Open Steps` + sibling non-overlap guidance; no explicit "competing vs independent hypotheses" policy; no structured hypothesis skill; workers write free-form Facts plus optional test metadata.
+
+## Distilled article summary (ARTEX, Japanese blog, 2026-12-16)
+
+- Agent Swarm: Go server manages tasks; Planner creates **Intents**, Workers return **Facts** into a shared PostgreSQL exploration graph; new Facts wake Planner to create new Intents. Findings/Vulnerabilities are promoted from Facts (including correction of earlier hypotheses; e.g. build failed due budget → later worker finds executable and confirms crash → Finding/Gol achieved). Negative example: Ghostscript ~19 intents/34 facts, ~5000 PDFs + fuzzing, 0 findings.
+- **Remodel 1 — OSINT + asset graph**: added bbot recursive recon (Passive/Active modes by engagement policy), Amass, theHarvester, trufflehog, gitleaks, custom Go `ct_subdomains` for Certificate Transparency; events mapped into an **asset graph**:
+  - only the seed domain (scope distance 0) registered as asset; derived hosts/URLs (distance ≥1) recorded as external-info facts to avoid registering unrelated third-party domains;
+  - asset graph persists **across tasks** (unlike per-task exploration graph);
+  - separate GET/POST by method even when URL path is identical (read vs write surfaces; don't collapse duplicates by URL string alone);
+  - archived-URL tools (Wayback etc.) recover unlinked/preview URLs.
+- **Remodel 2 — Planner depth/breadth policy**: replaced a fixed "keep 2–3 routes" rule with judgment by direction type:
+  - *Competing* paths toward the same objective → depth over coverage; keep at most 2–3 mechanistically different routes alive in parallel;
+  - *Independent* claims whose outcome does not retire others → dispatch one intent per claim; covering every claim IS the deliverable.
+  - Pivot criterion based on completion reason: for `done`, re-ask only if you can state what differs from last time; for `exhausted`/`blocked`, first read prior Worker execution history to see how far it got, then decide continue vs new angle; "hypothesis-first" skill asks workers to write hypothesis / assumptions / predictions / checks / results / judgment; explicit "do not re-issue the same work until you get a favored answer."
+  - Observation: prompts rarely prescribe *how* to invent hypotheses; they mainly constrain *when to pivot and where to deepen*.
+- **Remodel 3 — source-code diagnosis**: `oss-bugfixes` DB of OSS bugfix commits (~218k bugfix commits, 362 with security IDs) → `known_pattern_scan`; **Joern+** CPG (Go/TS/Solidity, custom Solidity frontend) for `code_graph_query` `trace_calls` reachability from externally callable entry points; explicitly documents that call-path reachability ≠ attacker-controlled data (need REACHING_DEF data-flow check).
+- **Remodel 4 — CBOM/crypto inventory**: auto-create Cryptographic Bill of Materials (source + some black-box), attach to asset graph with repo/time provenance, layer by use (JWT, certs, signatures), show PQC migration candidates (RSA→ML-DSA etc.); UNKNOWN items need humans; notes hybrid PQC strategies.
+- **Remodel 5 — formal verification / model checking**: integrate theorem proving/model checking as tasks; **proof-review** skill reviews *existing* proofs as evidence to re-check, not as confirmed facts: 5 angles — code-vs-proof drift, model-vs-implementation diff tests, alternate-method corroboration, mutation testing, spec mismatch check. Example: Lean MQTT library round-tripped reason codes outside MQTT 5.0 allowed values; recorded spec mismatch (security impact unconfirmed).
+- Takeaway: one Planner–Worker core covers pentest, source audit, crypto inventory, formal verification; lightweight models (GLM-5.3 Flash) scored 89.7% on CyberGym benchmark.
+
+## Questions
+
+Q1. Which 2–4 ideas from the article are genuinely applicable/high-leverage for **our** Cairn/Rabbit right now? Rank them with rough effort (S/M/L), expected benefit, and main risk. Which ideas should we **explicitly reject or defer** (and why), given our simpler architecture and single-model worker stack?
+
+Q2. Specifically evaluate each candidate (ADOPT NOW / ADAPT MINIMALLY / DEFER / REJECT, one-line reason):
+  a) **Competing-vs-independent depth/breadth rule** in v2 Decide prompt. Our v2 currently has *no* explicit "drive confirmed chain deep" rule (default had "Depth first, with concurrent breadth"; v2 replaced it with "Cover honestly"). Would adding a judgment rule like the article's help our breadth drift without over-constraining? If yes, give exact minimal v2 wording (≤2 sentences) tuned to our system (Steps/Facts/capabilities, not Intents).
+  b) **Pivot criteria by completion reason** (done/exhausted/blocked + read worker history); "don't re-run same step hoping for a different answer". Worth adding to Decide prompt? Any interaction with our `not_observed`/`inconclusive` semantics and interim milestones?
+  c) **Hypothesis-first structure** for Execute (hypothesis / assumptions / predictions / verification / result / judgment). Should we add this to Execute prompt, tool/test metadata, or is it bloat given our existing provenance rules and `test` schema? If adopted, minimal wording.
+  d) **Asset graph** (first-class entities, cross-task, GET vs POST method roles, scope distance 0 asset vs distance ≥1 external-info fact, archived URLs). Is this worth architecture work now, or too large for our current single-project graph? Could a lightweight version help dedupe/coverage? What about cross-project state/staleness/privacy?
+  e) **OSINT/bbot/Amass/theHarvester/trufflehog/gitleaks/ct_subdomains** — relevant to our authorized-lab workflow? Our worker container already has exegol tools? Is an OSINT tool layer worth embedding in prompts/tool wrappers, or out of scope for now?
+  f) **Source-code pattern scanning + CPG/Joern+ reachability + explicit tool-limits descriptions** — relevant now? Should we at least adopt the epistemic habit ("state what the method proves and what it does not — reachability vs data flow") in our provenance rules/prompt?
+  g) **CBOM / crypto inventory** — niche vs generalizable?
+  h) **Formal verification / proof-review** — niche vs generalizable principle (treat prior claims/proofs as evidence to re-verify, not facts)? Our v2 provenance already says external docs/summaries/tags are secondary reference; anything more worth taking?
+
+Q3. Given our two biggest measured problems — (i) Decide context bloat (~150KB Key Facts, 2–7 min latency), (ii) breadth drift / duplicate work when the main chain stalls — what are the **top 1–2 smallest changes** (prompt wording and/or code) you would actually ship next, inspired by the article? Be concrete but stay within "simple / light shackles / no lab overfit". Include whether any change needs code vs prompt-only.
+
+Q4. What should we **not** copy from the article, and what guardrail/metrics for any adopted idea (e.g., decide call/latency, duplicate-step rate, irrelevant-negative-Fact ratio, time-to-goal, interim milestone accuracy)? Anything in the article's "89.7% benchmark" framing that is misleading or non-transferable to our multi-agent lab setting?
+
+Answer in English, brief, plain text only (no tool-call markup). Start with: TOP PICKS: [ranked list] — one line. Then Q1–Q4.

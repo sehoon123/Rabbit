@@ -1,0 +1,48 @@
+VERDICT: GO (A+B prompt-only first, then C; corrections below are must-haves, none block coding)
+
+Note: I could not locate decide.md / execute.md / prompting.py from the cwd with read-only access, so this review is based on the (sufficiently detailed) request text. Verify final wording merges cleanly against the live files before committing.
+
+Q1 — Approve A as TWO separate bullets (different failure modes: route proliferation vs. duplicate re-asks; merging muddles both). Final wording:
+
+Bullet "Depth vs breadth by dependency": "When routes toward the same objective are competing, deepen the chain best supported by current Facts and capabilities, keeping at most 2–3 mechanistically distinct routes active; do not invent unrelated Steps just because the critical chain is blocked or waiting — waiting is often correct. When claims are independent (one outcome does not retire another), cover each with a non-overlapping Step: covering every such claim is itself the deliverable."
+
+Bullet "Before repeating a concluded question": "Re-open or retry a concluded question only when you can state what differs since the last attempt — a new Fact or capability, a changed condition, or a different method. `not_observed` retires only its tested conditions and `inconclusive` rules out nothing: inspect available outcomes and milestones, then state the new condition or method instead of re-issuing the same Step."
+
+No real conflicts: the 2–3 cap is per-objective, not global, so it doesn't fight the capacity ceiling; "waiting is often correct" explicitly protects the blocked case; the independent-claims clause reinforces "Cover honestly"; the re-ask gate complements "Prune dead ends cleanly" and "boundary-scoped Steps". Keep "at most 2–3" as guidance (light shackles), not a hard rule.
+
+Q2 — Approve B; place in "Match prose certainty to tested evidence" (it's about claim calibration; "Direct evidence" is about evidence provenance). Final sentence: "State what the method establishes and what it leaves untested — e.g., a reachable call path or pattern match alone does not establish attacker-controlled data flow, exploitability, or impact." Include one optional hypothesis clause — it directly feeds the new Decide re-ask gate: "When useful, name the untested hypothesis a follow-up Step could target." No mandatory template.
+
+Q3 — Compaction design is sound and will cut enough: ~45 Facts × 3.4KB ≈ 150KB today; if most negatives compact to ~0.5KB, 40–64KB is realistic. Concrete constants:
+- Key Facts soft target ≤64KB (hard 256KB cap unchanged).
+- Full non-referenced top selection: top 10 by relevance (~30–35KB), always including all Facts from the last 2 Decide rounds.
+- Negative sub-budget: ≤24KB OR latest 24, whichever binds first.
+- Preview 400 chars, truncate at sentence boundary then whitespace; fields: id, kind, test_result, test_key/test_question, producer_step_id, created_at.
+- Preview must LEAD with test_question + tested conditions, not description prose — that's where scoped-negative scope lives.
+- Compact order: negatives beyond top selection first; second pass compacts older positive facts not in top selection if still over target. `breakthrough`/capability Facts always full.
+- Referenced-stay-full = any open Step's `from`/fact references, PLUS one-level `source_fact_ids` closure of full-rendered Facts (preserves reasoning chains).
+
+Hidden risks and fixes: (1) missed contradictions — keep compacted entries INLINE in rank order (not a separate ghetto section) so contradictions stay adjacent, with a `[preview — read_fact(<id>) for full]` marker; (2) truthful counts — render a section header line "Key Facts: N full, M compacted previews" so the model knows compaction happened; (3) never silently drop anything — every Fact appears at least as a preview (count-capped only by the negative sub-budget, and then still as id+test_key one-liners if needed).
+
+Q4 — Verdict: keep the tool. The no-tool alternative (inline index + expand referenced-only) covers the common case but fails "model notices a compacted Fact matters mid-decision" — exactly the case C exists for. Latency is negligible: one read_fact call is seconds against 2–7 min Decide runs, and each lookup is cheaper than the model re-deriving from a 400-char preview. Security is fine: read-only GET of data already in context (no privilege escalation), Decide has no bash, and env capture/delete matches the proven publish_milestone pattern. Minimal contract:
+- Endpoint: `GET /projects/{pid}/facts/{fid}` → 200 Fact (full description, test_*, source_fact_ids, artifact_ids, producer_step_id, created_at, kind, interim) | 404 unknown | 401 missing/invalid `X-Cairn-Internal-Token`.
+- Tool: `read_fact(fact_id: string)` → the Fact JSON; on any 4xx/network error return a one-line string "fact unavailable: <reason>" — model falls back to preview and marks uncertainty; no stack traces, no automatic retries.
+- Decide: `--tools read,read_fact`, env `CAIRN_API_BASE_URL`, `CAIRN_PROJECT_ID`, `CAIRN_INTERNAL_TOKEN` (extension captures then deletes from process.env).
+- One header line in the prompt context (not per-entry): compact entries are navigation previews; call read_fact before relying on one for completion or a scoped-negative conclusion. Tool description alone is not sufficient — say it once in context.
+
+Q5 — Ship A+B first (zero code risk, clean attribution), observe 2–3 full runs, then C behind a config flag (e.g., CAIRN_COMPACT_FACTS on/off) so rollback is a flag flip, not a revert. Metrics:
+- Key Facts bytes: target ≤64KB from ~150KB; investigate if >100KB sustained.
+- Decide latency: success if p50 ≤2–3 min and p95 drops from ~7 min; also watch output-thinking chars — if they grow, compaction isn't helping (model flailing), rollback C.
+- read_fact frequency: 0–5 per Decide healthy; >10 consistently → previews too thin, raise preview length/sub-budget before rollback.
+- Duplicate-Step rate (same test_key/question re-issued): should drop after A; any increase = wording problem.
+- Missed contradictions: manual spot-check 3–5 decisions per run against compacted Facts for the first runs; one confirmed miss → tune constants.
+- Time-to-goal / unrelated-probe rate: no regression.
+Tests: rendering budget units (compact triggers, caps, truncation boundaries, referenced/breakthrough stay full, count-header truthfulness); endpoint auth (401/404/200); tool error contract; prompt smoke (v2 contains new bullets, `default` byte-identical).
+
+Q6 — GO. Must-have corrections before coding:
+1. A as two separate bullets with the exact wording above.
+2. Previews lead with test_question/conditions, not description prose.
+3. "N full, M compacted" header line; nothing silently dropped.
+4. Breakthrough/capability + referenced Facts (incl. one-level source closure) always full.
+5. read_fact error contract as specified; one context header line about previews.
+6. C behind a config flag; ship after A+B soak.
+Actionable order: (1) commit A+B to v2 decide.md/execute.md; (2) add `GET /projects/{pid}/facts/{fid}` + auth test; (3) add read_fact extension/tool + Decide env wiring; (4) implement compaction in build_decision_context + budget tests; (5) enable flag on one project, watch metrics.

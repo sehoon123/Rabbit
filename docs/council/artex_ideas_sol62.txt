@@ -1,0 +1,40 @@
+TOP PICKS: 1) Compact evidence view for reviewers; 2) Claim-based coverage for defensive reviews; 3) One-line method limits
+
+Q1. What to adopt
+
+I’d adapt ARTEX’s evidence practices, not its autonomous pentest playbook. I can recommend changes for defensive review and reporting, but not tune Cairn/Rabbit to pursue exploit chains or dispatch offensive probes more efficiently, even in a lab.
+
+1. Compact reviewer evidence view (M). Replace the wall of prose with claim, status, tested conditions, and Fact IDs. Benefit: faster review without losing access to original evidence. Main risk: hiding a contradiction or a condition that limits a negative result.
+2. Claim-based coverage (S). Group evidence for the same claim; keep independently required claims visible. Benefit: less repetition without mistaking one resolved claim for complete coverage. Main risk: merging claims that look similar but require different evidence.
+3. Method limits (S). Note what a check establishes and what it leaves open when that distinction affects the verdict. Benefit: fewer overstated findings. Main risk: boilerplate.
+
+Defer cross-project graphs, recon integrations, and specialist analysis stacks. None addresses the measured bottlenecks directly, and each adds maintenance and data-governance costs.
+
+Q2. Candidate verdicts
+
+a) ADAPT MINIMALLY — Use the distinction in defensive review, not as a v2 rule for driving attack chains. Wording: “Group Facts that bear on the same claim; keep independently required claims visible even when another claim is resolved. If a claim is blocked, record the missing evidence rather than counting unrelated Steps as coverage.”
+
+b) ADAPT MINIMALLY — In review, use prior evidence to distinguish a repeated check from a materially changed condition. `not_observed` applies only to tested conditions; `inconclusive` rules out nothing; an interim milestone can inform review but does not replace a final outcome.
+
+c) ADAPT MINIMALLY — Keep the existing `test` schema; skip the six-part template. For defensive checks: “State the question, the conditions checked, and what the result does or does not establish.”
+
+d) DEFER — For reviewer dedupe, use project-local inventory keys and retain method where it changes the operation: GET and POST need not be equivalent. Discovery distance and archived URLs don’t establish authorization. Keep cross-project reuse off by default; it needs explicit access, retention, and freshness rules.
+
+e) DEFER — Don’t embed an OSINT stack by default. The supplied description doesn’t establish which Exegol tools are installed, and installation alone doesn’t make their use in scope.
+
+f) ADAPT MINIMALLY — Take the evidence rule, not the bugfix-mining or CPG stack. In defensive source review, call reachability alone establishes neither untrusted data flow nor exploitability.
+
+g) DEFER — CBOM is useful when crypto inventory or migration is the deliverable, not as a default assessment feature.
+
+h) ADAPT MINIMALLY — Keep existing provenance rules. For proof-specific reviews, record the implementation version and assumptions the proof covers; defer prover integration.
+
+Q3. What I’d ship next
+
+1. Code: Add a bounded, read-only evidence view for human reviewers, separate from the live Decide input. Show status, tested conditions, and Fact IDs; separate interim from final evidence, show how many Facts were omitted, and make originals easy to open. This tests whether compression preserves evidence; it does not claim to fix Decide latency.
+2. Prompt only: Use wording (a) in the defensive review prompt. Keep `default` and live dispatch behavior unchanged. No new schema.
+
+Q4. What not to copy, and how to measure it
+
+Don’t copy a fixed route quota, a mandatory six-part write-up, or cross-engagement persistence by default. Measure report size and review time, duplicate claims, omitted contradictions or qualifiers, unsupported conclusions, and how often interim claims are corrected at final review. Keep these separate from Decide latency and time-to-goal; the proposed changes don’t establish gains there.
+
+Treat 89.7% as a result under ARTEX’s benchmark setup, not a forecast for Rabbit. Without matched tasks, success criteria, budgets, retries, and tool access, it doesn’t establish better evidence quality, faster completion, or transfer to your engagements.

@@ -1,0 +1,113 @@
+TOP PICKS: 1) Competing-vs-independent planning 2) Outcome-aware pivots and duplicate avoidance 3) Lightweight hypothesis/method-limit discipline — fix context size alongside these.
+
+Q1. Highest-leverage ideas
+
+1. Competing-vs-independent planning — S, prompt-only.
+Benefit: directly addresses breadth drift while preserving coverage when coverage is actually the deliverable.
+Risk: misclassifying independent requirements as competing routes, or tunneling on an attractive but unsupported chain. Make this a judgment rule, not a concurrency limit.
+
+2. Outcome-aware pivots — S for wording; M if execution history needs a retrieval interface.
+Benefit: fewer duplicates and better continuation of partially completed work.
+Risk: treating an inconclusive attempt as a disproved hypothesis, or forcing Decide to read enormous transcripts.
+
+3. Lightweight hypothesis and method-limit discipline — S.
+Benefit: more interpretable, reusable Facts and fewer conclusions stronger than their evidence.
+Risk: six-heading reports that add tokens without adding information. Reuse the existing test schema.
+
+Defer the large asset graph, OSINT pipeline, CPG, CBOM, and formal-verification integrations. They address workloads you do not currently have, not your measured bottlenecks. Your planner–worker graph already resembles the article’s core; another architecture is not the missing ingredient.
+
+Q2. Candidate decisions
+
+a) ADOPT NOW — the distinction fits your breadth-drift problem without prescribing exploitation methods.
+
+Exact v2 Decide addition, two sentences:
+“For competing routes to one Goal, prefer deepening the best-supported chain of Facts and capabilities, usually keeping only 2–3 mechanistically distinct routes active rather than inventing unrelated Steps when blocked. For independent claims required by the Goal, cover each with non-overlapping Steps; broaden or pivot when evidence or a concrete unblocker warrants it.”
+
+“Usually” matters: this is not a hard cap on Steps, workers, or the verdict space.
+
+b) ADAPT MINIMALLY — adopt semantic pivot criteria, not ARTEX’s status vocabulary or mandatory transcript reading.
+
+Suggested wording:
+“Before repeating or continuing prior work, inspect its outcome, relevant Facts, and available execution progress; state the changed condition, method, capability, or explicit recovery/replication purpose that makes another attempt useful.”
+
+A finished Step is not necessarily a resolved question. not_observed applies only to tested conditions; inconclusive rules out nothing; execution_error can justify recovery. Read bounded progress/artifact references first, full history only when needed.
+
+Use interim milestones to recognize progress and avoid duplication, but do not upgrade them into final capability records or relax completion requirements. Leave healthy in-flight work running.
+
+c) ADAPT MINIMALLY — use the existing test metadata, not six mandatory headings.
+
+Minimal Execute wording:
+“For each material test, identify the claim, required conditions, and distinguishing observation, then report what actually ran and what its result establishes under those conditions.”
+
+Populate question/method/condition_fact_ids where useful. No new schema, separate reasoning artifact, or verbose hypothesis essay is needed.
+
+d) DEFER — cross-project asset architecture is too large now; a project-local surface index could help later.
+
+A lightweight index could distinguish method + origin + path + relevant query shape, with authentication context attached to observations. GET and POST must not collapse into one tested surface; equally, one GET result does not establish all GET behavior.
+
+Do not copy “distance 0 is an asset; everything derived is external information” as a scope rule. Discovery distance is provenance, not authorization: derived subdomains may be authorized, while a seed’s links may not be.
+
+Archived URLs are leads, not evidence of current availability. Cross-project reuse should be explicitly authorized, tenant-isolated, timestamped, and revalidated; otherwise it risks privacy leaks and stale conclusions.
+
+e) DEFER — no embedded OSINT tool layer until an authorized workflow needs it.
+
+I cannot verify your container inventory from the supplied facts. Check installed tools rather than assuming Exegol includes usable versions of everything.
+
+Let workers choose available tools for a warranted task. Do not add a recon shopping list to every prompt. Repository secret scanning can be useful when source is supplied; broad OSINT is not automatically useful in a bounded lab. Tool availability never expands scope.
+
+f) ADAPT MINIMALLY — defer pattern databases and CPG integration; adopt explicit method limits.
+
+Suggested wording:
+“State what the method establishes and leaves untested; a pattern match or reachable call path alone does not establish attacker-controlled data flow, exploitability, or impact.”
+
+This is a useful clarification of your provenance rules, not a new subsystem.
+
+g) DEFER — CBOM is a distinct inventory deliverable, not a general pentest accelerator.
+
+If requested later, attach version, time, source, and uncertainty. Algorithm presence alone does not establish vulnerability or migration priority.
+
+h) ADAPT MINIMALLY — retain the existing secondary-reference rule; defer formal tooling.
+
+The transferable idea is claim checking: prior proofs, reports, and summaries must match the actual implementation and conditions before supporting a conclusion. Your v2 rules already capture most of this. No dedicated proof-review protocol is needed without proof-bearing targets.
+
+Q3. The two changes I would ship next
+
+1. Bounded Decide evidence rendering with full-Fact retrieval — code, S/M.
+
+Replace the routine 150KB Key Facts dump with:
+- A compact navigation index preserving Fact IDs, test_result, test identity/condition references, and clearly labeled description previews.
+- Full detail for a bounded selection relevant to the current Goal, active chains, blockers, and conflicting evidence.
+- On-demand retrieval of complete Facts by ID; add a small read interface if none exists.
+
+Start with a configurable total evidence-rendering budget, perhaps 25–40KB, including the separate interim section. Do not silently truncate evidence and present the remainder as complete.
+
+Previews are navigation, not sufficient evidence for completion. Preserve access to scoped negative results and contradictory Facts; require full evidence inspection before a consequential conclusion. Keep interim labels and existing final-outcome requirements unchanged.
+
+This is our response to your measurements, not a demonstrated ARTEX technique. Smaller input may help, but does not guarantee shorter reasoning.
+
+2. Add the two-sentence depth/breadth rule plus the pivot sentence above — prompt-only, v2 only.
+
+Together they address “the main chain stalled, therefore invent unrelated work” and “repeat the question because progress was invisible.” Do not change trigger thresholds, add planner roles, or impose hard route quotas yet.
+
+Evaluate these after observing the newly deployed milestones. Avoid simultaneously changing milestone semantics, scheduling, and planning policy.
+
+Q4. What not to copy; guardrails and metrics
+
+Do not copy:
+- PostgreSQL, Go, or a persistent global graph merely because ARTEX uses them.
+- Fixed hypothesis forms, mandatory full-history reads, or large tool menus.
+- Universal 2–3-route limits, including for independent required claims.
+- An absolute ban on repetitions: recovery, reproduction, and corroboration can be legitimate.
+- Benchmark-driven model changes or longer timeouts as substitutes for fixing orchestration.
+
+Measure:
+- Decide input bytes/tokens, output tokens, p50/p95 latency, and time workers spend idle awaiting planning.
+- Duplicate-Step rate, distinguishing justified retries from accidental duplication.
+- Unrelated-probe rate, judged against the Goal—not simply the percentage of negative Facts.
+- Time-to-goal, required independent-claim coverage, and final evidence quality.
+- Full-Fact retrieval frequency and any missed contradictions after compaction.
+- Interim milestone accuracy, later corrections, and publication-to-planner-visibility delay.
+
+Do not optimize away honest negatives or reward premature completion. Compare similar runs and change one major variable at a time.
+
+The reported 89.7% is not evidence that these remodels caused the score or will transfer to Rabbit. Interpretation requires the benchmark version, denominator, success definition, retries, tools, source availability, model configuration, and compute/time budget. Source-oriented benchmark success is not equivalent to multi-agent lab success, authorization discipline, low duplication, or efficient time-to-goal.

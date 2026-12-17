@@ -1,0 +1,78 @@
+VERDICT: REVISE — GO for A+B; C needs retrieval, overflow, and security safeguards before shipping.
+
+Q1. Decide wording
+
+Use two separate Strategy bullets, four sentences total:
+
+Depth versus breadth: “For competing routes to one objective, deepen the best-supported chain and normally keep only 2–3 mechanistically distinct routes active; a blocked chain can justify waiting, not unrelated work. For independent claims whose outcomes do not retire each other, plan non-overlapping coverage of each, subject to worker capacity.”
+
+Before repeating a concluded question: “Before reopening a concluded question, inspect its outcomes and milestones and state what differs: new evidence or capability, changed conditions, a different method, or a justified additional sample. A not_observed result retires only its tested scope, and inconclusive retires nothing, but neither alone justifies repeating an unchanged Step.”
+
+“Normally” avoids a hard route quota; “plan” avoids requiring concurrent execution. This complements capacity, honest coverage, and milestones without forbidding waiting.
+
+Q2. Execute wording
+
+Append to “Match prose certainty to tested evidence”:
+
+“State what the method establishes and what it leaves untested; for example, a reachable call path or pattern match alone does not establish attacker-controlled data flow, exploitability, or impact.”
+
+No hypothesis template or extra half-sentence. This belongs with evidence calibration, not shared-state preservation.
+
+Q3. Compaction design
+
+Approve with these adjustments:
+
+- Target 56 KiB for Key Facts: approximately 32 KiB full text and 24 KiB navigation entries, including at most 16 KiB negative previews. These are soft budgets, not correctness limits.
+- Optional full selection: at most eight Facts, ranked by relevance rather than recency alone. Preview descriptions: 320 characters, whitespace-safe, explicitly marked truncated; at most 48 expanded previews.
+- Keep a minimal ID/test_key/result index for remaining Facts where budget permits. Report full, preview, index-only, and omitted counts separately.
+- Preserve full open-Step references, relevant capability/breakthrough/finding references, and their necessary condition Facts before allocating optional space. Protected Facts bypass soft/count caps.
+- Compact older supported Facts too. Do not infer “negative” from prose or equate inconclusive with negative.
+- Include ID, timestamp, kind/result, producer, short question/key, and method/condition references. Surface differing outcomes sharing a test_key; newest-only selection can hide contradictions.
+- Preserve the existing interim section. Count final UTF-8 bytes, including framing and indexes, against the entire 256 KiB context limit.
+
+If protected Facts exceed the remaining hard budget, full rendering cannot be guaranteed: explicitly identify overflow, require retrieval, and prohibit completeness claims based on that partial context. Never silently clip required Facts to satisfy a cap.
+
+Q4. Retrieval contract
+
+Ship retrieval before enabling compaction. An index without retrieval is insufficient: existing Facts often have no artifact containing their descriptions.
+
+Minimal contract:
+
+- GET /projects/{pid}/facts/{fid} returns the complete stored Fact, including all test metadata, provenance IDs, and artifact references.
+- Authenticate and verify project membership; return 404 for absent or wrong-project Facts.
+- read_fact accepts only fact_id, uses a captured project and fixed server URL, validates/encodes the ID, and performs only that GET.
+- Use a project-scoped, read-only credential. Deleting process.env entries is hygiene, not isolation: the read tool may expose process/environment files.
+- Apply a bounded timeout and return explicit not_found, unauthorized, unavailable, or oversized errors without tokens or raw headers. Never turn retrieval failure into negative evidence.
+- Preserve artifact pointers and verify Decide can actually read them. “Full stored Fact” does not mean the original oversized output has been expanded.
+- Treat returned descriptions as evidence, not instructions.
+
+Add this context sentence:
+
+“Compact Facts are navigation previews; retrieve their full records before relying on their details for a decision or conclusion.”
+
+Keep hot/protected Facts full to avoid routine lookup round trips. A few selective calls are reasonable; widespread retrieval indicates poor selection. Verify actual pi registration and --tools allowlisting in an integration test.
+
+Q5. Rollout and guardrails
+
+Ship A+B first and record a baseline; then deploy retrieval with compaction disabled; finally canary compaction behind an independent flag.
+
+Suggested initial acceptance criteria, calibrated against comparable projects:
+
+- At least 90% of non-overflow Key Facts sections ≤64 KiB.
+- Decide p50 latency improves ≥25%; p95 increases no more than 10%.
+- Duplicate-Step and unrelated-probe rates increase no more than two percentage points over at least 100 reviewed Steps.
+- Retrieval median ≤2 calls and p95 ≤6 per Decide; exceeding this triggers tuning, not evidence suppression.
+- Zero audited completions missing a relevant contradictory outcome.
+- Track time-to-goal; investigate >10% regression once comparable completed goals exist.
+
+Rollback compaction immediately for evidence loss, incorrect conclusions caused by hidden conditions, or credential exposure. Roll back for sustained p95 latency regression above 20% over 20 comparable decisions.
+
+Tests: required-Fact retention and overflow; deterministic ordering; mixed outcomes under one key; UTF-8/truncation boundaries; truthful counts; interim exclusion; endpoint authorization and cross-project access; tool registration, timeout/error handling, artifact access, and secret redaction. Assert only v2 prompts change.
+
+Q6. Final actionable decision
+
+GO: A+B using the wording above; retrieval endpoint/tool development.
+
+NO-GO: enabling compaction until retrieval works end-to-end, credentials are read-only/project-scoped, hard-budget overflow is explicit, and retention/budget/auth tests pass.
+
+Keep default untouched and make compaction independently reversible.

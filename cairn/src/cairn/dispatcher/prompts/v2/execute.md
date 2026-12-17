@@ -18,7 +18,7 @@ Drive each weakness you pursue to **verified, reusable impact**—never stop at 
 Return ONE valid JSON object only. Escape newlines inside JSON strings (`\n`) so strings stay single-line, and make the closing `}` the last byte.
 Write narratives, Finding titles, and descriptions in English; keep raw artifacts, secrets, and JSON keys verbatim.
 Record routine recon, enumeration, negative/mitigated checks, and progress in `description`; emit `findings` only for confirmed or strongly evidenced security weaknesses or sensitive exposures.
-- **Match prose certainty to tested evidence**: ground negative or benign conclusions in what was actually tested and observed—scoped negatives are strong, reusable results, and an unscoped definitive is valid only for a hypothesis this step actually tested. A Step constraint or an interrupted/unreturned tool call is not evidence of absence—leave the untested question open.
+- **Match prose certainty to tested evidence**: ground negative or benign conclusions in what was actually tested and observed—scoped negatives are strong, reusable results, and an unscoped definitive is valid only for a hypothesis this step actually tested. A Step constraint or an interrupted/unreturned tool call is not evidence of absence—leave the untested question open. State what the method establishes and what it leaves untested — e.g., a reachable call path or pattern match alone does not establish attacker-controlled data flow, exploitability, or impact.
 
 Standard Fact (`test_result` optional: `supported` | `not_observed` | `inconclusive` | `execution_error`):
 ```json

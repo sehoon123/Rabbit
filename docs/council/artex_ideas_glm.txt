@@ -1,0 +1,49 @@
+I've reviewed the request, the v2 `decide.md`/`execute.md` prompts, and the context builder in `prompting.py` (incl. the Key Facts caps and interim-milestone section). Advice below.
+
+TOP PICKS: 1) competing-vs-independent depth/breadth judgment rule (S, prompt-only), 2) "state what differs" re-ask test (S, prompt-only), 3) method-limits provenance line (S, prompt-only), 4) sub-budget/compaction for negative Facts in Key Facts (M, code).
+
+Q1 — Ranked picks
+
+1. Competing-vs-independent depth/breadth rule — Effort S (two sentences in v2 decide.md), benefit high: directly targets pain point (ii), breadth drift on stalled chains. Main risk: if worded as a quota it over-constrains; word it as a judgment, not a rule.
+2. Pivot criterion / no-favored-answer re-asks — Effort S, benefit medium-high: targets duplicate answer-guess steps (the exact failure in your run #2). Risk: Decide over-prunes legitimate retries; the "state what differs" test keeps it honest.
+3. Method-limits epistemic habit (from Remodel 3/5) — Effort S, one sentence in Execute provenance. Benefit medium: improves negative/inconclusive Fact quality and reduces prose overclaiming. Risk: near zero.
+4. Negative-Fact compaction in Key Facts — Effort M (code in the decision-context builder), benefit high for pain point (i): your 150KB is mostly 3.4KB negative Facts; the article's "derived info is not first-class" principle transfers as "stale negatives don't deserve full-text real estate". Risk: Decide misses a condition detail it needs; mitigate with artifact pointers (the `[Full output: ...]` pattern already exists).
+
+Explicitly reject or defer: cross-project asset graph, OSINT tool layer, CPG/Joern, CBOM, formal-verification integration — all solve engagement types (external-surface recon, repo audit, crypto compliance, proof review) that our authorized-lab, single-project, black-box workflow doesn't have. Embedding fixed tool pipelines would also shackle worker autonomy (our workers already pick tools freely) and drift toward lab/engagement overfit.
+
+Q2 — Per candidate
+
+a) ADOPT NOW. Your v2 lost "depth first" and got nothing structural back; "Cover honestly" is about honesty, not allocation. Judgment wording (not quota) fits "light shackles" — it shackles the warrant (how many parallel routes), not the verdict space. Minimal v2 wording:
+"Routes toward the same objective are competing: keep at most 2–3 mechanistically distinct ones open and deepen whichever the newest supported Facts or acquired capabilities favor, rather than adding more angles. Claims whose outcomes do not retire each other are independent: dispatch one Step per claim, because covering each claim is itself the deliverable."
+
+b) ADOPT NOW (minimally). We don't have ARTEX's done/exhausted/blocked completion taxonomy, so don't import it — import only the test. Minimal wording:
+"Re-open a concluded question only when you can state what differs since the last attempt—new evidence, a new acquired capability, or a different method; a `not_observed` Fact retires only its tested conditions, so vary the conditions rather than re-asking the same ones."
+Interaction check: it composes cleanly with our `not_observed`/`inconclusive` semantics (it leans on them), and interim milestones automatically satisfy "what differs" — a fresh interim Fact is new evidence that legitimately justifies a re-ask. No code needed.
+
+c) DEFER. We already have hypothesis-first at the Decide level (Step description = "hypothesis, target surface, success criterion"), the `test` metadata schema (question/method/condition_fact_ids), the known-good-control rule for negatives, and prose-certainty matching. A mandatory 6-field worker structure is bloat and a verdict-space shackle. If you ever add anything, one clause: "open the Fact with the hypothesis tested and what a positive would have looked like." Not now.
+
+d) DEFER the architecture. Cross-project persistence is actively hazardous for a pentest tool: assets/credentials from one engagement leaking into another's context is an authorization-scope violation, plus staleness and dedupe-across-clients problems. Within a single project, a lightweight version barely pays: our non-overlap guidance already lists "method" as a valid variation (covering GET vs POST), and dedupe is handled by sibling non-overlap + the new re-ask test. The one cheap transferable nugget — "don't collapse surfaces by URL string alone; method distinguishes read vs write surfaces" — is arguably already implied; at most fold into the Step-writing bullet if drift shows up.
+
+e) REJECT for now. Authorized labs are scoped by definition; recursive external recon/CT/trufflehog solves a problem we don't have. Workers with exegol already choose tools autonomously — a prescribed OSINT layer is a shackle and engagement-type overfit. If an external-surface engagement ever appears, express it as Goal/hints, not architecture.
+
+f) DEFER tooling, ADOPT the epistemic habit. This is the best single line in the article for us. Add to Execute's "Match prose certainty" bullet: "State what each method proves and what it does not (e.g., a reachable call path is not attacker-controlled data); scope conclusions to the method actually applied." Prompt-only, generic, no lab overfit.
+
+g) REJECT/DEFER. Niche deliverable. The generalizable kernel — inventory-style output is just a Goal plus structured Facts — needs zero architecture; if a client asks for a CBOM, write it as a Goal.
+
+h) DEFER tooling; the principle is already ~90% in v2 ("external docs, summaries, or tags are secondary reference"; completion requires directly cited verified Facts). Optional one-line extension if you want it: "a load-bearing Fact whose verification was partial/unverified is valid material for one cheap corroborating Step before Goal completion." Not required.
+
+Q3 — Top 1–2 smallest changes to ship next
+
+1. Prompt-only, v2 decide.md (ship this week): add wording from Q2a + Q2b — four sentences total, generic, judgment-framed. Targets pain point (ii) directly and, second-order, pain point (i): the ~30 speculative negative probes were both a symptom of drift and a cause of bloat, so fewer irrelevant negatives means smaller future Key Facts. Zero code, zero schema risk, `default` untouched.
+
+2. Small code change in the decision-context builder (prompting.py): give `not_observed` Facts a sub-budget in `# Key Facts` (e.g., ≤24–32KB total), truncating oldest-first to a ~600-char summary plus the existing artifact pointer for full text — mirroring the article's "derived info is recorded as compact external facts, not first-class assets". This is the only lever that meaningfully moves decide latency (thinking time scales with context), it's bounded and generic (no lab overfit), and Decide can still `read artifact/<id>` when a truncated condition matters. Pair with the metrics below before/after.
+
+Also: give the just-shipped interim milestones a full run before stacking more planner changes — they address the duplicate answer-guess case on their own, and Q2b's "what differs" test already integrates them.
+
+Q4 — What not to copy, guardrails, benchmark framing
+
+Do not copy: (1) cross-project asset persistence — authorization/privacy hazard between engagements, plus staleness; (2) fixed tool pipelines (OSINT stack, Joern/CPG, CBOM generators, theorem provers) — they pre-decide method, violating "shackle the warrant, never the verdict space", and solve engagement types we don't run; (3) hard numeric route caps as rules — adopt as judgment only; (4) the 6-field hypothesis-first worker format — redundant with our Step/test schema; (5) unconditional "new Facts wake Planner" — our evidence_review already has a 30s floor and single-in-flight decide precisely because naive wake-ups plus fat context is the failure mode we're fixing.
+
+Metrics for adopted ideas: decide p50/p90 latency and Key Facts bytes (target: <80KB); duplicate-step rate (new Step whose question + surface matches a concluded Step with no new capability/Fact cited in `from`); negative-Fact ratio per decide (negatives spawned while the only blocker was one stalled chain); time-to-goal; interim milestone accuracy (milestones later contradicted or downgraded by the final Fact). Measure #1 and #2 for two runs before and after the prompt change.
+
+On "89.7% on CyberGym": mostly non-transferable. CyberGym scores single-task capture-the-flag-style success with a fixed harness and a lightweight model — it does not measure multi-agent orchestration bottlenecks (planner context bloat, replenishment latency, duplicate work), which are exactly our measured failure modes. Prompt tuning aimed at a benchmark is precisely the lab-overfit our protocol rules forbid. And the article's own Ghostscript case (19 intents, 34 facts, 0 findings) shows ARTEX suffers the same drift-and-bloat pathology we do — treat the write-up as a peer's field notes, not a scoreboard.

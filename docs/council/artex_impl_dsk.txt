@@ -1,0 +1,59 @@
+VERDICT: GO — approve A+B now, and C behind a flag conditional on the corrections, scoped retrieval token, and tests below.
+
+Q1. Approve A with edits. Keep two separate bullets: one for competing routes, one for concluded questions. The route cap is soft and applies only to competing routes for the same objective; independent claims are explicitly exempt. Waiting remains valid when blocked—the bullet only forbids manufacturing unrelated filler.
+
+Final v2 Decide wording:
+
+Depth vs breadth by dependency: When routes toward the same objective compete, deepen the route best supported by current Facts and capabilities and keep only a few (about 2–3) mechanistically distinct routes active; do not manufacture unrelated Steps merely because the critical chain is blocked or waiting. When claims are independent and no outcome retires another, cover each with a non-overlapping Step—breadth across independent claims is part of the deliverable.
+
+Before re-asking a concluded question: Re-open or retry a concluded question only when you can state what differs since the last attempt—a new Fact or capability, a changed condition, or a different method—and state that delta in the new Step. `not_observed` retires only its tested conditions and `inconclusive` rules out nothing, so inspect available Facts and interim milestones and state the new condition or method instead of re-issuing the same Step.
+
+Q2. Approve B, placed at the end of "Match prose certainty to tested evidence" (not "Direct evidence"). Final sentence:
+
+State what the method establishes and what it leaves untested; a reachable call path, pattern match, or passing check alone does not establish the stronger claim—such as control, exploitability, or impact—that it is often used to support.
+
+No hypothesis template. If desired, "name the cheapest next test when useful" may be added as optional guidance, but it is not necessary and should not become mandatory.
+
+Q3. Compaction will help only if most of the 150KB is negative/stale Facts; measure the class breakdown first. Concrete v1 design:
+
+- Key Facts target: soft 48KB, hard 64KB. Keep the existing 256KB global ceiling. Open-Step referenced Facts and their condition/source closure are exempt and may exceed 64KB; alert above 80KB rather than truncating them.
+- Full rendering: all Facts referenced by open Steps (`from` plus exact Fact IDs appearing in open Step text), their one-hop `source_fact_ids`/`condition_fact_ids` closure where feasible, all interim Facts (unchanged separate section), all breakthrough/capability/finding Facts, active constraints, the newest 8 non-interim Facts, and latest outcomes for test_keys referenced by open questions/Steps. Fill remaining full slots by relevance/support up to ~32KB or 12 unreferenced Facts.
+- Compact only `negative_result`/`not_observed` Facts in v1. Keep Facts ≤800 chars full—they are cheap and condition-dense. Do not compact older supported Facts initially; only if negatives alone cannot meet the hard budget, compact the oldest unreferenced supported Facts as tier 2, never findings/breakthroughs/active constraints.
+- Compact sub-budget: 24KB and max 32 previews. Preview max 480 chars: first ~380 plus last ~100 joined by ` [...] ` when truncated, safely on whitespace/sentence boundaries and Unicode code points. Head+tail matters because scoped conditions/caveats often appear at the end.
+- Preserve complete structured metadata: id, created_at, kind, test_result, test_key, test_question/method, condition_fact_ids, producer_step_id, source_fact_ids, artifact_ids. Truncate only long free-text fields. Order compact previews newest/most relevant first; prioritize one latest per test_key.
+- Never silently drop Facts. Beyond 32 previews, render ID-only index lines; if even that cannot fit, fall back to the old renderer and log rather than omit. Header counts must be computed after rendering: "Key Facts: F full, C compact previews, I index-only; total T", with F+C+I=T and unique IDs asserted.
+
+Main hidden risk: a negative Fact is scoped by conditions/timing, and truncation can turn it into a false global negative or hide a contradiction with a later supported Fact. Mitigations are tail previews, complete condition IDs/test metadata, closure for referenced Facts, newest retention, the scoped-negative wording in A/B, and retrieval before relying on a compact entry. Summary counts must never say "omitted."
+
+Q4. Approve endpoint + tool only as an exception path, not the primary path. A no-tool inline-only design is unsafe once conditions are compacted; conversely, treating `read_fact` as routine creates extra LLM turns and latency. Keep decision-critical Facts full; use retrieval only when a compact preview is insufficient. Required prompt line: "Compact Key Facts entries are navigation previews only; call read_fact(fact_id) before relying on one for completion, a scoped negative, or a contradiction, and leave the question open if retrieval fails." Tool description alone is not enough in this context.
+
+Minimal contract:
+
+- `GET /projects/{pid}/facts/{fid}`: same auth as project endpoints; token must authorize that pid (not merely be a valid global token); 200 returns exact Fact JSON; 403 for wrong project, 404 for missing Fact; no list/cross-project response; `Cache-Control: no-store`.
+- `read_fact(fact_id)`: single validated ID argument; fixed loopback base URL; project ID/token from env captured then deleted by the extension; GET with ~5s timeout and response-size limit; return formatted full description, test metadata, source/condition IDs, artifact IDs, producer step. On 4xx/5xx/timeout return a concise `ERROR read_fact <id>: ...` without response-body dumps; do not throw or retry automatically. Never echo token or URL.
+- Security: use a project-scoped, read-only, short-lived token if possible. If the only available token is global/admin, add a scoped token before injecting it. Env capture/delete is good hygiene but not a security boundary because Decide's `read` tool may read `/proc` or files; scope is the real boundary. Load the extension only for Decide, with `--tools read,read_fact`; verify the allowlist accepts extension tools. Failure must not be treated as evidence: do not conclude from the preview; leave the claim open or use another full Fact.
+
+Q5. Ship A+B first, prompt-only, then C together as endpoint + tool + compaction behind a config flag. Do not ship compaction without working retrieval, and do not ship the compaction prompt line when compaction is disabled. Observe at least 20–30 Decide runs across ≥3 projects per stage.
+
+Success/rollback thresholds:
+
+- Key Facts size: p50 ≤60KB and ≥40% below baseline; p95 ≤80KB. Rollback/adjust if p95 >96KB or no meaningful median reduction.
+- Decide latency: p50 no worse than baseline, target ≥15% lower; p95 ≤ baseline +10%. Rollback if p95 worsens >20% or tool-use latency dominates.
+- Retrieval frequency: average ≤0.5 `read_fact` calls per Decide and ≤20% of Decisions using any lookup. Investigate above that; rollback/re-tune if >1 call average or >40% of Decisions.
+- Duplicate-Step rate: same test_key/question re-issued without a stated delta within recent Decisions; no increase vs baseline. Rollback if >+5 percentage points or >2x baseline.
+- Unrelated-probe rate and unintended breadth: no increase; rollback if >+5 percentage points. Monitor active competing routes, but do not hard-fail because independent claims legitimately add Steps.
+- Missed contradictions/conditions: manual review of 20–30 Decisions/Steps; zero critical misses. Any critical miss = rollback compaction or increase full retention.
+- Time-to-goal: median Steps/wall time not worse; investigate >15% regression across multiple goals.
+- Retrieval failures <1%; zero auth bypasses/token leaks; truthful F+C+I=T on every render.
+
+Tests: prompt snapshot/assertions for v2 and untouched `default`; rendering fixtures for referenced closure, head+tail truncation, budgets, count truthfulness, fallback, no omissions; endpoint auth/cross-project/404 tests; tool tests for success/403/404/500/timeout/malformed response, invalid ID, env deletion, no token in output; integration test that a compacted Fact is retrievable and that referenced Facts stay full.
+
+Q6. Must-haves before coding/rollout:
+
+1. Use the exact A and B wording above; v2 only; leave `default` byte-identical.
+2. Ship A+B first and observe; then C behind a flag as one release with endpoint, tool, compaction, and prompt line together.
+3. Keep referenced Facts, condition/source closure, active constraints, findings/breakthroughs, newest Facts, and <=800-char Facts full; v1 compacts negatives only.
+4. Preserve complete test metadata/condition IDs and head+tail preview; never silently omit; fall back to old rendering if budget cannot be met.
+5. Use a project-scoped read-only token; validate fid; fixed loopback URL; timeout; concise error return; no token logging/echoing; verify `--tools read,read_fact` works.
+6. Make retrieval exception-only and keep it out of the common path; failure must leave the claim open, never convert a preview into evidence.
+7. Add the rendering/auth/tool tests and the metrics/rollback checks above.

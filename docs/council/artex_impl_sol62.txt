@@ -1,0 +1,22 @@
+VERDICT: REVISE — GO for defensive review and reporting; do not use these rules to steer autonomous exploit or live-probe chains. Ship retrieval before enabling compaction.
+
+Q1. Use two separate Strategy bullets in v2/decide.md:
+
+- Depth vs breadth: “When several review paths answer the same question, prioritize the one best supported by current evidence; if it is blocked, record the blocker or wait rather than inventing unrelated work. Give independent, in-scope claims non-overlapping checks when resolving one does not resolve the others.”
+- Before repeating a review: “Reopen a concluded review question only if you can state what changed: new evidence, a changed condition, or a different review method. Check existing outcomes and milestones first: `not_observed` applies only to the conditions checked, and `inconclusive` leaves the question open.”
+
+Drop the 2–3 route cap. The existing capacity rule governs concurrency; neither bullet requires filling idle slots or closing independent claims prematurely.
+
+Q2. Append to “Match prose certainty to tested evidence” in v2/execute.md: “State what the method establishes and what it leaves untested; for example, a reachable call path or a pattern match alone does not establish data flow or impact.” No hypothesis template.
+
+Q3. In prompting.py, start with a 56 KiB soft Key Facts target: 32 KiB for full entries and 24 KiB for previews, with at most 60 previews and the existing 200-entry and 256 KiB hard limits. At the reported 150 KB baseline, that’s roughly a two-thirds reduction when required entries fit. Keep open-Step references, directly supporting Facts, and known conflicting evidence full; let them displace optional entries and exceed the soft target. Rank other full entries by relevance, favoring current findings and capabilities. Compact older supported Facts too, but by relevance, not age alone. Leave Interim Milestones unchanged.
+
+Each preview should carry ID, date, kind/result, producer, test key and short question, condition IDs when present, and a 320-character description cut at a word boundary and marked as truncated. Count actual serialized UTF-8 bytes. Report full, previewed, and omitted counts separately. If the required set exceeds a hard limit, surface explicit overflow and block evidence-dependent closure rather than silently downgrading it. A preview is not evidence that a condition or contradiction is absent.
+
+Q4. GO for `read_fact(fact_id)` backed by `GET /projects/{pid}/facts/{fid}`. A referenced-only index is insufficient: the review may discover a relevant Fact after rendering. Return one stored Fact with test metadata, provenance, and artifact references. If the original text lives in an artifact, say so explicitly; the stored description is not the full original.
+
+Expose only `read` and `read_fact` to Decide. Use a fixed trusted API origin, no redirects, and a project-bound read-only credential. Enforce project membership on the server and return the same 404 for missing and foreign IDs. Removing injected env vars is hygiene, not isolation. Use a short timeout and typed errors; don’t retry 4xx or treat a failed lookup as negative evidence. Add one context line: “Previews are for navigation; resolve any preview or artifact you rely on before closing a review or drawing a scoped negative conclusion.” Keep predictable dependencies inline; measure lookup latency rather than assuming it is cheap.
+
+Q5. Ship A+B first. Then ship retrieval with rendering unchanged; enable compaction behind a flag only after retrieval passes tests. Compare matched defensive-review runs using the same model and similar project sizes. Initial gates: Key Facts p50 ≤60 KiB and p95 ≤80 KiB (report required-entry overflow separately), Decide p50 latency down ≥20% with no p95 regression, lookups p95 ≤3 per run, and no increase in duplicate or out-of-scope Steps or median time to review closure. Roll back compaction on a confirmed missed material contradiction or closure based on unresolved evidence. Test v2 wording and unchanged default prompts, UTF-8 budgets and counts, pinned/contradictory Facts and overflow, cross-project authorization, timeout/404 handling, and artifact-backed retrieval.
+
+Q6. Before coding compaction: agree on defensive-only scope, project-scoped retrieval, required-evidence overflow behavior, and closure behavior when retrieval fails. A+B can ship independently; keep C off until those safeguards are tested.
