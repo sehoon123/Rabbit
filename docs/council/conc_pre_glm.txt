@@ -1,0 +1,61 @@
+## Q1 — Root ranking
+
+**Dominant: R2 + R3 (the empty-queue trigger dead zone).** You already proved it: at 02:32:41, headroom=11, queue=0, unreviewed negative facts sitting there, and the only trigger that could fire (top_up) was blocked by a 242s ≈ 240s streak-2 cooldown. Breakthrough needs positive facts; evidence_review needs `dispatchable > 0` — i.e., it's disabled precisely when refill is most urgent; top_up is cooldown-gated. Phase 2 deleted condition_b (the old empty-queue safety net: any graph change + empty queue → immediate decide) and replaced it with three triggers that all fail in this state. That's a designed-in deadlock, not frontier reality.
+
+**Second: R1 (decide latency on a serial lane).** Production rate = yield / cycle. Median decide went 16–69s → 107–208s; with yields of 1–4 and cooldowns on top, production can't keep 10 slots fed. This also explains proj_017 (avg 2.6, 140s decides) — which *had* condition_b, so its valleys are latency/yield, not trigger, problems. proj_018 (54s median, avg 5.3) shows the endpoint isn't uniformly slow; context growth (proj_020: 229 steps, 0a2 snapshot) is a likely amplifier.
+
+**Third: R4 + R6.** created 1–4 vs requested 8–11: partly genuine narrow frontier (exploit delivery, negative results), partly v2 prompt conservatism. Real, but it mostly matters because small yields *drive the streak escalation* — the cooldown punishes exactly the phases that need steady trickle refill.
+
+**Noise / non-binding:** R5 (timeouts hold slots, they mask valleys rather than cause them); R7 cap/worker changes (headroom 11 at occupied 3 — capacity was never binding; the model/endpoint part of R7 is real but manifests as R1).
+
+**Confirming measurements:** (a) classify every ≤3-concurrency second in proj_020/021 by blocker — {cooldown active, unreviewed revs, queue state, decide-lane busy}; if most valleys show "queue=0 + unreviewed evidence + cooldown active," R2/R3 is airtight. (b) Decide-lane utilization during valleys (busy → R1; idle → R2/R3). (c) Decide latency normalized by context tokens across eras, to split endpoint vs context growth. (d) created-vs-requested distribution per phase, negative-result fraction per era.
+
+## Q2 — Fixes
+
+- **F2 (adopt, modified):** drop the `dispatchable` requirement from evidence_review. This safely subsumes F1 and F4: "empty queue + new evidence → decide" *is* condition_b, but rev-gated (self-extinguishing) and floored, which condition_b wasn't. Don't build F1 as a separate top_up bypass — it's redundant and riskier (bypassing cooldown without a new-information gate re-opens churn).
+- **F3 (adopt, lite):** healthy iff `created >= 1`; escalate the streak only on `created == 0`. created=1–2 in a trickle phase is normal work, not pathology.
+- **F5 (half adopt):** attack decide *latency* (context trim, endpoint check, cap output tokens — 65536 is generous if decides emit long reasoning). Do **not** add parallel decide lanes; the serial lane self-batches and avoids merge/dup churn.
+- **F6 (optional, later):** one sentence in decide v2 ("propose every distinct non-overlapping next step up to headroom; small batches only when the frontier is genuinely narrow"). Ship only after the trigger fix is measured, to avoid confounding.
+- **F7/F8:** no cap rollback (not binding). The specific Phase-2.5 defect is the `dispatchable` gate — fix forward, don't revert phases.
+- **F9 (reject):** headroom 11 + unreviewed evidence + blocked trigger is a mechanism artifact. Some valleys (proj_017-style) are legitimately frontier-narrow and fine; this one isn't.
+
+## Q3 — Exact predicate change
+
+Current:
+```
+evidence_review = dispatchable > 0
+                  and evidence_rev > reviewed_rev
+                  and now - last_decide_done >= 30s
+```
+New:
+```
+evidence_review = headroom > 0
+                  and evidence_rev > reviewed_rev
+                  and now - last_decide_done >= 30s
+                  and not (last_decide_created == 0 and streak_cooldown_active)
+```
+
+Loop safety (why this won't recreate condition_b churn):
+1. **Unconditionally set `reviewed_rev = evidence_rev` at decide completion** (even on zero yield). Same evidence can never re-trigger — the trigger is self-extinguishing; this is the property condition_b's signature check approximated.
+2. 30s floor + the serial lane naturally batch fact streams: while a 100–200s decide runs, evidence accumulates and the next decide consumes the batch.
+3. Circuit breaker: if the last decide created **0** steps, the escalating streak applies to evidence_review too (only breakthrough bypasses). In the observed episode the last decide created 1 → fires at +30s. A genuinely dry frontier still backs off.
+
+Floor: keep 30s (matches the existing floor). If churn shows up, raise to 60s before adding anything else. Do not touch top_up or breakthrough.
+
+## Q4 — Serial decide lane
+
+Accept it. The problem is latency × yield, not lane count; a second lane reintroduces merge/dup churn the council already rejected. Revisit only if, after these fixes, valleys persist **and** decide-lane utilization exceeds ~70% during them (then consider a second worker gated to fire only when queue==0, as a contingency, not now).
+
+## Q5 — Phase 3 deploy-2
+
+Pause cap 12, keep cap 10 / max_steps 16. Cap is orthogonal (production-limited, not capacity-limited — headroom was 11), so raising it neither helps nor hurts, but it confounds validation of the trigger fix. One variable at a time. No rollback of cap 10.
+
+## Q6 — Ranked change set
+
+1. **Evidence_review predicate fix** (+ unconditional reviewed_rev advance, + zero-yield circuit breaker). Effect: empty-queue trigger lag drops from 120–900s to ~30s; the 02:28→02:32 gap becomes ~30s + decide latency; expect %time≤3 to fall sharply in refill-limited phases. Tests: unit-test the predicate with mocked clock/revs (fires on empty queue + new rev + 30s; no re-fire after rev advance; blocked on created==0 streak); replay the proj_021 02:23–02:37 timeline offline and assert a decide fires ≤30s after each of f024–f031; regression: breakthrough/top_up predicates unchanged.
+2. **Cooldown recalibration** (healthy = created ≥ 1; escalate only on 0). Effect: no systematic 120→900s escalation during trickle phases. Test: created=1,1,1,… sequence → constant 60s cooldown.
+3. **Decide latency reduction** (measure decomposition first: context-build vs TTFT vs generation; then trim the 0a2 snapshot for stale facts, verify the endpoint, cap decide output tokens). Effect: median 107–208s → target ≤60–90s; this is the ceiling for long projects like proj_020.
+4. **Observability:** log the trigger-blocker state (cooldown remaining, queue depth, unreviewed rev count, lane busy) on transitions, so the next diagnosis is one query.
+5. *(Deferred)* F6 prompt nudge for fuller batches, only after 1–3 are measured.
+
+Do not: parallel decides, raw condition_b restore, cap/max_steps reverts, quota-forcing prompts.

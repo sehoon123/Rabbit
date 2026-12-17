@@ -1,0 +1,35 @@
+VERDICT: PASS-WITH-CHANGES
+
+Q1 — Proposed (A): predicate is correct. Edge cases check out:
+- queue empty + active_open_steps empty → empty_queue_refill=False, falls to drain (cooldown-gated). Correct: evidence-waiting should not bypass cooldown on a stalled project.
+- headroom 0 + queue empty → no fire. Correct, and the asymmetry vs the queued branch (headroom-0 review-only) is intentional and preserved.
+- startup baseline rev=1: with a backlog, dispatchable is non-empty so the *existing* queued branch fires anyway; the empty-queue branch first fires when the queue drains while steps are claimed. Same conservatism as today, no regression.
+- Loop risk: real but bounded. Every negative fact bumps rev → refire after 30s floor. However single-in-flight + decide latency 107–208s caps the actual rate at ~1 decide per 2–4 min — roughly the serial lane's natural throughput. The residual risks are (a) serial-lane monopolization by one noisy project and (b) interaction with the streak ladder (low-yield decides → 240s cooldown → the observed 242s gap). Handle via B choice + breaker below, not via predicate changes. Do NOT add a per-branch floor now; note a 120s empty-queue floor as a follow-up lever if telemetry shows saturation.
+
+Q2 — Ship B-glm. The current healthy threshold (created >= min(3, requested)) mislabels trickle-phase work (created=1..4 vs requested 8–11) as pathology, which is the direct cause of the 240s cooldowns. B-glm redefines unhealthy as "produced nothing" — one comparison change, no state, no coupling to queue state at completion time (B-dsk's weakness). B-terra adds branch-specific floor + conditional bypass: too many moving parts, and its 60s floor is below median decide latency so it barely binds. If a 1-step-per-decide drip pathology emerges later, layer B-dsk then.
+
+Q3 — Yes, add the breaker in minimal form: if the last completed decide for the project created 0 steps AND cooldown is still active, the *empty-queue* evidence branch does not bypass cooldown. breakthrough_pending, starving, and the queued-review branch remain unaffected. Needs one new dict (`_last_decide_created: dict[pid, int]`) — that's the only new state in the whole change. This directly bounds the Q1 churn case that B-glm alone doesn't (created==0 escalates streak, but evidence_review currently bypasses that cooldown).
+
+Q4 — Missing tests:
+1. Rev bumps during an in-flight decide → refire after floor post-reap; and rev persists (stays unconsumed) when the pending decide fails/cancels.
+2. Floor applies across branch types (empty-queue fire sets last_decide_end used by the same 30s floor — no second floor introduced).
+3. Retry-exhausted-only project (unclaimed, failure_count >= recovery_attempts) → active_open_steps empty → branch declines, drain path obeys cooldown.
+4. Breaker: last_created==0 + cooldown active + fresh negative fact → no empty-queue fire; breakthrough_pending still fires.
+5. B-glm boundaries: created=1 with streak=3 → streak resets to 0; requested<=0 early-return leaves streak/cooldown untouched (regression guard).
+6. Cross-project: project A's empty-queue refill does not touch project B's cooldown; serial-lane ordering sane.
+7. Branch inert when dispatchable non-empty (predicate precedence).
+8. Wait-reason names/reasons unchanged (dashboard compat).
+Your existing list (esp. zero-yield success consumes rev, failure backoff not bypassed, single in-flight) is good — keep all.
+
+Q5 — Before implementation:
+- Telemetry: per-project counter + timestamp of empty-queue refills, and log created/requested on every decide completion (if not already). Without it the drip/saturation question is unanswerable post-deploy.
+- Comment on empty_queue_refill explaining the headroom + active_open_steps gates (why evidence-waiting can't fire on inactive projects).
+- All changes trivially revertible, no migration. Keep cap 10, no Phase 3 changes — agreed.
+
+CHANGES (required):
+1. Ship (A) as written — predicate correct, no modification.
+2. Replace B options with B-glm: healthy iff created >= 1; escalate streak only on created == 0.
+3. Add minimal circuit breaker (Q3 form): empty-queue evidence branch obeys cooldown when last decide created 0; breakthrough/starving/queued-review bypass unaffected. One new dict.
+4. Add tests 1–8 above.
+5. Add empty-queue refill telemetry.
+Do NOT add: B-terra floor, per-branch floor bump, any cap/max_steps change.

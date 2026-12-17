@@ -1,0 +1,67 @@
+Q1 — Ranking
+
+R1 (decide latency/cadence) is dominant. Yield per decide barely changed: Dec 14 projects created ~1.8–1.9 steps per decide; proj_020/021 created ~1.9–2.0. What changed is cadence: ~58–67s (proj_010/011) to 107–246s median. Steps/min tracks 1/cadence almost exactly (proj_011 1.6/min at ~67s; proj_021 0.95/min at ~129s; proj_020 0.47/min at ~246s). proj_017 proves the regression predates the phase work: with no cooldown logic it still had 2.6 avg concurrency and 140s median decide. So the Dec 15 change (endpoint/model, and/or context growth making thinking slower) is the primary regression, not the prompt v2 or Phase 2/2.5/3.
+
+R2 is second, as an amplifier only. It explains the 02:28:39→02:32:41 dead gap (240s low-yield streak on created=1 with queue=0). It does not explain proj_017 or the general 2× slowdown.
+
+R3 is real but is the same defect as R2 seen from the other trigger: both breakthrough and evidence_review require something the empty-queue state lacks, so once the queue hits 0 nothing refills until the cooldown expires.
+
+R5 is modest: 20-min stragglers inflate variance and depress measured avg concurrency during an already supply-starved phase, but they don't reduce total step production.
+
+R4 is modest: requested 8–11 vs created 1–4 shows spare demand; the frontier is narrower than headroom, but yield per decide has not collapsed, so the model isn't silently throttled by the v2 wording.
+
+R6 is noise by the data: yield/decide is stable against Dec 14. R7 is noise: cap 8>4.5 avg, cap 10 unused (headroom 11, occupied 3); xhigh→high would reduce latency, not increase it. Only the model/endpoint part of R7 belongs inside R1.
+
+Confirming measurements: decide duration vs input-token count and model/endpoint (bucketed by era); fraction of queue=0 wall time with a decide neither running nor cooldown-blocked; yield distribution vs requested; gap-between-decides decomposition (latency + cooldown + idle).
+
+Q2 — Fix evaluation
+
+F1: yes, correct shape. Empty-queue urgency bypass of low-yield cooldown is the right move.
+F2: yes, but fold into F1 rather than keeping two triggers. Relaxing the dispatchable guard on evidence_review is the cleanest single edit; without the empty-queue relaxation it can never fire when it matters.
+F3: partial only. Don't alter the healthy definition globally; just don't escalate the streak while dispatchable==0, and reset the streak when an empty-queue refill yields ≥1. Leave the 120–900s escalation for the queue-nonempty case where it was designed to stop churn.
+F4: yes — this is the most faithful restoration of the Dec 14 behavior that produced sustained 8. Implement it as the same empty-queue trigger, gated by graph-change and headroom, with a floor. That is F1+F4 combined.
+F5: do not add parallel decides (merge/dup churn, already rejected). Latency fix via model/context/thinking is the real lever; keep one serial lane.
+F6: defer. Yield is not the regression; pushing a fuller batch risks redundant steps and doesn't address cadence. Mild prompt nudge later, measured.
+F7: no. Cap and max_steps are not binding.
+F8: don't roll back phases wholesale; roll back only the parts that block empty-queue refill (the dispatchable guard in evidence_review and streak application when queue=0), and investigate the Dec 15 model/endpoint change.
+F9: no. proj_017 shows the core problem is not purely a hard phase, and 4-minute zero-concurrency gaps with 11 headroom are self-inflicted.
+
+Q3 — Minimal predicate change
+
+Add one urgent trigger and reuse it for both top_up and evidence_review:
+
+queue_empty = dispatchable == 0
+supply_ok = headroom > 0 and (active_claimed_or_open_steps > 0 or queued_after_merge > 0)
+changed_since_decide = graph_signature != last_decided_signature   (existing signature — includes new negative facts, but not pure rev bumps)
+empty_floor = 30s   (45–60s is also fine)
+urgent_refill = queue_empty and supply_ok and changed_since_decide
+                and now - last_decide_done >= empty_floor
+
+Then:
+- needs_decide fires top_up via the normal cooldown path when dispatchable>0, OR fires urgent_refill (bypassing the low-yield cooldown) when queue_empty.
+- evidence_review predicate changes from "dispatchable>0 and evidence_rev>reviewed_rev and ≥30s" to "dispatchable>0 or queue_empty, with supply_ok, unreviewed evidence, and ≥30s".
+- Do not escalate low_yield_streak while queue_empty; reset streak when urgent_refill yields ≥1.
+
+Loop prevention is carried entirely by changed_since_decide + empty_floor + headroom>0: a decide that creates nothing and is followed by no new facts cannot refire; bursty negative facts coalesce at the 30s floor; and because the decide lane is serial, effective rate is bounded by 1/(decide_latency + 30s). That is strictly less churny than the old condition_b (which fired on every graph change with no floor) while restoring refill in the empty-queue state. 30s matches the existing evidence-review floor; no new subsystem.
+
+Q4 — Serial decide lane
+
+The lane is fine; one decide at a time avoids merge churn and should stay. The structural limit is latency: at 107–208s median, throughput is at most ~1 decide/2min × ~2 steps = ~1 step/min, which caps sustained concurrency around 4–5 regardless of triggers. So fix latency separately, as the highest-leverage work: correlate decide duration with input tokens, model/endpoint, and thinking level; test context trimming or a lower thinking level, and check whether the Dec 15 endpoint switch caused it. If latency returns to 30–60s, a single lane supports ≥8.
+
+Q5 — Phase 3 deploy-2 / cap
+
+Pause deploy-2 (cap 12). Cap is not the binding constraint (10 unused, headroom 11 with 3 occupied), so raising it adds no concurrency and only blast radius. Keep cap 10; do not roll back to 8 — neither is binding. Re-evaluate deploy-2 only after the empty-queue gap metric and decide latency recover.
+
+Q6 — Recommended change set (ranked) + tests
+
+1. Empty-queue urgent refill (F1+F4 merged, plus F2 relaxation of evidence_review). Expected: eliminates the 2–4 minute zero-queue gaps and the ≤3 tails; +1–2 avg concurrency directly, and it removes the cooldown's worst interaction with slow decides.
+2. Low-yield streak handling: no escalation while queue_empty; reset on productive urgent refill. Expected: stops killing empty-queue refills while preserving backoff when the queue is actually full.
+3. Diagnose and fix decide latency (model/endpoint/context/thinking). Expected: restores Dec 14 cadence and is the only path to sustained ≥8. Do this before F6.
+4. Prompt batch nudge (F6), optional and last: ask for up to min(headroom, max_steps) distinct steps; only if yield per decide stays ~2 after 1–3.
+No: cap revert, parallel decides, wholesale phase rollback.
+
+Tests:
+- Unit: queue_empty + changed + headroom + ≥30s → fires; queue_empty + no new change → no refire no matter how long; queue_empty + headroom=0 → no fire; dispatchable>0 → original cooldown behavior unchanged; evidence_review fires with dispatchable=0 only under the new predicate.
+- Replay synthetic negative-fact burst against a queue-empty window: assert one decide within floor, not one per fact.
+- Canary run on one WSA project on the tight-frontier phase: track gaps >60s with dispatchable=0, decide cadence, yield, avg concurrency.
+- New telemetry: decide input tokens, model, thinking level, duration; log empty-queue cooldown blocks (count and seconds) to confirm the fix removed them.

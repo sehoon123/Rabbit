@@ -1,0 +1,89 @@
+1. Diagnosis
+
+The 02:28–02:32 valley is primarily a scheduler-induced starvation gap, not a worker-cap problem.
+
+Ranking:
+- R2 + R3: dominant for this episode; two parts of the same failure. Low-yield cooldown blocks top-up, while evidence-review’s queued-work requirement disables the evidence-driven escape hatch precisely when the queue is empty. The observed 242-second gap strongly matches the 240-second cooldown.
+- R1: strongest systemic concern. Longer serial decisions, combined with small batches, reduce replenishment throughput. Removing idle gaps will not remove decision latency.
+- R4: plausible contributor, not established. Repeated low yield could mean a genuinely narrow frontier, overly conservative proposals, or duplicate rejection.
+- R7: important historical confounder, especially the model/endpoint change. proj_017 demonstrates that recent phases cannot explain the entire regression. Cap reduction lowers the ceiling but cannot explain running two executes against cap 10.
+- R6: possible but unproven; investigate after fixing the demonstrated scheduling gap.
+- R5: secondary. Long tasks delay feedback and occupy slots, but two stragglers do not explain leaving the other execution slots idle. They actually sustain some measured concurrency.
+
+Raising capacity is not a remedy for an empty queue.
+
+2. Recommended trigger change
+
+Choose F2, narrowly. It restores evidence-driven refill without restoring generic graph-change churn.
+
+Predicate-level change, preserving all existing lifecycle, supply, single-decide, and failure-backoff gates:
+
+    evidence_review =
+        (bool(dispatchable) or has_active_open_or_claimed_steps)
+        and proposal_headroom > 0
+        and evidence_rev > reviewed_rev
+        and seconds_since_last_decide_completion >= 30
+
+The essential modification is replacing the existing bool(dispatchable) prerequisite with the parenthesized expression.
+
+Requirements:
+- Negative_result/not_observed execution evidence must advance evidence_rev. Verify this rather than assuming it.
+- Evidence-review bypasses yield cooldown, never failure backoff.
+- Only one decide remains in flight per project.
+- A successful decide acknowledges the evidence snapshot it actually reviewed, even when it creates zero steps. Otherwise the same evidence can retrigger forever.
+- Do not acknowledge evidence arriving after that snapshot; it remains eligible for the next review.
+- Scheduling bookkeeping and decide’s own housekeeping must not manufacture fresh execution evidence.
+
+Keep the existing 30-second post-completion floor. A 60-second floor is defensible for cost control, but unnecessary as the initial change: freshness plus single-flight already prevents unchanged-state polling.
+
+Expected result: when fresh negative evidence arrives during an empty-queue valley, dispatch becomes eligible after the floor and other gates clear—not after 240–900 seconds. Task production still waits for decide to finish.
+
+3. Fix evaluation
+
+- F1: reject unconditional empty-queue bypass. Long-running steps plus an unchanged empty queue would produce repeated expensive decides. Restricting it to fresh evidence effectively becomes F2.
+- F2: implement first.
+- F3: do not redefine “healthy” as created >= 1 globally. That hides low production without distinguishing useful exploration from repeated starvation. Retain cooldown for unchanged evidence.
+- F4: restore the useful semantics, not the literal old rule. Fresh execution evidence, including negative results, is a better trigger than any graph change; claim/status churn should not trigger planning.
+- F5: pursue latency reduction separately; keep serial per-project decisions.
+- F6: modest prompt clarification, not a quota: “Use available proposal headroom for independent, evidence-grounded work; do not serialize independent tests. Fewer proposals are appropriate when additional work would be speculative or redundant.” Do not force filler tasks.
+- F7: no cap/max_steps reversal.
+- F8: surgically remove the evidence-review queue prerequisite. Do not roll back dedicated lanes, snapshots, deduplication, or dispatch validation.
+- F9: reject doing nothing. Frontier difficulty may explain small batches; it does not justify ignoring fresh evidence for four minutes.
+
+4. Serial decide: keep it, measure its throughput
+
+A serial lane is a throughput constraint, not necessarily a design defect.
+
+Approximate sustainable production:
+
+    accepted steps per cycle / (decide duration + inter-decide idle time)
+
+Compare that with execution completion rate. If production remains lower after avoidable idle gaps disappear, the pool must drain.
+
+First reduce decision latency and unnecessary context using measured prompt size, output size, endpoint timing, and actual decision work. Test lower thinking separately against accepted-step yield and assessment quality. Do not change model, thinking, prompt, and scheduler simultaneously.
+
+Two concurrent decides per project are not justified by the current evidence; they reintroduce stale-snapshot and duplicate-planning costs.
+
+5. Capacity rollout
+
+Pause Phase 3 deploy-2, cap 12, until the refill change is measured. Keep cap 10: it is not binding in this episode, and rollback would obscure the experiment.
+
+Also verify metric definitions. “Headroom 11” against execution cap 10 likely represents proposal/supply headroom, not eleven free execution slots. Compare historical execute-only occupancy consistently, excluding decide tasks.
+
+6. Concrete rollout and tests
+
+Priority order:
+1. Broaden evidence-review as above.
+2. Instrument each refill decision: queue depth, active executes, evidence/reviewed revisions, selected trigger, blocking reason, cooldown remaining, and decision duration.
+3. Split yield into proposed, accepted, duplicate-rejected, and otherwise rejected steps. This distinguishes narrow frontier from commit filtering.
+4. Then optimize decision latency; adjust prompts only if under-proposal remains evident.
+
+Tests:
+- Empty queue + active execution + fresh negative evidence: eligible after 30 seconds despite a 240/900-second yield cooldown.
+- Same revision after a successful zero-yield decide: no repeated evidence-review.
+- Evidence arriving during decide: remains unreviewed afterward.
+- In-flight decide, failure backoff, terminal project, or exhausted supply: no bypass.
+- Nonempty-queue evidence-review behavior remains intact.
+- Startup baseline permits the intended initial review, not repeated unchanged-state reviews.
+
+Success means substantially less queue-empty/no-decide time and more useful execute occupancy—not a guaranteed return to eight concurrent executes. If valleys persist with no fresh evidence, or accepted-step production remains below demand, investigate frontier breadth and decision latency next.

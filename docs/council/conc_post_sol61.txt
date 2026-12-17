@@ -1,0 +1,31 @@
+PASS-WITH-NITS, based on the supplied diff. No blocking defect identified. Surrounding definitions and the reported test baseline were not independently verified.
+
+Q1. Correctness
+The reused streak is sound for valid, nonnegative creation counts. Its precise meaning is “the last measured, positive-request completion created zero steps,” not “the last decision created zero steps.”
+
+A requested<=0 completion can leave a positive streak behind. That conservatively blocks empty-queue evidence bypass until the existing cooldown expires; it does not extend that cooldown. This is acceptable under the stated policy. Missing creation statistics can likewise leave the streak unchanged.
+
+Strictly, the code escalates for negative counts too; harmless if created_steps is guaranteed nonnegative.
+
+Q2. Semantics
+Claimed-only work with headroom qualifies as intended. No active work or no headroom disables only the new empty-queue branch. The existing queued-review branch remains unchanged.
+
+Retry-backoff behavior depends on definitions not supplied: if retry-delayed steps are excluded from dispatchable but included in active_open_steps, they qualify for refill. That is reasonable if “live work” intentionally includes retry-delayed work; confirm this explicitly.
+
+Drain, starvation, and breakthrough remain independent scheduling paths. The new breaker is not a universal prohibition on deciding after zero yield. Startup evidence baselining cannot be verified from this diff.
+
+Q3. Simplicity
+Minimal and appropriately scoped. No additional state or refactor is warranted. Keeping “not dispatchable” makes the branch’s intent clear despite being logically redundant inside the final OR.
+
+Q4. Tests
+The additions cover the central behavior. Useful remaining coverage, in priority order:
+
+1. Zero yield → requested=0 completion → fresh evidence: preserve the streak and original cooldown deadline.
+2. Retry-eligible work currently in backoff: lock down the intended eligibility.
+3. Exact cooldown expiry and the 30-second floor boundary. Merely starting a test at t=31 does not exercise the floor when last_decide_end is absent.
+4. If not already covered, failed/cancelled decisions must not mark evidence reviewed or record a successful yield.
+
+The expiry test may pass through ordinary top-up rather than evidence_review; it proves eventual liveness, not which trigger fired. That is fine, but worth recognizing.
+
+Q5. Verdict
+PASS-WITH-NITS. Clarify the streak invariant and add the stale-streak/review-only and retry-backoff tests. No blocking change is evident.

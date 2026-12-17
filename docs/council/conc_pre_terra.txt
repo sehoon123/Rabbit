@@ -1,0 +1,62 @@
+## Diagnosis
+
+**The observed four-minute gap is primarily a scheduler problem:** low-yield cooldown blocked top-up, while evidence review could not fire with no dispatchable queued work. The timing closely matches the 240-second cooldown.
+
+Ranked causes:
+
+1. **R2 + R3 — confirmed mechanism for this gap.** The interaction suppresses refill precisely when the queue drains. Confirm that the negative facts advanced `evidence_rev` *after the snapshot reviewed by the preceding decide*.
+2. **R1 — likely throughput constraint, not yet proven dominant overall.** Decide latency rose substantially; a serial producer yielding 1–4 steps can fail to replenish the pool. Measure decide duration, committed yield, queue depth and idle execute slots together.
+3. **R7 — plausible cause of the earlier regression.** `proj_017` predates the phase changes. Cap, model, endpoint and thinking changes are confounded; compare controlled runs before attributing causality.
+4. **R4 — plausible genuine frontier constraint.** Measure distinct committed steps per decide and reasons for low yield; more decisions cannot manufacture independent work.
+5. **R5 — secondary.** Timeouts waste capacity and inflate measured concurrency, but occupied slots do not explain idle slots below the cap.
+6. **R6 — speculative.** Test prompt changes only after measuring yield and proposal quality.
+
+The logged `headroom=11` cannot mean eleven free execute slots under a cap of ten; verify its definition before using it as a capacity metric.
+
+## Recommended change
+
+**First, extend evidence review to the empty-dispatchable-queue case (F2).** This is narrower than unconditional urgency bypass: it responds to new evidence rather than repeatedly asking the model without new information.
+
+Conceptually, replace the existing evidence-review predicate with:
+
+```text
+review_due = evidence_rev > reviewed_rev
+
+evidence_review =
+    review_due AND (
+        (dispatchable AND since_last_completion >= 30s)
+        OR
+        (NOT dispatchable
+         AND project_is_active
+         AND existing_supply_gate_allows_refill
+         AND since_last_completion >= 60s
+         AND (last_success_created != 0 OR yield_cooldown_expired))
+    )
+```
+
+This is pseudocode based on the described logic; retain the actual existing supply and lifecycle gates. The new branch bypasses the **low-yield** cooldown after a positive yield, but not failure backoff or the single-in-flight-decide guard. After a zero-yield success, retain the existing low-yield cooldown for this branch. Existing breakthrough behavior remains unchanged.
+
+Important details:
+
+- Advance `reviewed_rev` to the revision **actually included in the successful decide’s input snapshot**, including for zero-yield decisions. Evidence arriving during a decide must remain unreviewed.
+- Confirm negative facts advance `evidence_rev`. Count newly committed, deduplicated steps as yield.
+- Do not advance the watermark on failure; preserve failure backoff. Keep startup baseline handling deliberate.
+
+For the reported episode, this could start a decide around 60 seconds after completion—or when qualifying new evidence arrives, whichever is later—instead of waiting approximately 240 seconds. It does not guarantee that the decide will produce useful work.
+
+## Other fixes
+
+- **F1/F3/F4:** Don’t apply initially. An unconditional empty-queue bypass or “any graph change” trigger risks renewed churn; treating every one-step yield as healthy weakens the safeguard too broadly.
+- **F5:** Keep the serial lane for now. Separately benchmark lower thinking/context size against latency, useful yield and quality. Consider parallel decides only if measurements show the lane remains saturated and is the limiting producer after the trigger fix.
+- **F6:** Don’t force full batches. If tested, ask for independent viable alternatives, not a quota.
+- **F7/F8/F9:** Don’t revert the cap or roll back phases wholesale. The specific trigger interaction is actionable, even though some low concurrency may be legitimate.
+
+**Pause Phase 3 deploy-2’s cap increase** until the trigger change is measured; raising the cap does not address idle slots below ten and could increase load. No evidence supports rolling cap ten back now.
+
+## Tests and monitoring
+
+1. Empty queue, new negative evidence, positive prior yield: fires after 60 seconds despite low-yield cooldown.
+2. No new evidence: no repeated decide; evidence arriving during a decide remains eligible afterward.
+3. Zero yield: respects cooldown; failure respects failure backoff; no concurrent decides.
+4. Existing queued-work review and breakthrough behavior remain unchanged; inactive projects and closed supply gates do not refill.
+5. Track trigger reason, watermark revisions, cooldown block reason, committed yield, decide latency, dispatchable queue depth and idle execute slots. Compare before/after on similar phases and projects, including useful work and duplicate rates—not concurrency alone.

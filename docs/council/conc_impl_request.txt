@@ -1,0 +1,71 @@
+# Council — PRE-IMPLEMENTATION review of the empty-queue refill fix (following your diagnosis round)
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). You just diagnosed the low-concurrency valleys: R2+R3 (empty-queue trigger dead zone) + R1 (decide latency); you converged on F2 (extend evidence_review beyond the `dispatchable` requirement) with optional cooldown refinements. This is the concrete pre-implementation review. Give verdict + corrections.
+
+## Current code (loop.py `_dispatch_single_project`, after dispatchable/snap built)
+
+```python
+drain = not active_open_steps                      # active_open_steps = open steps that are claimed OR failure_count < recovery_attempts
+top_up = (
+    len(dispatchable) < _decide_low_water(snap.project_limit)
+    and snap.proposal_headroom > 0
+)
+current_evidence_rev = evidence_rev_map.get(summary.id, 0)
+reviewed_rev = self._evidence_reviewed_rev.get(summary.id, 0)
+last_decide_end = self._last_decide_end.get(summary.id)
+evidence_floor_ok = last_decide_end is None or now - last_decide_end >= EVIDENCE_REVIEW_FLOOR_SECS (30.0)
+evidence_review = bool(dispatchable) and current_evidence_rev > reviewed_rev and evidence_floor_ok
+bypass_cooldown = breakthrough_pending or starving or evidence_review
+cooldown_until = self._decide_cooldown_until
+cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
+demand = drain or top_up or bypass_cooldown
+# waiting chain: backoff(failure retry) > in_flight > cooldown > no_worker > no_project_slot > dispatch
+```
+- evidence_rev bumps +1 per tick when new fact ids appear with kind != "execution_error" (includes negative_result/not_observed/inconclusive/observation/supported). At first sight of a project, baseline seen=all facts and rev=1 (startup conservatism, unreviewed until a decide success consumes it).
+- On decide dispatch, `snapshot_rev = current_evidence_rev` stored in `_pending_decide_rev`; on reap success, `_evidence_reviewed_rev[pid] = pending_rev` (even for zero-yield review). Failure/cancel: popped, not acknowledged.
+- `_record_decide_completion(pid, requested, stats)`: if requested <= 0 → return (streak & cooldown untouched). Else if created is int: healthy = created >= min(low_water 3, requested) → streak=0 else streak=min(streak+1,4); cooldown = now + min(900, 60*2**streak).
+- trigger `starving` = no_progress(900s since signature change, open_steps non-empty) && 600s since last starvation dispatch; `breakthrough_pending` = new supported fact/finding/capability sig.
+- verify: `proposal_headroom = max(0, project_limit + 4 − occupied − queued_ready)`; occupied = |running execute step ids ∪ claimed ids|; queued_ready = len(dispatchable).
+- Metrics context: decide median 107–208s (serial lane); recent yields created=1..4 vs requested 8–11; observed 242s empty-queue gap ≈ 240s low-yield cooldown with queue=0, occupied=3, headroom=11.
+
+## Proposed change (A) — evidence_review relaxed for the empty queue
+
+```python
+empty_queue_refill = (
+    not dispatchable
+    and snap.proposal_headroom > 0
+    and bool(active_open_steps)
+)
+evidence_review = (
+    current_evidence_rev > reviewed_rev
+    and evidence_floor_ok
+    and (bool(dispatchable) or empty_queue_refill)
+)
+```
+- existing queued-review branch (dispatchable non-empty) unchanged: no headroom requirement (review-only at headroom 0 preserved, can prune/reprioritize).
+- empty-queue branch requires headroom > 0 and active_open_steps non-empty (claimed steps or retry-eligible), i.e. the project has live work; evidence waiting cannot fire on an inactive/empty project. (drain trigger still handles truly no-open-steps cases, obeying cooldown.)
+- evidence_review still bypasses yield cooldown (via bypass_cooldown) but NOT failure backoff, single in-flight, worker availability; 30s floor unchanged.
+- No new state.
+
+## Optional change (B) — cooldown/streak behaviour (pick one or none)
+
+B-none: keep `_record_decide_completion` exactly as now (healthy iff created >= min(3, requested)). With (A), evidence_review bypasses cooldown anyway when fresh evidence arrives; top_up with NO new evidence stays cooldown-gated (maybe acceptable).
+B-glm: healthy iff `created >= 1`; escalate streak only on `created == 0` (created=1..2 in trickle phases is normal work, not pathology).
+B-dsk: do not increment the streak while `dispatchable == 0`; reset streak when an empty-queue refill yields >= 1.
+B-terra: empty-queue evidence_review branch requires 60s floor instead of 30s and does not bypass cooldown if the last completed decide created 0 steps AND cooldown is still active (i.e. `last_created == 0 → obey cooldown`).
+
+Also consider a small circuit breaker (glm): if the last decide produced 0 steps, evidence_review still fires only after cooldown expires (breakthrough may still bypass).
+
+## Other notes from last round
+- Phase 3 deploy-2 (cap 12) paused; keep cap 10 config. No changes to cap/max_steps.
+- R1 (decide latency 107–208s vs 16–69s pre-Dec-15) is separate; not addressed here.
+
+## Questions
+
+Q1. Review proposed (A): exact predicate correct? Edge cases: queue empty & active_open_steps empty (all stalled/unclaimed?) → falls to drain (obeys cooldown); headroom 0 & queue empty; startup baseline rev=1 unreviewed (will empty-queue branch fire at startup when backlog becomes dispatchable? expected yes); projects with only claimed steps still in startup. Any loop risk: with (A), empty queue + every new negative fact (evidence_rev bump) → evidence_review fires each time after floor if last decide is done. Is that acceptable vs the old condition_b? Any guard needed?
+Q2. Pick B-none / B-glm / B-dsk / B-terra (or a merge) — which to ship NOW with (A), and why? Remember the author's "simple, light shackles" taste and that evidence_review already bypasses cooldown.
+Q3. Is the circuit breaker (last created == 0 → obey cooldown) worth adding now? If yes exact form.
+Q4. Any test cases missing from: empty queue + claimed steps + new negative fact + cooldown active → decide fires at ≥30s; no dispatchable & no new fact → no decide; empty queue + headroom 0 → no fire; queued evidence review unchanged (headroom 0 still fires); success consumes rev (zero yield no refire); failure backoff not bypassed; single in-flight; startup baseline; allocated wait reason names unchanged?
+Q5. Anything else needed before implementation (telemetry? guard?)? Verdict: PASS / PASS-WITH-CHANGES (list) / FAIL.
+
+Answer in English, brief. Plain text only (no tool-call markup).

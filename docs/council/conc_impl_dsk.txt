@@ -1,0 +1,48 @@
+VERDICT: PASS-WITH-CHANGES.
+
+Q1. Predicate review:
+The (A) predicate is correct for the intended semantics. The queued branch correctly stays headroom-independent. empty_queue_refill is exactly empty queue + headroom + live work.
+
+Edge cases:
+- Empty queue and active_open_steps empty: evidence_review false, drain=true; cooldown still applies except existing breakthrough/starving bypass.
+- Empty queue and headroom 0: no evidence_review. If claimed steps occupy all slots, that is correct; do not review/refill without a project slot.
+- Startup baseline rev=1>reviewed=0: yes, it should fire once the floor allows and either dispatchable is nonempty or the empty-queue branch has live work. Claimed-only startup qualifies because claimed steps are in active_open_steps; headroom is positive unless claimed already reaches limit+4. Success consumes rev.
+- No loop under normal single in-flight + 30s floor + long decide latency, and facts arriving during an in-flight decide correctly stay unreviewed because only pending_rev is acknowledged.
+- However, zero-yield churn is a real risk: with (A), evidence_review bypasses cooldown even when the last review created 0 steps, and every new non-execution_error fact re-arms it. Slow decide latency limits cadence but does not self-limit; a zero-yield breaker is warranted. No fact-kind filter needed now.
+
+Q2. Ship B-glm now. healthy iff created >= 1, escalate streak only on created == 0. That matches the evidence: created=1..4 is trickle progress, not pathology, and the observed 242s gap is partly spurious escalation from created=1..2. It needs no new state and still gives 60s cooldown for healthy decides. B-none is an acceptable minimal fallback, but leaves avoidable 120/240s cooldown. Reject B-dsk for now: it requires queue-state timing at completion and is easy to get subtly wrong. Reject B-terra's 60s floor; 30s plus single in-flight/backoff is enough, and its zero-yield clause is better handled by the breaker.
+
+Q3. Yes, add a small circuit breaker, scoped to the new empty-queue branch so the existing queued-review-at-headroom-0 behavior stays unchanged. Keep breakthrough/starving bypasses, and treat None/first decide as not blocking.
+
+Track per project on successful decide reap:
+_last_decide_created[summary.id] = stats.created   # None until first completion; set even for 0
+
+Then:
+empty_queue_refill = not dispatchable and headroom > 0 and bool(active_open_steps)
+zero_yield_cb = (
+    self._last_decide_created.get(summary.id) == 0
+    and now < cooldown_until.get(summary.id, 0.0)
+)
+evidence_review = (
+    current_evidence_rev > reviewed_rev
+    and evidence_floor_ok
+    and (bool(dispatchable) or (empty_queue_refill and not zero_yield_cb))
+)
+
+When zero_yield_cb blocks an empty-queue review, top_up still provides demand (low_water > 0), so the waiting reason should be cooldown, not no-demand. Breakthrough can still bypass cooldown and dispatch. After cooldown expires, evidence_review can fire if rev is still unreviewed. Do not increment or change last_decide_created on failure/cancel.
+
+Q4. Add these missing tests:
+- Empty queue + active_open_steps empty (retry-exhausted/unclaimed) + new fact + cooldown active: no evidence bypass; drain obeys cooldown.
+- New fact but within 30s floor: no fire.
+- Fact arriving while decide is in-flight: success acknowledges only pending_rev; newer rev remains unreviewed and can refire after completion/floor.
+- Failure/cancel: pending_rev cleared, rev not acknowledged, failure backoff still wins.
+- execution_error fact: does not bump evidence_rev/trigger.
+- Breaker: last_created==0 + cooldown active + new fact on empty queue -> waits cooldown; after cooldown expiry fires if rev unreviewed; breakthrough still bypasses; first decide (None) not blocked.
+- Queued evidence review at headroom 0 still fires unchanged, including under cooldown when last_created is None or >0.
+- B-glm: created=1 resets streak/cooldown to 60s; created=0 increments streak; requested<=0 leaves streak/cooldown untouched.
+- Headroom boundary: occupied==limit+4 with empty queue -> no fire.
+- Per-project isolation of rev, pending, cooldown, last_created.
+- top_up with no new evidence remains cooldown-gated.
+- Confirm _last_decide_end is set at completion/reap, not dispatch; otherwise the 30s floor is meaningless for long decides.
+
+Q5. Before implementation: add lightweight telemetry for empty-queue evidence reviews, breaker holds, and decide outcomes (requested/created). Keep all wait reason names and precedence unchanged. No cap/max_steps changes. Core (A) is good; ship (A) + B-glm + scoped zero-yield breaker.

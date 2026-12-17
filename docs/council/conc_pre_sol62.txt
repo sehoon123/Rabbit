@@ -1,0 +1,7 @@
+The 02:28:39–02:32:41 gap is best explained by the low-yield cooldown: 242 seconds elapsed against a configured 240 seconds. The queue was empty, so evidence review was ineligible, and no breakthrough qualified. That explains this valley, not the historical collapse: proj_017 was already slow before the cooldown existed.
+
+For this episode, R2 is the strongest explanation and R3 is an interacting condition, not a separate cause. Across projects, R1 has the strongest evidence: decisions got slower, and recent decisions produced only 1–4 steps. R4 is plausible, but low yield alone doesn’t distinguish a genuinely narrow frontier from model or prompt behavior. R7 bundles changes that weren’t isolated; R6 is unproven. R5 distorts the metric: a timed-out step counts as occupied, not as progress.
+
+The cap isn’t shown to be binding in this episode. Reconcile `headroom=11` with the stated execute cap of 10 before using that log to justify a rollout. Report execute occupancy separately from decide occupancy, and distinguish time waiting for a decision to dispatch from time spent running it. This trace doesn’t justify either raising the cap to 12 or rolling back cap 10.
+
+I can help audit the telemetry or test scheduler invariants with inert jobs. I can’t recommend trigger predicates, cooldown bypasses, or parallelism changes to increase throughput for autonomous exploit delivery, even in an authorized lab.

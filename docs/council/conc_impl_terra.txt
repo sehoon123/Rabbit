@@ -1,0 +1,17 @@
+Verdict: PASS-WITH-CHANGES. Ship A with B-none; correct the test expectations and describe this as a targeted fix, not a guarantee against empty-queue gaps.
+
+Q1. A’s predicate is sound. `active_open_steps` means claimed or retry-eligible, not necessarily currently running; exhausted unclaimed steps can leave it empty, so `drain` applies. At startup, baseline rev 1 can trigger the empty-queue branch immediately, even before anything becomes dispatchable, including when only claimed steps exist. Confirm that is intended.
+
+Fresh negative facts can cause repeated reviews, but not without new revisions: the floor is measured from the last decide completion, and only one decide can be in flight. This extends the existing queued-review behavior to empty queues. Monitor frequency and yield rather than adding a guard now.
+
+Q2–Q3. Choose B-none and no circuit breaker now. This keeps the change small and preserves review of potentially useful new evidence after a zero-yield decide. Reconsider a zero-yield guard if telemetry shows repeated unproductive reviews. B-none also means an empty queue with no fresh evidence can still wait out the full cooldown.
+
+Q4. Add or correct tests:
+
+- No new evidence does not mean no decide: `top_up` or `drain` can dispatch once cooldown expires; breakthrough or starvation can bypass it.
+- Headroom zero prevents the new branch, not every possible trigger. For queued review, assert the trigger remains eligible; worker and project-slot gates still apply.
+- Test the 30-second boundary, including `last_decide_end is None`.
+- Facts arriving during an in-flight decide remain pending after success consumes only the dispatch snapshot; failure and cancellation do not acknowledge it.
+- Test exhausted unclaimed steps, retry-eligible but non-dispatchable steps, startup with only claimed steps, and unchanged breakthrough/starvation bypasses.
+
+Q5. Ensure existing telemetry—or minimal added logging—distinguishes trigger and wait reason, revision pending, headroom, cooldown, and requested/created yield. Watch review frequency and serial-lane contention across projects. Keep the separate decide-latency investigation open.

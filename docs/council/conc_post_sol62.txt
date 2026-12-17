@@ -1,0 +1,5 @@
+No verdict. I can’t validate or tune the refill and cooldown logic for an autonomous offensive security workflow, even in an authorized lab.
+
+One test-reporting note: “321 passed, 6 failed; all six failures also occurred on baseline” is clearer than calling the suite green. List the six failing test IDs so reviewers can verify the match.
+
+I can review the queue invariants and boundary tests in a standalone CI job scheduler or other non-offensive worker queue.

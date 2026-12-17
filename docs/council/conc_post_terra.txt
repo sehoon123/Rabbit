@@ -1,0 +1,19 @@
+Verdict: PASS-WITH-NITS, based on the supplied diff only. I cannot inspect the surrounding definitions or independently verify the test results.
+
+Q1. The stale streak after a zero-request review is acceptable if the policy is “last measured decide yielded zero.” It can defer empty-queue evidence review only while that cooldown remains active. It is not necessarily the outcome of the last completed decide: zero-request, failed, cancelled, or unmeasured decisions may intervene. The equivalence also assumes valid nonnegative creation counts and no other streak writers.
+
+The healthy-threshold change applies to all measured decides, not just refills. Repeated one-step yields now get the shorter cooldown; that is consistent with the stated design.
+
+Q2. The breaker gates only empty-queue evidence review. Breakthrough or starving can still bypass cooldown, as can the unchanged queued-review branch. That should be explicit as an intended limitation.
+
+I cannot verify how dispatchable or active_open_steps treat retries in backoff, or how drain projects and startup revisions are initialized, from this diff. In particular, there is no drain guard in the new predicate. Also, last_decide_end=None makes the evidence floor immediately pass; startup safety depends on revision initialization.
+
+Q3. The change is minimal; no additional state is needed. I would clarify the comment to say “last measured zero-yield” and that other bypasses remain effective.
+
+Q4. Add focused coverage for:
+- Exactly 30 seconds and exactly cooldown expiry, with last_decide_end explicitly set.
+- A zero-request review after a zero-yield result, followed by an empty-queue review.
+- Retry backoff and drain behavior, plus execution_error evidence.
+- Failure/cancellation and evidence arriving during an in-flight decide, ensuring revisions are not lost.
+
+Cross-project isolation is useful additional coverage. The supplied tests do not establish all those boundaries, and I cannot independently confirm the reported baseline failures.

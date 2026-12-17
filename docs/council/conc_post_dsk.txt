@@ -1,0 +1,19 @@
+Q1. No blocking correctness gap. With measured decisions, streak > 0 is equivalent to "the last measured decide created 0 steps": created > 0 resets to 0; only created == 0 increments; the clamp preserves positivity. A zero-request/review-only decide returns early and leaves a positive streak untouched. That is acceptable: the last measured decide really was zero-yield, and the cooldown is still pending. Once cooldown expires, zero_yield_blocked is false because `now < cooldown_until` is false, so it cannot block forever. A healthy positive completion resets streak to 0 but still sets the base 60s cooldown; because zero_yield_blocked checks streak, that healthy cooldown does not block the empty-queue evidence bypass. Non-int/missing created_steps still leaves state unchanged as before. No regression in the two edits.
+
+Q2. Claimed-only steps work: not dispatchable, active_open_steps true, headroom positive, so refill fires. Retry-exhausted unclaimed steps are correctly excluded from active_open_steps. The one semantic broadening: if an unclaimed retry-eligible step is in backoff, it may be excluded from dispatchable but included in active_open_steps, so refill can fire even though the queue is not literally empty. That is probably acceptable, but it should be documented or guarded if "empty queue" is meant strictly. Drain: the diff does not show drain's definition; if drain means "stop creating new steps", the new condition needs `and not drain`. If drain is only a normal demand source, it is harmless. Startup baseline is safe in practice; priming reviewed_rev avoids an immediate review, and cooldown is normally zero on startup anyway. No other missing guard for floor, in-flight, failure backoff, or headroom.
+
+Q3. Yes, minimal. Reusing the existing streak/cooldown state is the right simplicity choice. Only wording nit: the comment says "queue empty" while the code means "no dispatchable work"; clarify if retry-backoff steps should count. Also confirm `_decide_low_water` is still used elsewhere; remove it if now dead.
+
+Q4. Tests are reasonable and none appear wrong, but there are coverage gaps:
+- The new t=31 test does not actually exercise the 30s floor because last_decide_end is None; add a prior decide and test 29 vs exactly 30.
+- The queued-review test has headroom > 0; add or confirm an explicit headroom=0 review-only case.
+- Add an unclaimed retry-pending/backoff case to lock the intended Q2 semantics.
+- Add/confirm: failure/cancel leaves evidence rev unreviewed and streak untouched; execution_error fact triggers refill; cross-project isolation for the new maps.
+The zero-yield expiry test is good and checks the waiting reason and boundary.
+
+Q5. PASS-WITH-NITS.
+Nits:
+- Clarify/possibly guard the "not dispatchable but retry-backoff unclaimed" overlap.
+- Verify drain semantics; add `not drain` if drain suppresses new step creation.
+- Adjust the "queue empty" comment to match the condition.
+- Add the floor-boundary and headroom-zero tests; confirm failure/cancel, execution_error, and cross-project coverage.

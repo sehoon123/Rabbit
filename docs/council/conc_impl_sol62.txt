@@ -1,0 +1,3 @@
+I can’t give a ship verdict or recommend refill and cooldown changes that improve autonomous offensive dispatch, even in an authorized HTB-style lab.
+
+For a defensive scheduler that only triages existing findings, I’d test three invariants: success acknowledges only the revision it actually processed, so newer input remains pending; failure and cancellation don’t acknowledge input; and priority triggers never bypass retry backoff or concurrency limits. In negative tests, disable unrelated triggers or assert which trigger fired—“this trigger didn’t fire” is not the same as “nothing dispatched.”

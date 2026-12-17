@@ -1,0 +1,66 @@
+# Council — why execute concurrency collapsed (formerly ~8 sustained, now 2–3 valleys). Diagnose & fix.
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). The author noticed the currently active Web Security Academy project (proj_021) often runs only ~3 tasks at a time (2 executes + 1 decide), while earlier WSA projects had ~8 concurrent executes almost always. How do we fix this?
+
+## Measured data (from the DB; all WSA = *.web-security-academy.net projects)
+
+| project | era | dur | steps | steps/min | avg concur | %time≥8 | %time≤3 | decides | decide median / p90 |
+|---|---|---|---|---|---|---|---|---|---|
+| proj_010 | Dec 14 (cap 12, pre-v2 prompts) | 29m | 56 | 1.94 | 6.9 | 39% | 6% | 30 | 28s / 89s |
+| proj_011 | Dec 14 | 28m | 45 | 1.60 | 8.6 | 78% | 5% | 25 | 16s / 100s |
+| proj_012 | Dec 14 | 28m | 29 | 1.05 | 8.3 | 76% | 12% | 17 | 41s / 145s |
+| proj_013 | Dec 14 | 41m | 51 | 1.23 | 6.7 | 44% | 11% | 24 | 69s / 136s |
+| proj_014 | Dec 14 | 26m | 22 | 0.85 | 5.7 | 41% | 53% | 10 | 31s / 88s |
+| proj_017 | Dec 15 (post commit 9a9fd25) | 42m | 26 | 0.61 | 2.6 | 0% | 72% | 11 | 140s / 293s |
+| proj_018 | Dec 15 (post 9a9fd25) | 26m | 27 | 1.05 | 5.3 | 6% | 7% | 17 | 54s / 157s |
+| proj_020 | Dec 16–17 (v2 + phases) | 484m | 229 | 0.47 | 4.5 | 6% | 31% | 118 | 208s / 390s |
+| proj_021 | Dec 17 (current; until 02:33Z) | 43m | 41 | 0.95 | 4.5 | 9% | 36% | 20 | 107s / 281s |
+
+proj_015/016 (HTB box, cap 12 era) also had avg 7.4 / 8.7 (≥8: 49%/72%). So the drop happened after the Dec-15 changes (cap 12→8, PI_DECIDE_THINKING_LEVEL xhigh→high, model/endpoint change) and/or later phases.
+
+## What changed between the high-concurrency era (Dec 14) and now
+
+Dec 14 era (proj_008–014): `max_project_workers: 12`; 12 workers each `[decide, execute]` (shared pool); prompts = old default `decide.md` (essentially current default/: capacity bullet said "(up to idle capacity / {max_steps})"); PI_THINKING_LEVEL xhigh (decide inherited xhigh); model/endpoint pre-change.
+Dec 15 commit 9a9fd25: `max_project_workers 12→8`; `PI_DECIDE_THINKING_LEVEL: high` (was xhigh inherited); `PI_MODEL_MAX_TOKENS: 65536`; dispatch.local.yaml pointed at rits/deepseek-ai/DeepSeek-V4.1-Flash-1017 via api.servicesessentials.ibm.com.
+Dec 16–17: v2 prompts (boundary/standard-focused), Phase 0a supply gate, 0a2 single-source snapshot, Phase 1 dedicated decide lane (`decide-1`, 12 execute-only workers, max_workers 13; project cap is execute-only quota), Phase 2 V1 level-triggered refill + post-completion cooldown (healthy 60s; low-yield streak 120/240/480/900s; healthy iff created >= min(low_water 3, requested)) + commit dedup + dispatch revalidation, Phase 2.5 evidence-review trigger (fires if `dispatchable queued step exists` && `evidence_rev > reviewed_rev` && ≥30s since last decide completion; bypasses yield cooldown; not failure backoff), Phase 3 deploy 1 (cap 8→10, max_steps 8→16, decide telemetry). Startup conservatism marks baseline rev 1 unreviewed.
+
+## What we observed in proj_021 right now (the "3 running" episode)
+
+- Timeline 02:23–02:37Z: decide completed at 02:23:21 (created 3), 02:25:49 (created 1), 02:28:39 (created 1), 02:37:24 (created 4). Dispatched at 02:23:21 (breakthrough), 02:25:49 (top_up,breakthrough), **02:32:41 (top_up — 4m02s after previous completion, trigger only top_up)**, 02:37:24 (breakthrough).
+- At 02:32:41 log: `trigger=top_up requested=11 headroom=11 occupied=3 queued_dispatchable=0 max_steps=16`. That is: cap 10, 11 free headroom, only 3 tasks alive (2 executes + 1 decide), and NO queued steps.
+- Between 02:28:39 and 02:32:41 (4m gap) queue=0, no decide running, concurrency dropped to 2 executes. Why didn't a decide fire earlier? During that window new facts arrived but were mostly **negative_result/not_observed** (f024 f025 f026 f029 f030 f031 etc. — not supported, not findings, so no breakthrough). Evidence-review requires `bool(dispatchable)` (a queued unclaimed step exists) → with queue=0 it cannot fire. Top-up (queue 0 < low_water 3, headroom 11 > 0) was blocked by the **low-yield post-completion cooldown** (streak from created=1: 120→240s...). Effective cooldown from 02:28:39 to 02:32:41 ≈ 242s ≈ 240s (streak 2) — matches.
+- Two long-running steps: s030 ran 20 min to timeout (02:16→02:36?), s009 hit 1200s timeout at 02:32:11 after a retry. Steps regularly hit the 20-min execute timeout in this exploit-delivery phase.
+- Recent decide yields: created 2,2,3,3,1,1,4 while requested 8–11. Earlier in the same project (pre-restart 01:49–02:08) yields were larger and decide median was 45s.
+- After 02:37:24 (created 4) + immediate breakthrough dispatch, concurrency recovered somewhat.
+- Note pre-Phase-2 trigger was `condition_b = not dispatchable and last_decided != signature` → ANY graph change (including negative facts) with an empty queue fired a decide immediately, no cooldown. Also evidence-review didn't exist.
+- Historical note: proj_017 (cap 8, decide thinking high, old prompt) also showed avg 2.6 / ≤3 72% — so the problem predates v2 phase work too.
+
+## Candidate roots (rank / weigh)
+
+R1. Decide latency exploded (median 16–69s → 107–208s; proj_021 p90 281s) on a single serial decide lane → step production = yield (1–4) / decide cadence (~2–3 min) → pool drains.
+R2. Low-yield cooldown (created < min(low_water 3, requested)) with created=1–2 → streak → 120–900s cooldown. When queue hits 0 (dispatchable=0), breakthrough prerequisites (supported fact/finding/capability) often absent (negative results only), evidence-review requires dispatchable>0 → NO trigger can fire until cooldown ends → 2–4+ min dead gaps. (Old condition_b fired immediately on any graph change with empty queue, no cooldown.)
+R3. Evidence-review requires `dispatchable` (queued step) so it cannot fire when the queue is EMPTY — exactly when refill is most urgent.
+R4. Step frontier genuinely narrow (many negative results, exploit-delivery loop) → yield 1–3; max_steps 16 / cap 10 unused (headroom 11, occupied 3).
+R5. Long-running steps: 20-min timeouts tie up slots (s030/s009); avg concurrency computed with 20-min stragglers.
+R6. Targeted tweaks to prompts (v2) may encourage fewer proposals ("ceiling not a quota", "propose only distinct non-overlapping Steps (up to the smaller of proposal headroom and max_steps)") — unknown effect.
+R7. Earlier config differences: cap 12 vs 8/10, shared 12 workers vs 12 exec + 1 decide, decide thinking xhigh→high, model/endpoint change.
+
+## Questions
+
+Q1. Rank R1–R7 as causes given the data. Which is the dominant, which are noise? What measurements would confirm/refute?
+Q2. Evaluate fixes (keep the author's philosophy: simple, light shackles, max agent autonomy; no new subsystems):
+  F1. Empty-queue urgency bypass: when `dispatchable == 0` (queue empty) and there are active claimed/open steps, allow `top_up` to bypass the low-yield cooldown (e.g. treat like breakthrough; maybe with its own small floor ~30–60s).
+  F2. Allow evidence_review when `dispatchable == 0` too (require only that unreviewed evidence exists and there are active open/claimed steps or headroom>0) — lets a new fact (incl. negative) refill an empty queue; with the 30s floor.
+  F3. Relax low-yield cooldown: e.g. only escalate cooldown when queue is NOT empty (dispatchable>0) or subtract queue-empty time; or change healthy threshold created >= 1? / count only when stale work exists.
+  F4. Restore a variant of the old `condition_b`: empty queue + graph changed since last decide → immediate decide (no cooldown), supply-gated by headroom.
+  F5. Decide latency: allow more decide parallelism (2 decide workers or 2 in-flight decides per project) — note earlier council rejected concurrent decides per project (merge/dup churn). Or lower decide thinking level / reduce context (prompt/context trimming) to speed decisions.
+  F6. Prompt: push the model to propose a fuller batch (up to headroom/max_steps) instead of 1–3.
+  F7. Revert cap/max_steps? (not binding here)
+  F8. Roll back something specific from the recent phases that caused the regression (if so, which).
+  F9. Do nothing — this is a hard exploit-delivery phase; earlier projects also had low avg in such phases (proj_014 5.7, proj_017 2.6).
+Q3. If applying a trigger change (F1/F2/F4), give the exact minimal predicate modification to `needs_decide` / evidence_review logic, and how to prevent a new loop (the old condition_b churn was why cooldown was added). What cooldown/floor should apply for the empty-queue case?
+Q4. Is the single serial decide lane + long decide latency a structural limit we should fix separately (F5) or accept?
+Q5. Also: should we pause/discard Phase 3 deploy-2 (cap 12) until concurrency recovers? Any rollback of cap 10?
+Q6. Recommended concrete change set (ranked) + expected effect + tests.
+
+Answer in English, brief and decisive. No tool-call markup; plain text answer only.

@@ -1,0 +1,47 @@
+Verdict: PASS-WITH-CHANGES to test expectations/coverage only. Ship (A) + B-none. No additional production guard now.
+
+Q1. Predicate
+
+(A) correctly closes the targeted dead zone without changing queued evidence reviews.
+
+- Empty queue, claimed/retry-eligible work, positive headroom: fresh evidence can bypass yield cooldown.
+- No active_open_steps: this branch is disabled; drain applies, including when open steps exist but all are unclaimed and retry-exhausted.
+- Empty queue, zero headroom: this branch is disabled.
+- Startup rev=1 can trigger without a post-startup fact. With only claimed steps, the new branch qualifies; once work is dispatchable, the existing branch qualifies. Other gates still apply.
+
+Repeated negative evidence can cause repeated reviews, but this is not a self-sustaining loop: successful review acknowledges its snapshot, another review requires newer evidence, and the single-flight gate plus post-completion floor limits frequency. The old queued branch already permits this behavior. Accept it initially; negative findings are legitimate planning inputs.
+
+Q2. Cooldown policy
+
+Choose B-none now. Isolate the trigger fix from yield-policy changes. Fresh evidence already bypasses cooldown, while speculative top-ups without fresh evidence retain existing throttling.
+
+B-glm is a separate, plausible tuning experiment. B-dsk introduces ambiguity about when queue emptiness is sampled. B-terra partially reinstates the dead zone.
+
+Q3. Zero-yield circuit breaker
+
+Do not add it now. Zero proposals does not establish that subsequently arriving evidence is unhelpful. Making that evidence obey the existing cooldown can recreate the observed stall.
+
+First measure consecutive zero-yield, evidence-triggered reviews and their cost. Add a breaker only if that pattern proves problematic.
+
+Q4. Test corrections and additions
+
+Scope “no decide” expectations carefully:
+- No new fact means no evidence-review trigger, not necessarily no decide: top_up/drain can dispatch after cooldown, and other bypasses may apply.
+- Zero headroom disables the new branch, not every possible trigger.
+- Success consumes the captured revision, not necessarily the latest revision.
+
+Add:
+- New evidence arriving during an in-flight decide remains unreviewed after that decide succeeds.
+- Same revision does not retrigger evidence review after zero-yield success.
+- Floor boundary: just below 30s versus exactly 30s; no previous completion.
+- Empty active_open_steps with retry-exhausted open steps falls through to cooldown-gated drain.
+- Failure and cancellation leave evidence unacknowledged.
+- Execution-error-only additions do not create fresh evidence.
+- Queued, headroom-zero review with requested=0 acknowledges evidence on success while preserving streak/cooldown.
+- Worker/project-slot gates and their existing wait reasons remain intact.
+
+Q5. Before implementation
+
+Reuse existing logging, if available, to expose trigger, queue/active counts, headroom, current/reviewed/snapshot revisions, and cooldown bypass. Correlate with requested/created counts and decide duration; no new scheduler state is needed.
+
+Keep cap 10 and max_steps unchanged. This fixes cooldown eligibility, not the separate decide-latency problem.
