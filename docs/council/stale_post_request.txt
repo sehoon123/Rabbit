@@ -1,0 +1,37 @@
+# Phase 2.5 POST-IMPLEMENTATION council — evidence-review trigger (O1)
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). This follows your pre-council on stale prefetched backlog steps (O1 shipped, O2/O3 rejected, O4 = keep BUFFER=4 for Phase 3 initial rollout). The author implemented O1. Review the attached diff and give a verdict: PASS / PASS-WITH-NITS (list) / FAIL (blocking only).
+
+## Implementation summary
+
+1. **Evidence revision (loop.py `_dispatch_single_project`, after get_project)**:
+   - `_seen_fact_ids[pid]`: first tick for a project initializes baseline = current fact ids (no rev bump). Later ticks: if any new fact id appears whose `kind != "execution_error"`, `_evidence_rev[pid] += 1` (monotonic; one bump per tick regardless of count; seen ids always updated so duplicate/noise facts never re-bump; execution_error facts are added to seen but do NOT bump).
+2. **Reviewed watermark**: `_evidence_reviewed_rev[pid]` = evidence revision captured at the snapshot of the last successful decide. Captured at dispatch: `snapshot_rev = current_evidence_rev` stored in `_pending_decide_rev[pid]`; on `_reap` success → `_evidence_reviewed_rev[pid] = pending_rev`; on failure/cancel/reject NOT updated (pending popped, evidence stays unreviewed; existing `_decide_retry_at` failure backoff applies).
+3. **Trigger**:
+   ```python
+   evidence_floor_ok = last_decide_end is None or now - last_decide_end >= EVIDENCE_REVIEW_FLOOR_SECS (30.0)
+   evidence_review = bool(dispatchable) and current_evidence_rev > reviewed_rev and evidence_floor_ok
+   bypass_cooldown = breakthrough_pending or starving or evidence_review   # bypasses yield cooldown like breakthrough/starvation
+   demand = drain or top_up or bypass_cooldown
+   ```
+   - `_last_decide_end[pid]` set in `_reap` for every decide result (monotonic completion time).
+   - No proposal_headroom requirement (fires at headroom 0 → decide sees proposal headroom: 0 → prompt says propose up to smaller of headroom and max_steps = 0 → only step_updates/goal ops).
+   - One-in-flight guard and failure backoff and existing worker/project admission still apply via the existing waiting chain (backoff > in_flight > cooldown > no_worker > no_project_slot). evidence_review bypasses the cooldown reason because it is inside bypass_cooldown.
+   - Trigger requires at least one dispatchable (unclaimed, non-stalled, not retry-backoff, active-goal) queued step.
+4. **Prompt (v2/decide.md)** pruning bullet appended: "Queued Steps planned before newer evidence may rest on outdated assumptions: keep still-valid ones, prune or reprioritize those the new evidence makes obsolete."
+5. **State cleanup**: new dicts in `__init__` and `_clear_project_state`: `_seen_fact_ids`, `_evidence_rev`, `_evidence_reviewed_rev`, `_pending_decide_rev`, `_last_decide_end`.
+6. **Tests (tests/test_scheduler_liveness.py)**: 7 new tests — evidence review triggers at full queue (queue at LOW_WATER, 30s after baseline); floor + success consumption (+ reviewed_rev==1; same evidence no re-fire; early evidence at 9s blocked; fires at 32s); execution_error does not trigger; evidence arriving during decide stays pending (snapshot rev consumed only; fires after floor); requires a dispatchable queued step (all claimed → no trigger); fires at zero proposal headroom (occupied 4 + queue 1 = limit 1 + buffer 4); failed evidence review does not consume review (retries after backoff+floor). Full suite: 314 passed, 6 failed = same 6 pre-existing environmental failures (baseline).
+7. **Phase 3 guardrail recorded**: raise cap 8→12 with BUFFER still 4; move BUFFER to 5 only after telemetry shows evidence-review prunes effectively.
+
+## Questions
+
+Q1. Correctness of the revision/watermark/floor logic as implemented (see diff). Any loop or missed-review path? E.g.:
+   - baseline on first tick means evidence in existence before scheduler start is never reviewed (restart behavior) — acceptable/conservative?
+   - `evidence_floor_ok` uses `last_decide_end` (any decide) vs evidence-review-specific; a top-up decide completing just before → floor waits 30s then evidence review fires — OK?
+   - evidence-review triggers at headroom 0: decide will see "proposal headroom: 0" and propose 0 → `_record_decide_completion` with requested=min(0, max)=0 → streak NOT touched (zero-request unmeasured), cooldown re-anchored with current streak. Confirm no interference.
+Q2. Should a review-only decide (requested=0) still count toward `_last_decide_end` floor (yes, it does via reap)? Any issue if evidence keeps arriving every few seconds: max 1 review per (30s floor + decide duration)? Acceptable?
+Q3. Failure path: on failed decide, pending_rev popped and not acknowledged; `_decide_retry_at` backoff (3*2^count up to 60s) plus floor (last_decide_end set even on failure). Confirm retry semantics fine.
+Q4. Tests adequate? Missing boundary worth adding (e.g. bootstrap after restart, evidence while throttled, two projects)?
+Q5. Verdict: PASS / PASS-WITH-NITS / FAIL.
+
+DIFF is attached (source + tests).

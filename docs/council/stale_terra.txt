@@ -1,0 +1,80 @@
+## Recommendation
+
+**Ship a debounced, non-blocking evidence-review trigger before raising the cap.** Keep dispatch running; do not globally hold buffered steps for a decide. Instrument the result and canary Phase 3 rather than assuming this eliminates stale dispatches.
+
+This is a real efficiency gap, but not automatically a severe one: buffered steps may still be useful, and breakthrough already covers some high-value changes. The current design does **not** guarantee a timely review: at queue depth 4, top-up does not trigger until depth 2, and its cooldown may delay it further. Several buffered steps can be claimed before a decide finishes.
+
+## Q1–Q2. Options
+
+| Option | Decision | Reason |
+|---|---|---|
+| **O1: New-evidence replan** | **MODIFY / ship** | Trigger a batched, rate-limited review of buffered work on execution evidence, including non-breakthrough facts; do not block dispatch. |
+| **O2: Hold dispatch** | **REJECT as default** | It trades possible wasted work for certain latency and risks idle slots or deadlock when decide is slow or unavailable. |
+| **O3: Queue TTL** | **REJECT as freshness mechanism** | Age does not establish obsolescence; fresh steps can be stale and old steps can remain useful. |
+| **O4: Smaller buffer** | **MODIFY / fallback** | Useful if measurement shows substantial waste, but reduces latency tolerance and interacts with the existing cooldown; don’t change it blindly. |
+| **O5: Do nothing** | **REJECT before Phase 3** | Existing triggers can miss or delay review of precisely the observation-driven case described. |
+
+O1 improves the chance of pruning the remaining buffer, **not a freshness guarantee**. If hard prevention of stale dispatch is required, it needs an explicit dispatch gate and its associated latency cost.
+
+## Q3. Concrete O1 design
+
+### Evidence and trigger
+
+Maintain a persistent, monotonically increasing **execution-evidence revision per project**. Advance it atomically when a completion commits genuinely new test-result fact IDs, including supported, observation, negative, inconclusive, and execution-error facts. A completion inserting several facts may advance it once. Duplicate ingestion must not advance it.
+
+Exclude facts produced by the decide itself from this new trigger, to prevent self-triggering. Keep the existing breakthrough trigger for supported facts, findings, and capabilities. If facts can be materially edited or promoted in place, emit an evidence revision for that change too; ID-set difference alone would miss it.
+
+Associate each queued step with the evidence revision against which it was **planned or last reviewed**. Request a review when:
+
+```text
+exists unclaimed, dispatchable queued step
+  where step.reviewed_evidence_revision < project.execution_evidence_revision
+```
+
+Do **not** use `step.created_at < newest_fact.created_at`: timestamps are a poor proxy for what the planner actually saw, especially across concurrent writes and clock ties.
+
+This review must be eligible even when `proposal_headroom == 0`: it can abandon or reprioritize existing work without proposing new work. Continue enforcing normal capacity limits for any proposals.
+
+### Snapshot and consumption
+
+- Capture revision `S` consistently with the graph snapshot supplied to **any** decide, not only an O1 decide.
+- On successful result application, mark as reviewed through `S` the still-unclaimed queued steps that were actually included in that snapshot and reviewed by the decide. New steps proposed by it get revision `S`.
+- Do not mark steps inserted concurrently or absent from the snapshot as reviewed. Evidence committed after `S` remains pending.
+- A successful no-op review still advances those steps’ review revisions. Thus unchanged evidence cannot cause a repeat loop.
+- On failure, do not advance review revisions; retry with bounded backoff. Recheck claim/status atomically before applying an abandonment: a step claimed while decide was running must not be abandoned as queued work.
+
+The prompt should explicitly require reviewing the buffered steps in the snapshot. “Reviewed” means the model was asked to consider them, not that semantic correctness is guaranteed.
+
+### Batching and cost
+
+Give this trigger its own budget rather than the 60–900 second low-yield cooldown:
+
+- Debounce for **5 seconds from the first pending event**, without extending the deadline for each subsequent event.
+- At most **one O1 attempt per project per 30 seconds**, with one decide in flight per project. Coalesce pending evidence while one runs.
+- Existing breakthrough and starvation behavior remains independent; a decide they launch can satisfy the pending review if its snapshot includes it.
+- On failure, use increasing retry backoff; keep dispatch enabled.
+- A review-only no-op should not count as a low-yield proposal attempt or artificially worsen proposal cooldown.
+
+Those timings are initial tuning values, not universal constants. Instrument calls and adjust. The O1-specific limit bounds its steady-state contribution to roughly two attempts per project per minute; other triggers can still add calls.
+
+## Q4. If a hold is later needed
+
+I would not ship one now. If measured waste justifies an experiment, hold **only unclaimed steps older than the pending evidence**, for a strict, short deadline, and only when a suitable review can start immediately. Release them on timeout, failure, unavailable worker, backoff, or a decide whose snapshot is too old. Never hold claimed/running work. Measure slot idle time against avoided waste.
+
+That is a bounded optimization, not a correctness guarantee. A hard guarantee instead requires accepting indefinite delay or defining an explicit fail-open policy.
+
+## Q5. Prompt and Phase 3
+
+Add to v2:
+
+> Review each buffered, unclaimed queued step against the current evidence. Abandon or reprioritize steps you can justify as obsolete; retain plausible independent work. Do not abandon claimed or running steps merely because new evidence arrived.
+
+Increasing to 12 executing and buffer 5 raises both the number of possible stale dispatches and evidence arrival rate, so batching and metrics matter more. **Keep 8/4 until O1 and instrumentation are deployed**, then canary 12/5. O1 alone is not proof that the exact race is solved: dispatcher claims may beat the review.
+
+## Q6. Minimal change set, ranked
+
+1. **Scheduler and dispatcher safety:** add the non-blocking, debounced review trigger; allow review at zero proposal headroom; atomically protect claimed/running steps when applying updates.
+2. **Persistent bookkeeping:** project evidence revision and per-step planned/reviewed revision; capture the revision with the decide snapshot. Bootstrap existing queued steps conservatively so they receive one review, rather than replaying historical facts individually.
+3. **Prompt:** explicitly review buffered work, as above.
+4. **Tests:** non-breakthrough evidence triggers at queue depth 4 and zero headroom; burst coalescing; no-op does not loop; evidence arriving during decide remains pending; duplicate facts and decide-produced facts do not self-trigger; failure retries without blocking dispatch; concurrent claim is not abandoned; proposals still respect capacity.
+5. **Metrics and rollout:** track review calls, buffered steps pruned, steps claimed before review, execute-slot utilization, and decide latency/failures. Compare a Phase 3 canary with the 8/4 baseline before broad rollout.

@@ -1,0 +1,44 @@
+Reviewed the diff against the current source (`loop.py`, `decide.md`, test file) and traced the trigger through the full waiting chain, `_reap`, `_record_decide_completion`, and `_clear_project_state`. Answers to Q1–Q4, then the verdict.
+
+## Q1 — Revision / watermark / floor logic
+
+**Correct as implemented.** Verified properties:
+
+- Rev bump: monotonic, one per tick, `seen_facts.update()` always runs (dup/noise facts never re-bump), `execution_error` facts enter seen without bumping. ✓
+- Watermark: `snapshot_rev` captured at dispatch; committed only on success; failure/cancel pops without commit. Importantly, **every** successful decide (top-up/drain/starvation too) commits its snapshot — correct, since that decide did see the evidence in its graph. Evidence arriving during flight bumps rev after the snapshot and stays pending (test covers this). ✓
+- No permanent missed-review path: if no dispatchable step exists, evidence waits; when running steps conclude they either empty the queue (→ `drain` fires a decide that sees everything) or produce new facts (rev stays ahead of watermark). Abandoned/stalled-only → `drain`. ✓
+
+**Q1a (baseline on first tick):** Acceptable and the right call. Restart baselines pre-existing evidence — including evidence that arrived while down and evidence pending review at kill time. Worst case is a delayed/missed review, never a wrong one, and liveness is preserved via drain/top-up. The alternative (bump at baseline) fires a review storm for every project on every restart. Conservative is correct; worth one line in telemetry docs as known behavior.
+
+**Q1b (floor keyed to any decide end):** Not just tolerable — actually correct. A top-up decide that just completed consumed the watermark up to its snapshot; an immediate evidence-review fire for the same evidence would be redundant. The floor only delays, never misses.
+
+**Q1c (headroom-0 review):** Confirmed no interference. `requested = min(0, max_steps) = 0` → `_record_decide_completion`'s `requested > 0` guard → streak untouched (zero-request unmeasured), cooldown re-anchored with current streak. The re-anchored cooldown doesn't block subsequent evidence reviews (they bypass), only top-ups — pre-existing interplay identical to breakthrough decides. Note: an LLM ignoring "headroom: 0" and proposing steps anyway is unclamped, but that exposure predates this change (breakthrough/starvation already dispatched at headroom 0); not new.
+
+## Q2 — Review-only decides and the floor
+
+Yes — `_last_decide_end[pid]` is set unconditionally in `_reap` before the result branch, so review-only decides count. Steady state under continuous evidence: one review per max(30s floor, decide duration, backoff). 30s is a sane cap for a pruning pass; the watermark guarantees no evidence is silently dropped while throttled. Acceptable.
+
+## Q3 — Failure path
+
+Correct. `pending_rev` popped, not committed; backoff `3·2^count` (6s first failure, cap 60s) **plus** floor (set on failure too — good, prevents hammering a failing worker). Cancel: pending dropped, no commit, no backoff — right for an externally caused cancel. Retry test exercises max(backoff, floor) at t+40. ✓
+
+## Q4 — Tests
+
+Core paths well covered (trigger, floor, consumption, mid-flight arrival, execution_error exclusion, dispatchable requirement, headroom 0, failure retry). Non-blocking gaps:
+
+1. **Cooldown bypass is never actually exercised.** In the trigger tests `_decide_cooldown_until` is empty, so `cooldown_ok` would pass regardless — the tests prove demand, not the bypass. Add a variant with `_decide_cooldown_until["project-1"] = now + 10_000` asserting dispatch still fires. That's the actual behavioral delta of this change.
+2. Restart/bootstrap: new loop (or cleared rev dicts) with pre-existing facts → no fire — documents the conservative baseline.
+3. Cancelled decide → evidence stays unreviewed (mirror of the failure test).
+4. Two-project independence (cheap, trivial).
+
+## Nits (all non-blocking)
+
+- **N1:** Test gap #1 above — the one worth fixing before Phase 3 telemetry interpretation.
+- **N2 (observability):** pending evidence with no dispatchable step pops the waiting entry — invisible in scheduler state reports. Consider an `evidence_pending` waiting reason or reporting the rev delta. Cosmetic.
+- **N3 (style):** `getattr(self, "_seen_fact_ids", None)`-style defensive init and the `if not hasattr(self, "_pending_decide_rev")` at dispatch are dead weight — `__init__` and `_loop` both initialize them. Harmless inconsistency.
+- **N4 (pre-existing pattern):** `_reap` writes `_last_decide_end[pid]` / `reviewed_map[pid]` even for projects just cleared (deleted/inactive), transiently re-adding a popped key. Self-heals next tick via the per-project clear; same shape as the existing `_decide_retry_at` failure write. Noted for completeness, not introduced regression.
+- **N5 (trivial):** `EVIDENCE_REVIEW_FLOOR_SECS` could carry a comment stating the "≤1 review per 30s" invariant.
+
+## Q5 — Verdict
+
+**PASS-WITH-NITS** — N1 (cooldown-bypass test) is the only one I'd actually ask to land, ideally alongside this change since Phase 3's BUFFER=5 decision depends on trusting evidence-review telemetry; the rest are cosmetic or pre-existing. The revision/watermark/floor semantics, failure/retry handling, state cleanup, and prompt scoping are all correct, and the Phase 3 guardrail (cap 8→12, BUFFER stays 4 until telemetry) is the right sequencing.

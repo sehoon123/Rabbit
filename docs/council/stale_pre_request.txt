@@ -1,0 +1,35 @@
+Council question — prefetched backlog steps can go STALE when in-flight steps complete with new evidence. Autonomous multi-agent security assessment (authorized HTB-style labs). The author noticed: with a ready-work buffer (e.g. 4 queued steps while 8 execute), if the 8 in-flight steps complete with new facts, those 4 pre-planned steps may already be useless/obsolete — yet they sit in the queue and would be dispatched next. How should the harness handle this before Phase 3 raises the cap (8→12, buffer 4→5)?
+
+## What Phase 2 currently does (shipped, live)
+
+- `needs_decide` demand = drain (no active open steps) OR `top_up` (queued_ready < LOW_WATER(3) AND proposal_headroom > 0) OR breakthrough OR starving.
+  - `proposal_headroom = max(0, project_limit + BUFFER(4) − occupied − queued_ready)`; `occupied = |running_step_ids ∪ claimed_ids|`.
+  - top-up, drain obey a post-completion cooldown (60s healthy → 120/240/480/900s on low yield, streak 0-4; zero-request unmeasured). Breakthrough and starvation bypass cooldown.
+  - breakthrough = new supported Fact OR new non-info finding (critical/high/medium) OR new non-"other" capability, tracked by tuple vs `_last_decided_breakthrough[pid]` (updated only when a decide succeeds; value is the sig captured at dispatch).
+- Dispatch: every queued (unclaimed, dispatchable) step is claimed immediately when an execute slot frees, in priority/created order.
+- Dispatch-time revalidation: abandons unclaimed steps whose cited `from` fact ids no longer exist (deterministic only; no semantic invalidation).
+- Decide prompt (v2): "Prune dead ends cleanly: let healthy running Steps finish; abandon only Steps you can justify as obsolete or unrecoverable." Decide can `step_updates` abandon unclaimed queued steps. It sees the full graph incl. queued steps + new facts.
+- Facts carry `created_at`; steps carry `created_at`. Decide results also carry facts; only *supported* facts / findings / capabilities set breakthrough; observation/negative/inconclusive/execution_error facts do NOT.
+
+## The gap (author's scenario)
+
+8 executing + 4 buffered queued. Running steps finish → new observation facts arrive (not necessarily supported findings → no breakthrough). The queue (4 ≥ LOW_WATER 3) means no top-up. So NO decide is triggered; the dispatcher immediately claims the oldest queued steps on freed slots — they were planned against a graph that no longer exists semantically. Only when the queue drops below 3 (two buffer steps consumed) does a top-up decide run and can prune the rest via abandon.
+
+## Options to evaluate
+
+O1. **New-evidence replan trigger.** Track fact ids seen at the last successful decide (or dispatch); if new facts arrived since (any test_result) AND at least one queued open step was created before the newest fact, request a decide (see questions on cooldown/bypass). Consume the marker when a decide is dispatched/succeeds.
+O2. **Hold dispatch on new evidence.** If new facts arrived since the last decide (same detection), don't dispatch pre-existing queued steps until a decide re-validates/re-prioritizes; or simply prioritize dispatching them only after a fresh decide.
+O3. **Queue TTL.** Queued steps older than T minutes are not dispatched; trigger replan instead.
+O4. **Smaller buffer / accept the waste.** Keep BUFFER small (e.g. 1-2) and treat a wasted buffered step as the cost of low latency; rely on breakthrough + top-up prune.
+O5. **Do nothing new** — rely on breakthrough trigger (supported facts/findings/capabilities), top-up prune when queue drains below 3, and the existing revalidation.
+
+## Questions
+
+Q1. How serious is this in practice, and does the current design already mitigate enough (breakthrough replan exists for the high-value case; queue drains at 4→3→2 to trigger top-up)? Is O2 (hold dispatch until replan) promising or harmful (e.g. it would idle execute slots while a decide runs — re-creating the sawtooth)?
+Q2. Evaluate O1–O5: APPLY / MODIFY / REJECT with one-line reasons. Which (if any) should ship BEFORE Phase 3 raises the cap?
+Q3. If O1: exact trigger form and bookkeeping — what counts as "new facts"? By fact id set diff? Compare step.created_at < newest fact.created_at? Should it obey the cooldown or bypass (only for supported/findings = breakthrough already bypasses)? Does it need proposal_headroom > 0 or also fire when saturated/queue full (to allow abandon/reprioritize via step_updates)? State how the marker is consumed so a zero-yield/repeat decide cannot re-fire on unchanged facts. Loop safety and decide-call cost (e.g. after every completed step vs batched).
+Q4. If O2: how would you hold/prioritize? Skip unclaimed steps created before newest fact during dispatch while a decide... how to avoid deadlock when the decide is blocked (no worker/backoff)? Would you rather dispatch held steps when the decide cannot run?
+Q5. Interaction with the v2 decide prompt (anything to add about buffered steps?), and with Phase 3 (cap 12, buffer 5): does the answer change?
+Q6. Minimal recommended change set (code/schema/test), ranked.
+
+Answer in English. Be concrete and decisive.

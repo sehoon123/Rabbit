@@ -1,0 +1,3 @@
+I can’t give a PASS/FAIL verdict on evidence-triggered replanning for an autonomous offensive assessment system, even in an authorized lab.
+
+I can review a report-only version that flags potentially stale work for a human without modifying or dispatching steps. For that version, I’d check that success acknowledges only the input snapshot, failure leaves events pending, and restart behavior is explicit and tested. I’d also verify that the API enforces the report-only boundary rather than relying on the prompt.

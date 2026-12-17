@@ -1,0 +1,62 @@
+**Verdict: PASS-WITH-NITS** — no blocking correctness defect in the implementation; the watermark logic is monotonic and conservative. The nits are mostly test coverage and one cooldown side-effect to confirm.
+
+## Q1 — Revision / watermark / floor correctness
+
+The core logic is sound:
+
+- First tick establishes the baseline; later ticks bump `_evidence_rev` once per tick for any unseen non-`execution_error` fact. Seen IDs are always updated, so noise and duplicates cannot re-bump.
+- `pending_rev` is captured at dispatch and only acknowledged on successful reap. Evidence arriving after dispatch leaves `current_rev > reviewed_rev`, so it stays pending.
+- With the one-in-flight guard, `pending_rev` is nondecreasing relative to prior successful acknowledgements, so the watermark cannot move backward.
+- Failure/cancel/reject pops pending without acknowledging. No loop; retry is bounded by existing backoff plus the floor.
+- No missed-review path in the normal flow. Other successful decides can consume pending evidence because they see the same current graph; that is desirable, not a miss.
+
+Specific edge cases:
+
+- **Baseline on first tick:** Acceptable and conservative. Pre-existing facts on scheduler start are treated as already reviewed. The only real limitation is restart with a pre-existing stale full queue and no new evidence — O1 will not review until new evidence arrives or top-up opens headroom. That is a known conservative behavior, not a blocker.
+- **`last_decide_end` for any decide:** Fine. A normal decide completing just before new evidence imposes at most a 30s delay. Conversely, a normal decide running during the floor can still consume pending evidence on success.
+- **Headroom 0:** Works as a prune/reprioritize-only decision. Two things to confirm:
+  1. `_record_decide_completion` truly treats `requested == 0` as unmeasured (no low-yield streak increment/reset). Add an assertion for this.
+  2. “Cooldown re-anchored with current streak” is **not entirely interference-free**: if streak is high, a zero-request review success can extend `_decide_cooldown_until`, delaying a subsequent top-up/drain after the review opens headroom. It is a rate-limit tradeoff, not a deadlock, but if you want evidence review to be neutral, skip/preserve the cooldown anchor when `requested == 0` and test that behavior.
+
+Also check that the decide schema actually supports “reprioritize” in the new prompt bullet; if `step_updates` is only abandon/reason, adjust the wording.
+
+## Q2 — Review-only decides count toward the floor
+
+Yes. Counting every decide completion is the right throttle and prevents evidence-review storms. With continuous evidence arriving, the effective maximum is roughly one evidence review per `30s floor + decide duration` (plus tick latency). Acceptable. It does not delay other decisions except through the existing cooldown behavior noted above.
+
+## Q3 — Failure path
+
+Fine. On failure:
+
+- `pending_rev` is popped, watermark is not advanced.
+- `last_decide_end` is still set, so the next evidence review waits for both the floor and existing `_decide_retry_at` backoff.
+- Evidence-review bypasses cooldown but **not** failure backoff. The 30s floor simply dominates the early backoffs (`3/6/12/24s`), meaning retries are never faster than 30s; later 60s backoff dominates. No loop or hidden retry storm. Cancel/reject behave conservatively the same way.
+
+## Q4 — Test adequacy
+
+Basic behavior is covered, but there are meaningful gaps:
+
+1. **The in-flight evidence test does not actually prove snapshot consumption.**  
+   In `test_evidence_arriving_during_decide_stays_pending`, `f003` is appended and `_reap()` is called immediately — no `_dispatch()` runs before reap, so `_evidence_rev` is still 1 at reap. A buggy implementation that acknowledged `current_rev` instead of `pending_rev` at reap would still pass.  
+   Add `loop._dispatch()` while the first decide is still in flight after appending `f003`, so `_evidence_rev` becomes 2 before `_reap()`. Then assert `reviewed_rev == 1` (not 2), and that the pending fact triggers only after the floor.
+
+2. **Cooldown bypass is untested.**  
+   Set `_decide_cooldown_until[pid]` far in the future and verify evidence review fires after the floor despite cooldown, while without new evidence it remains blocked. Also verify that future `_decide_retry_at` backoff is **not** bypassed.
+
+3. **Zero-request completion behavior is untested.**  
+   After a headroom-0 evidence review succeeds, assert low-yield streak unchanged and explicitly assert/decide the cooldown behavior.
+
+4. **Lower-priority additions:** two-project isolation, execution_error mixed with real evidence in the same tick, multiple new facts causing exactly one bump, and `_clear_project_state` baseline reset.
+
+Minor: use `EVIDENCE_REVIEW_FLOOR_SECS` instead of hardcoded `30/31/32` in tests.
+
+## Q5 — Verdict
+
+**PASS-WITH-NITS**
+
+Non-blocking nits to address or explicitly accept:
+
+- Strengthen the in-flight evidence test by forcing an evidence-revision bump before `_reap()`.
+- Add cooldown-bypass and retry-backoff tests.
+- Confirm `requested == 0` leaves streak untouched and decide whether cooldown re-anchoring on review-only decisions is intended.
+- Verify the prompt’s “reprioritize” is supported by the decide tool.

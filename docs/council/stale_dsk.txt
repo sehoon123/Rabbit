@@ -1,0 +1,178 @@
+## Bottom line
+
+The gap is real but medium severity: it mostly costs wasted test steps and some plan quality, not safety. The high-value invalidation case is already covered by `breakthrough`; ordinary observations are not, and the cooldown can let the whole prefetched queue drain before `top_up` runs.
+
+**Ship a modified O1 before Phase 3 raises BUFFER to 5. Do not ship O2 as a general dispatch hold.** If schedules are tight, raise the cap to 12 but keep `BUFFER=4` until O1 plus telemetry are live.
+
+## Q1 — Severity and whether O2 helps
+
+**Severity: medium, bounded, but not fully mitigated.**
+
+- At BUFFER=4, once the queue drops below LOW_WATER=3, at most two queued steps are “ahead” of a top-up decision in the healthy case. At BUFFER=5 that becomes three.
+- With active top-up cooldown, especially low-yield backoff 120–900s, top-up can be blocked long enough for the queue to drain entirely. Then only starvation/breakthrough rescues the system.
+- Actual semantic waste is probably lower than the worst case: ordinary observation/negative facts often refine confidence without invalidating the next queued probes. Supported findings, new findings and capabilities already bypass cooldown via breakthrough.
+- Dispatch-time revalidation only catches missing cited fact IDs, not “this probe is now pointless.” So the semantic gap is genuine.
+
+**O2 as a broad “hold queued dispatch on any new evidence” is harmful.**
+
+- Almost every completed step emits some fact. That would repeatedly stop dispatch while a decide LLM call runs, idling execute slots and re-creating the sawtooth the buffer exists to avoid.
+- It can deadlock or stall if the decide cannot run: no worker, cooldown, failure backoff, oversized graph, provider timeout.
+- If you release held steps when decide cannot run, then O2 is only a best-effort latency optimization, not a correctness guarantee. That complexity is not justified now.
+
+A bounded O2-lite is possible later, but not as the default.
+
+## Q2 — O1–O5 evaluation
+
+| Option | Verdict | Reason |
+|---|---|---|
+| **O1 evidence replan trigger** | **APPLY / MODIFY** | Directly detects evidence newer than queued steps. Must be evidence-keyed, allow maintenance decisions at zero headroom, use an in-flight guard and its own bounded cooldown. Ship before BUFFER 4→5. |
+| **O2 hold dispatch** | **REJECT as default** | Idles slots on every completion wave, adds sawtooth/deadlock risk; only a tiny bounded gate with fallback is defensible much later. |
+| **O3 queue TTL** | **REJECT** | Time is a bad proxy for relevance. It can block valid long-lived queued steps and still dispatch stale steps before TTL. O1 subsumes it. |
+| **O4 smaller buffer / accept waste** | **REJECT as mechanism; MODIFY as rollout tactic** | Lower BUFFER trades latency for less waste but does not detect semantic staleness. Keeping BUFFER=4 during Phase 3 initial rollout is a reasonable guardrail. |
+| **O5 do nothing new** | **REJECT** | Breakthrough covers high-value cases, but low-value observations at BUFFER=5 can waste up to three prefetched steps before top-up; cooldown can extend that. |
+
+**Before Phase 3:** ship modified O1, update the decide prompt, and add stale-dispatch telemetry. Raise cap to 12 first with BUFFER=4; raise to 5 only after telemetry shows O1 is pruning effectively.
+
+## Q3 — Exact O1 trigger and bookkeeping
+
+### Trigger form
+
+Add a demand reason, say `evidence_replan`, computed independently of `queued_ready < LOW_WATER` and independently of `proposal_headroom`.
+
+**Eligible evidence facts**
+
+- Facts produced by step execution with terminal test outcomes: `observation`, `negative`, `inconclusive`, and optionally `supported`/findings/capabilities. Including the latter is harmless because breakthrough already bypasses; the scheduler should coalesce demands into one decide.
+- Exclude `execution_error`: a tool/infrastructure failure is not new target evidence.
+- Exclude facts produced by a `decide` itself, or explicitly add those to the acknowledged set on decide success. Do not let a decide’s own facts retrigger another decide.
+
+**Unacknowledged evidence**
+
+Track per project what the last successful decide actually saw. Prefer a monotonic fact sequence if available; otherwise use fact-ID set difference:
+
+```
+unacked = eligible_step_fact_ids - acked_evidence_ids[pid]
+```
+
+**Stale queued predicate**
+
+Trigger only if `unacked` is nonempty and there exists at least one unclaimed, dispatchable queued step older than the newest unacked fact:
+
+```
+step.created_at < max(created_at of unacked facts)
+```
+
+Use a monotonic sequence `(created_at, seq)` if available. On timestamp ties, do not trigger; a step created after or in the same event as the fact is not pre-existing stale work.
+
+If all queued steps were created after the newest evidence, do not trigger. If there are no unclaimed queued steps, do not trigger; drain/top-up handles that case.
+
+### Headroom
+
+**Do not require `proposal_headroom > 0`.** That is the key missing condition in the described scenario: 8 running + 4 queued can be fully saturated with headroom 0, yet pruning is exactly what is needed.
+
+Allow an evidence replan in maintenance mode:
+
+- `headroom > 0`: normal decide, can prune and propose within headroom.
+- `headroom == 0`: decide may only return `step_updates` / abandon / reprioritize; suppress new proposals.
+
+Optional enhancement: allow a decide that abandons queued steps to reuse those slots for replacement proposals in the same decision, up to BUFFER. This avoids queue underfill, but it is not required for the first version.
+
+### Cooldown
+
+Do **not** put O1 under the existing top-up low-yield/backoff cooldown. The top-up that filled the buffer often just ran, so that cooldown would suppress O1 exactly when the buffer is stale. Also do not let ordinary evidence bypass everything.
+
+Recommended policy:
+
+- One decide in flight per project; coalesce all demand reasons.
+- O1 has its own fixed minimum interval, e.g. **30s since the last decide completed**, configurable.
+- O1 may start even when top-up/drain cooldown is active.
+- Breakthrough remains the only trigger that fully bypasses all cooldown and failure backoff.
+- On decide failure, leave evidence unacknowledged and use the normal decide failure backoff to prevent a tight loop.
+
+This gives at most roughly two evidence decisions per minute per project, batches all completions in between, and avoids the exponential low-yield suppression.
+
+### Marker consumption
+
+Use the same snapshot-at-dispatch / commit-on-success pattern as breakthrough:
+
+1. When any decide starts, snapshot the current eligible fact IDs: `S`.
+2. On successful decide completion — including a zero-yield decide that proposes nothing — acknowledge exactly `S`:
+   - `acked_evidence_ids[pid] |= S`, or advance the scalar watermark to the snapshot sequence.
+3. If facts arrive while the decide is in flight, they are **not** in `S`, remain unacknowledged, and can trigger the next evidence replan after the fixed interval.
+4. If the decide fails, do not acknowledge `S`; retry through normal failure backoff.
+5. Exclude decide-generated facts, or add them to the acknowledged set on success.
+
+This prevents the two failure modes:
+
+- Zero-yield decide re-firing forever on unchanged facts: it still acknowledges `S`.
+- Losing facts that arrived during a slow decide: only the dispatch snapshot is acknowledged.
+
+### Cost / loop safety
+
+- One in-flight decide plus a 30s floor batches completions; it will not decide after every individual step under normal load.
+- Each unacknowledged evidence wave produces at most one decide unless newer facts arrive.
+- If the queued steps remain old and are revalidated as still valid, they do not retrigger on the same facts. Only genuinely newer evidence triggers again.
+- At higher concurrency, coalescing and the in-flight guard matter more than the exact floor; tune 30s vs 60s from telemetry.
+
+## Q4 — If O2 were implemented
+
+Do not implement it as a default hold. If you later need an O2-lite because telemetry shows excessive stale dispatch:
+
+- Prefer dispatching queued steps created after the newest unacked fact; only hold pre-evidence queued steps.
+- Hold only while an evidence decide is actually running or queued and not in cooldown/backoff.
+- Give every hold a hard deadline, e.g. 5–10s.
+- Release immediately if the decide cannot start, fails, or an execute slot would otherwise idle and only held steps remain.
+- Never hold running/claimed steps.
+- The dispatcher must remain able to proceed without the decide completing; no correctness path may depend on the decide running.
+
+That still adds scheduling complexity for modest benefit. O1 without a hold is the better tradeoff.
+
+## Q5 — Decide prompt and Phase 3
+
+**Prompt v2 additions**
+
+- Pass the demand reason (`evidence_replan`) and the fact IDs/timestamps considered “new since last decide.”
+- Mark new facts explicitly in the graph context.
+- Add a queued-step freshness instruction: “Queued steps created before the newest evidence are candidates for revalidation, not automatically obsolete. Keep them if still valid; abandon or update them if they contradict, duplicate, or are superseded by newer facts.”
+- Explicitly say: leave running/claimed steps alone; do not preserve a queued step merely to keep the buffer full; do not abandon-and-recreate an equivalent step.
+- When headroom is 0: “Prune/reprioritize/update only; do not propose new steps.”
+
+**Phase 3, cap 12 / BUFFER 5**
+
+The answer does not change in kind, but the pressure increases:
+
+- The pre-top-up stale window grows from at most two to three queued steps.
+- Higher concurrency produces evidence waves faster, so one in-flight decide plus coalescing and a fixed floor are essential; without them O1 could become a decide-per-completion loop.
+- At 12 running + 5 queued, the system is saturated with headroom 0, so maintenance-mode decisions at zero headroom are mandatory.
+- O2 becomes even worse with 12 slots because it would idle more expensive capacity.
+
+Recommended rollout: ship O1 + prompt + telemetry, then run cap 12 with BUFFER=4; move BUFFER to 5 once stale-dispatch metrics and decide load are acceptable.
+
+## Q6 — Minimal recommended change set, ranked
+
+1. **O1 demand and bookkeeping**
+   - Per-project unacknowledged evidence state; snapshot at any decide dispatch, commit on success.
+   - Trigger when unacked step-produced facts exist and an unclaimed queued step is older than the newest unacked fact.
+   - No queue-low-water or proposal-headroom requirement; maintenance decision allowed at headroom 0.
+   - One in-flight guard; fixed 30s evidence floor; bypass top-up/backoff cooldown; exclude `execution_error` and decide-origin facts.
+   - No DB schema change is needed if fact IDs/creation order are available in memory. For persistence or multiple scheduler workers, persist a scalar per-project acknowledged evidence sequence/watermark.
+
+2. **Decide prompt/input update**
+   - Annotate new facts, pass reason, include queued-step freshness and zero-headroom maintenance instructions.
+
+3. **Tests**
+   - New observation + old queued + queue full + headroom 0 → triggers `evidence_replan`.
+   - All queued steps created after newest fact → no trigger.
+   - Zero-yield decide acknowledges snapshot; unchanged facts do not re-fire.
+   - Facts arriving during in-flight decide remain unacked and can trigger the next wave.
+   - `execution_error` does not trigger; supported finding still triggers breakthrough.
+   - In-flight decide coalesces all demands; failure backoff prevents tight retry loop.
+   - No queued steps or only claimed/running steps → no trigger.
+   - Decide at headroom 0 cannot propose new steps but can abandon/update queued steps.
+
+4. **Telemetry and rollout guardrail**
+   - Count dispatches of pre-evidence queued steps, O1 triggers, zero-yield O1 decisions, and abandoned queued steps.
+   - Start Phase 3 with cap 12 and BUFFER=4; raise BUFFER to 5 after metrics confirm acceptable stale dispatch and decide load.
+
+5. **Optional later**
+   - Net-neutral replacement proposals for queued steps abandoned in the same maintenance decision.
+   - O2-lite bounded dispatch gate only if telemetry shows O1 still leaves a large stale-dispatch rate.

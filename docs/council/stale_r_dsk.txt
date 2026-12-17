@@ -1,0 +1,10 @@
+
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="bash">
+<｜DSML｜ parameter name="command" string="true">cd C:/Users/sehun0519/Rabbit && ls && git status --short && git log --oneline -5</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="bash">
+<｜DSML｜ parameter name="command" string="true">cd C:/Users/sehun0519/Rabbit && grep -n "evidence_rev\|_evidence_reviewed_rev\|_record_decide_completion\|_decide_low_yield_streak\|_decide_cooldown_until\|_prime_seen_facts" cairn/src/cairn/dispatcher/scheduler/loop.py | head -80</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>

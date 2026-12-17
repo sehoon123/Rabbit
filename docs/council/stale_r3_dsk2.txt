@@ -1,0 +1,9 @@
+PASS-WITH-NITS (unable to read the repo from this session, so this is based on the described fix and test results).
+
+Nits (non-blocking):
+- Restart with persisted `evidence_rev`/`evidence_reviewed_rev`: if a new loop process first-sees a project that was already reviewed, the unconditional `+= 1` baseline bump will trigger one extra baseline review once backlog becomes dispatchable. Likely benign/desirable, but worth a comment or explicit test.
+- Unconditional bump also applies when a project has zero facts; the review would consume an empty snapshot. Harmless, but consider documenting that this is intentional.
+- `_prime_seen_facts` pre-seeds only `_seen_fact_ids`; confirm all tests using it call it before the first tick, otherwise the helper silently leaves the first-sight rev bump active and the isolation nit persists.
+- Confirm the new test also asserts nothing re-fires after a subsequent lease-expiry cycle (not just the immediate next dispatch), to lock in the "exactly one" property.
+
+Core blocking issue (missed startup review when work becomes dispatchable after lease expiry) appears correctly addressed: baseline rev 1 stays unreviewed until a successful decide consumes it, and the 30s/`last_decide_end is None` trigger keeps the first dispatchable tick eligible.

@@ -1,0 +1,15 @@
+**Verdict: PASS**
+
+Verified against the actual code (`cairn/src/cairn/dispatcher/scheduler/loop.py`) and tests (`cairn/tests/test_scheduler_liveness.py`):
+
+**Blocking issue (terra, pass 2) — resolved.** The first-sight branch now takes the seen-facts baseline and bumps `evidence_rev` to 1 unconditionally, while `reviewed_rev` stays 0 until a successful decide consumes snapshot rev 1 via `_pending_decide_rev`. So the dead-predecessor scenario is covered: first tick with all steps claimed → nothing fires (top-up is headroom-suppressed, drain needs no active open steps); lease expiry makes a step dispatchable → `evidence_review` fires exactly once; success sets `reviewed=1`; no re-fire. `test_restart_without_backlog_reviews_when_work_becomes_dispatchable` exercises exactly this, and its fixture (occupied 5 = limit 1 + buffer 4) correctly isolates the evidence trigger from top-up on both ticks.
+
+**glm test-isolation nit — resolved.** `_prime_seen_facts` is present in `test_low_water_top_up_dispatches_decide_with_claimable_step` and `test_breakthrough_triggers_early_decide_even_with_unclaimed_steps` (and consistently in the other steady-state trigger tests), so the unconditional startup bump no longer contaminates them. I checked the remaining unprimed tests (`test_retry_cap_triggers_decide_immediately...`, `test_decide_self_trigger_blocked_by_cooldown`, `test_reap_records_yield...`, `test_drain_zero_yield...`): each either fires a decide anyway for the tested reason, has no decide worker, or has an empty queue — none change outcome under the bump.
+
+**No regressions in pass-2 items.** `_record_decide_completion` zero-request neutrality intact; floor/backoff/cooldown-bypass semantics unchanged and still tested; `first_evidence_sight` is gone from loop.py.
+
+**Non-blocking observations (not nits requiring action):**
+1. Each dispatcher restart re-arms the baseline (one extra review decide per restart) and stop/resume clears the maps via `_clear_project_state` (re-arms again). Both are bounded, intentional "startup conservatism" per the code comment.
+2. If a first-tick top-up/drain decide fires before any dispatchable work exists, it consumes the startup rev on success — fine, since that decide did review the graph, but it means the fix note's "nothing fires immediately" holds only under headroom saturation, not universally. Behaviorally correct either way.
+
+Suite count (317 passed / 6 pre-existing environmental failures) is consistent with the pass-2 baseline.

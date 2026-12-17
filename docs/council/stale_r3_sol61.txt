@@ -1,0 +1,1 @@
+PASS — Based on the supplied changes and test results. The unconditional startup revision keeps evidence pending until work becomes dispatchable; a successful decide consumes it without re-firing. The regression test covers delayed dispatchability, and the test-isolation nit is addressed. No blocking issues identified.

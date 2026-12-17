@@ -1,0 +1,241 @@
+## Recommendation
+
+**Ship a modified O1 before Phase 3: a coalesced, rate-limited evidence-review trigger that works even when the queue is full. Do not ship a blanket O2 dispatch hold.**
+
+Also update the decide prompt to make reviewing buffered work explicit.
+
+This is a **best-effort freshness mechanism, not a guarantee that no stale step executes**. If that guarantee is required, asynchronous replanning alone cannot provide it; you need dispatch gates or explicit dependency/invalidation rules.
+
+## Q1. How serious is the gap?
+
+**Real, but bounded enough to address without sacrificing the ready-work buffer.**
+
+The current mitigations are incomplete:
+
+- An observation or negative result can invalidate queued work without qualifying as a breakthrough. “High-value evidence” and “breakthrough-classified evidence” are not equivalent.
+- Missing-fact revalidation checks referential validity, not whether the plan still makes sense.
+- The `4→3→2` argument does **not** bound waste to two steps. If multiple slots free in one scheduler pass, the dispatcher can claim the entire buffer before a decide finishes—or even starts.
+- A breakthrough-triggered decide also does not prevent dispatch during that decide unless there is a gate.
+
+Potential waste includes redundant work, conflicting follow-ups, and unnecessary load. Whether this is frequent depends on task duration, evidence coupling, and decide latency; the scenario alone does not establish its frequency.
+
+**O2 is harmful as a blanket policy.** With continuously arriving results, “wait for a fresh decide” can become a persistent barrier and recreate the sawtooth. Preserve executor throughput unless there is a concrete reason a particular step must not run.
+
+## Q2. Options
+
+| Option | Verdict | Reason |
+|---|---|---|
+| **O1: New-evidence trigger** | **MODIFY → APPLY** | Add a batched review path independent of proposal headroom, with explicit watermarking and a separate rate limit. |
+| **O2: Hold dispatch** | **REJECT as a default** | Converts ordinary evidence arrival into an executor barrier; asynchronous review should not globally gate execution. |
+| **O3: Queue TTL** | **REJECT as the primary fix** | Age is a poor proxy: a new step can already be stale, while an old independent step remains useful. |
+| **O4: Smaller buffer** | **MODIFY / operational fallback** | A reasonable temporary waste-control knob, but not a freshness mechanism. Reduce it only if measurements justify the utilization trade-off. |
+| **O5: Do nothing** | **REJECT before Phase 3** | The known blind spot is straightforward to cover with a bounded review trigger. |
+
+**Before Phase 3:** O1, prompt clarification, regression tests, and instrumentation. No mandatory TTL or dispatch hold.
+
+## Q3. Exact O1 design
+
+### 1. Define an evidence revision, not a timestamp heuristic
+
+Maintain a monotonic per-project `evidence_rev`, incremented once per committed execution-result transaction containing relevant new evidence.
+
+Count:
+
+- New test-result facts, including observations, negatives, and inconclusive results.
+- Meaningful semantic changes to existing facts, such as support, polarity, or validity changes.
+- Equivalent externally supplied evidence.
+
+Do not count:
+
+- Duplicate result delivery.
+- Housekeeping timestamp changes.
+- Decide-produced echoes or restatements of evidence already supplied to that decide.
+- Pure infrastructure errors with no assessment-relevant content. Handle those through operational recovery; include errors that actually change a queued step’s feasibility.
+
+Keep the existing breakthrough trigger for urgent supported facts/findings/capabilities.
+
+**Fact-ID set difference is an acceptable initial implementation only if facts are immutable and retries are deduplicated.** It misses changes to an existing fact otherwise.
+
+**Do not use `step.created_at < newest_fact.created_at` as the correctness test.** A step returned by a slow decide can be newly created while having been planned against an old snapshot.
+
+Instead, stamp steps with the evidence revision of the graph actually supplied to their planner.
+
+### 2. Track review state
+
+Conceptually:
+
+```text
+project.evidence_rev
+project.reviewed_evidence_rev
+step.reviewed_evidence_rev
+```
+
+For newly proposed steps, `step.reviewed_evidence_rev` is the decide input snapshot’s revision—not the revision at response arrival.
+
+The trigger is:
+
+```python
+evidence_review_needed = (
+    current_evidence_rev > project.reviewed_evidence_rev
+    and any(
+        step.is_open_unclaimed_dispatchable
+        and step.reviewed_evidence_rev < current_evidence_rev
+        for step in queued_steps
+    )
+)
+```
+
+This is deliberately conservative: newer evidence means “worth reviewing,” not “obsolete.”
+
+**No `proposal_headroom > 0` requirement.** A full queue is precisely where a review may need to abandon or reprioritize work. The decide must be allowed to return only `step_updates`, or explicitly keep the queue unchanged.
+
+### 3. Use a separate bounded review rate
+
+Recommended initial policy:
+
+- **Evidence-only decides: at most one start per 60 seconds per project**, counting any intervening decide as a review opportunity.
+- Coalesce arrivals with a **2-second debounce, capped at 5 seconds from the first pending event**.
+- Existing breakthrough behavior remains immediate.
+- Existing retry/backoff, worker availability, and global budget limits still apply.
+- At most one decide in flight per project.
+
+Do **not** inherit the proposal-yield backoff all the way to 900 seconds. A queue review that produces no new steps is not necessarily low yield.
+
+Conversely, do not let ordinary observations bypass all throttling. That would turn this into approximately one decide per completion.
+
+This introduces a bounded additional cost: at most one evidence-only decide per minute per project, usually fewer because other decides also review the queue.
+
+### 4. Consume the watermark on successful review
+
+When constructing a decide request:
+
+1. Capture the actual input snapshot revision, `R`.
+2. Capture the queued step IDs and relevant versions present in that snapshot.
+3. Mark a decide in flight. **Do not yet advance the successful-review watermark.**
+
+On a schema-valid, successfully committed response:
+
+- Advance `project.reviewed_evidence_rev` through **`R`**, never through the latest revision at completion.
+- Apply justified updates.
+- Stamp retained, unchanged, still-unclaimed queued steps from that snapshot as reviewed through `R`.
+- Stamp newly proposed steps with `R`.
+
+A valid response containing **zero proposals and zero updates still consumes `R`**: the prompt must make clear that keeping the queue unchanged constitutes a review.
+
+On failure:
+
+- Do not acknowledge `R`.
+- Retry under normal backoff and the evidence-review rate limit.
+
+If evidence `R+1` arrives during the decide, it remains pending. A successful response must not accidentally acknowledge evidence it never saw.
+
+These rules prevent repeated calls on unchanged evidence without losing evidence that arrives during planning.
+
+### 5. Handle concurrency explicitly
+
+- Never abandon or mutate a step that became claimed while the decide was running.
+- Do not stamp concurrently changed or newly added queued steps as reviewed merely because they exist when the response arrives.
+- A review-only success must not be classified as poor proposal yield solely because it requested zero new steps.
+
+## Q4. Dispatch behavior and O2
+
+**Recommended behavior: continue dispatching while review runs.**
+
+Within a scheduler pass:
+
+1. Ingest completed results.
+2. Evaluate/schedule decide demand.
+3. Dispatch executable queued work.
+
+That ordering avoids an unnecessary extra scheduler-cycle delay, but **does not wait for the decide response**.
+
+Be explicit about the limitation: in the exact “eight completions, four queued steps” burst, all four may still dispatch before review completes. O1 improves review coverage; it does not retroactively prevent that burst.
+
+Do not silently substitute “newly created first” for real validation. Newer work is not necessarily better work.
+
+If you later experiment with O2, use a **bounded soft hold**, not an indefinite barrier:
+
+- Only unclaimed, potentially stale queued steps.
+- Only after a decide has actually been admitted to run.
+- Fixed short deadline, for example two seconds.
+- Release on deadline, failure, or loss of decide availability.
+- New evidence must not continually extend the same hold.
+- If the decide is blocked by backoff, budget, or unavailable workers, dispatch normally.
+
+Exceptions are **deterministically invalid or explicitly unsafe steps**: those must remain blocked regardless of planner availability.
+
+I would not include that soft-hold experiment in the minimum pre-Phase-3 change.
+
+## Q5. Prompt and Phase 3 interaction
+
+Add an explicit buffered-work instruction:
+
+> Review unclaimed queued Steps against evidence added since their planning or last review. Keep useful independent work; abandon only demonstrably obsolete or unrecoverable work, and reprioritize where appropriate. New evidence does not by itself invalidate a Step. Do not interrupt healthy running or claimed Steps. A response with no proposals or updates confirms that the visible queued Steps remain acceptable against this input snapshot.
+
+Preferably expose:
+
+- Which facts/results are new since the last review.
+- Each queued step’s planning/review revision.
+- The current queued-versus-claimed status.
+
+A compact evidence delta helps the model review; it should supplement, not replace, access to the full graph.
+
+At **12 executing + 5 buffered**, the architectural answer is unchanged:
+
+- The buffer increases by one, not by an order of magnitude.
+- More concurrent completions can produce larger evidence bursts.
+- There is more reason to batch reviews and avoid per-result decides.
+- A blanket freshness barrier becomes more disruptive.
+
+**Ship the review path before raising the cap, but do not claim Phase 3 is now stale-free.** If measured waste remains material, the next improvement should be step-specific dependency/invalidation metadata, not a universal dispatch pause.
+
+## Q6. Minimal recommended change set, ranked
+
+### 1. Evidence-review scheduling and bookkeeping — required
+
+- Add the evidence revision and acknowledged-review watermark.
+- Track the input revision for each decide.
+- Add a per-step planning/review revision.
+- Add the independent debounce/rate limit.
+- Permit review-only decides at zero proposal headroom.
+- Acknowledge successful empty reviews correctly.
+
+These can be additive internal scheduler fields; no new public response schema is inherently required.
+
+### 2. Prompt clarification — required
+
+Explicitly require review of buffered work and define “unchanged queue” as a valid review outcome.
+
+### 3. Regression tests — required
+
+At minimum:
+
+- Observation/negative evidence plus a full queue requests review.
+- Zero proposal headroom does not block it.
+- A completion burst coalesces into one request.
+- A successful zero-update response does not retrigger on unchanged evidence.
+- Evidence arriving during a decide remains pending.
+- A newly created step from an old planning snapshot is still recognized as potentially stale.
+- Duplicate results do not advance evidence state.
+- Failure/backoff does not create a retry loop.
+- Concurrently claimed steps are not abandoned or falsely stamped as reviewed.
+- Blocked review does not block ordinary dispatch.
+- Breakthrough behavior remains unchanged.
+
+### 4. Instrumentation — required for rollout
+
+Track:
+
+- Dispatches with an older evidence basis.
+- Queued steps abandoned or reprioritized during evidence reviews.
+- Evidence-to-review latency.
+- Evidence-only decide calls and cost.
+- Executor idle time and useful execution yield.
+
+Call the first metric **“potentially stale dispatches,” not “wasted executions.”** Newer evidence does not prove a step was useless.
+
+### 5. Selective invalidation — later, if justified
+
+Add explicit dependencies or validity predicates for steps whose prerequisites can be invalidated deterministically. That can prevent known-bad dispatches without putting every queue behind an LLM review.
+
+**Bottom line:** add a bounded queue-review trigger before Phase 3; preserve asynchronous dispatch; acknowledge exactly the evidence the decide saw; measure the residual waste rather than treating either fact recency or queue age as proof of obsolescence.

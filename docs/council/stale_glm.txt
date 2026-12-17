@@ -1,0 +1,77 @@
+# Council answer: stale prefetched steps under a ready-work buffer
+
+**Verdict:** The gap is real but bounded today (≈2 wasted executions per staleness event, not 4, because top-up fires when the queue hits 2). It gets worse under Phase 3. Ship **O1-modified** (evidence-replan trigger keyed to *material* evidence, bypassing cooldown) + **O4** (hold BUFFER at 4, do not raise to 5) before the cap raise. Reject O2/O3.
+
+---
+
+## Q1 — Severity, and is O2 promising?
+
+**Bounded today, worse in Phase 3.** Walk the arithmetic: 4 queued, LOW_WATER 3. Stale steps dispatch on freed slots; the queue drains 4→3→2, and *at 2* the top-up condition (`queued_ready < 3`) fires a decide that can abandon the remaining 2. So the worst case is **2 stale executions**, not 4 — the existing design already taxes the waste down. Two caveats:
+
+- Those 2 executions aren't free: they consume slot-time, pollute the graph with observation facts, and can mislead the next decide's context.
+- Phase 3 (cap 12, buffer 5) widens the *planning horizon*: more in-flight steps → more evidence lands between plan-time and dispatch-time → both more staleness events and a longer stale window (queue drains 5→4→3→2, so up to 3 wasted executions). The problem scales with the buffer, which argues for O4.
+
+**O2 is harmful, not promising.** Holding dispatch while a decide runs idles freed execute slots — this is precisely the sawtooth the buffer exists to eliminate; you'd be trading bounded wasted work for guaranteed idle latency on *every* evidence arrival. Worse, it has a deadlock mode: hold waits on a decide, the decide is in post-completion cooldown (up to 900s on a low-yield streak), slots sit empty. And the standard escape hatch ("dispatch held steps if the decide can't run") reintroduces the exact stale dispatch you were trying to prevent, plus a state machine to maintain it. Reject.
+
+## Q2 — Option evaluation
+
+| Option | Ruling | Reason |
+|---|---|---|
+| O1 | **APPLY, modified** | Right mechanism (replan on invalidating evidence), but the trigger must be *material evidence* (supported facts / non-info findings / non-other capabilities), not "any test_result" — raw observation facts arrive on nearly every completion and would fire a decide per step. |
+| O2 | **REJECT** | Idles slots, recreates sawtooth, deadlocks against decide cooldown; fallback-to-dispatch reintroduces the bug. |
+| O3 | **REJECT** | TTL is a proxy that doesn't correlate with semantic staleness; slow-but-healthy labs would discard valid queued work and pay extra decides. |
+| O4 | **APPLY** | Cheap, zero-risk, directly bounds worst-case waste; also means Phase 3 should **not** raise BUFFER to 5. |
+| O5 | **REJECT as the answer, keep as the fallback** | It's tolerable today (2-step bound) but the Phase 3 cap raise is exactly when it stops being tolerable. |
+
+**Ship before Phase 3:** O1-modified + O4. Together they bound the waste (small buffer) and prune it early (evidence-replan) at the moment the cap raise would otherwise amplify it.
+
+## Q3 — O1, concretely
+
+**Trigger form:**
+
+```
+evidence_replan_needed(pid) :=
+    material_sig(pid) != _last_decided_evidence_sig[pid]        # sig changed since last successful decide
+    AND EXISTS queued open step s: s.created_at < newest_material_fact.created_at
+```
+
+- **What counts as "new facts":** reuse the existing breakthrough tuple machinery — supported facts, non-info findings (critical/high/medium), non-other capabilities. Do **not** include observation/negative/inconclusive/execution_error facts; they'd make this fire on every completion.
+- **Detection:** per-pid watermark = the breakthrough-style signature, plus `max(created_at)` of material facts. The `created_at` comparison is the actual staleness predicate (step planned before the evidence existed); the signature diff is just the cheap gate that evidence changed at all. Both are needed: signature-only fires when nothing in the queue predates the evidence (harmless no-op decide); timestamp-only can't distinguish re-observed facts.
+- **Cooldown:** **bypass**, same as breakthrough. The entire premise is that evidence invalidated the plan; honoring a 60–900s cooldown lets stale steps dispatch during the wait, defeating the point. But give it its own lightweight re-fire guard (below) since it will fire more often than breakthrough.
+- **proposal_headroom:** do **not** require it. A full/saturated queue is precisely when abandon/reprioritize via `step_updates` is most valuable. Requiring headroom would disable the trigger exactly when pruning matters most.
+
+**Marker consumption (loop safety):**
+
+1. On dispatch of an evidence-replan decide, snapshot `_last_decided_evidence_sig[pid] = material_sig(pid)` and record `_last_evidence_replan_fact_watermark[pid] = current material-fact max(created_at)`.
+2. **Consume on dispatch, not on success** — a zero-yield or errored decide must still consume the marker, otherwise an unchanged fact set re-fires forever.
+3. Re-fire only requires the *signature to change again* (new material fact arrived) — a repeated decide over identical facts cannot re-fire because the sig equals the watermark.
+4. Cost guard: batch the evaluation. Evaluate the trigger once per **completion-drain event** (after a batch of step completions is folded into the graph), or on a short 2–5s debounce — never per completed step. If N consecutive evidence-replan decides yield no abandons and no new proposals, back off (reuse the low-yield ladder: 60→120→240s) to cap decide spend on chatty material facts.
+
+This is deliberately a sibling of the breakthrough trigger — same sig source, same bypass semantics — differing only in the added `created_at` predicate and the no-headroom requirement.
+
+## Q4 — O2 mechanics (moot, but for the record)
+
+If forced: skip unclaimed steps with `created_at < newest_fact.created_at` during dispatch while an evidence-replan decide is pending; unblock when the decide completes. Deadlock avoidance requires a timer (dispatch held steps after X seconds regardless) — and that timer fallback is indistinguishable from O5-with-extra-steps, at the cost of a hold state machine, dispatch-order special-casing, and idle slots whenever the decide is rate-limited. Every escape hatch collapses back into the problem O2 was meant to solve. Don't build it.
+
+## Q5 — Prompt and Phase 3
+
+**Prompt:** add one clause to the v2 decide prompt's pruning instruction, e.g.:
+
+> "Pay particular attention to queued Steps that were planned before recently-added Facts/findings; they may rest on assumptions that no longer hold. Abandon them if the new evidence makes them obsolete, and propose higher-value replacements."
+
+Cheap, and it points the model at exactly the population the trigger surfaces.
+
+**Phase 3 (cap 12, buffer 5):** the answer gets *stronger*, not different. Larger cap → longer in-flight horizon → more evidence per planning epoch → both more frequent staleness and bigger stale windows. Two adjustments:
+
+- Keep **BUFFER at 4** (O4) despite the plan to go to 5 — the marginal latency win of the 5th buffered step is small; the marginal staleness exposure is not.
+- The evidence-replan backoff ladder (Q3.4) matters more, since material-fact arrival rate rises with concurrency.
+
+## Q6 — Minimal ranked change set
+
+1. **Code — evidence-replan trigger** (~30–50 lines): per-pid `_last_decided_evidence_sig` + `_last_evidence_replan_fact_watermark`, evaluated on completion-drain, bypassing cooldown, no headroom requirement, own backoff ladder. Add `evidence_replan` to the `needs_decide` demand disjunction alongside `breakthrough`.
+2. **Prompt — one clause** in decide v2 (Q5 text).
+3. **Test:** 8 running + 4 queued; complete the running steps with new *supported* facts (not observation-only); assert (a) an evidence-replan decide fires without the queue dropping below LOW_WATER, (b) it can abandon the pre-evidence queued steps, (c) a second completion batch with *observation-only* facts does **not** fire it, (d) a zero-yield evidence-replan decide consumes the marker (no re-fire on unchanged facts), (e) backoff engages after consecutive no-change decides.
+4. **Config:** pin BUFFER = 4 for Phase 3; add a comment documenting why it doesn't scale with the cap.
+5. **Schema:** none — reuse the breakthrough tuple and existing `created_at` fields; no migrations.
+
+Total: one trigger, one prompt line, one test file, one constant. Everything else is deliberately left to the existing top-up/breakthrough/revalidation machinery, which this complements rather than replaces.

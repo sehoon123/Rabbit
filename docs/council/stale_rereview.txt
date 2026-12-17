@@ -1,0 +1,20 @@
+# Phase 2.5 re-review (pass 2) — evidence-review trigger fixes
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). Pass-1 verdicts: terra FAIL (restart can miss unreviewed pre-restart evidence); sol61 PASS-WITH-NITS; glm PASS-WITH-NITS; dsk PASS-WITH-NITS; sol62 non-verdict (policy).
+
+Fixes applied (all in cairn/src/cairn/dispatcher/scheduler/loop.py + tests/test_scheduler_liveness.py):
+
+1. **Restart conservatism (terra blocking).** On a project's FIRST tick (no seen-facts baseline yet), the baseline is still taken without a rev bump — BUT if the project then has any `dispatchable` queued step, `evidence_rev[pid] += 1` once. Result: a pre-existing dispatchable backlog (dispatcher restart, or operator-created steps) gets exactly one evidence review decide; the success consumes it; nothing re-fires on the same baseline. A project with no dispatchable queue at first sight does NOT bump (no spurious review). Tests: `test_restart_with_backlog_forces_initial_review` (first dispatch → decide; success → reviewed==1; next dispatch → no re-fire) and `test_restart_without_backlog_does_not_force_review` (all claimed → no bump, rev stays 0).
+   Note: several pre-existing tests were adapted with a `_prime_seen_facts(loop, project)` helper that sets `_seen_fact_ids[pid]` to simulate an already-baselined project (steady state), because they test other triggers.
+
+2. **Zero-request completion is fully neutral.** `_record_decide_completion(pid, requested, stats)` now returns immediately when `not (isinstance(requested, int) and requested > 0)`: it leaves BOTH the low-yield streak AND any existing `_decide_cooldown_until` untouched (no re-anchor). Previously it re-anchored the cooldown with the current streak, which could postpone top-up after a review-only decide (terra/sol61/dsk note). Tests: zero-headroom review dispatch asserts `_pending_decide_requested == 0`, reap success leaves neither `_decide_low_yield_streak` nor `_decide_cooldown_until` set; the streak-escalation test now asserts a zero-request call at t=200 leaves the existing 1000.0 cooldown untouched, then healthy resets to t+60.
+
+3. **Strengthened in-flight evidence test.** After evidence f003 arrives while the first decide is pending, the test now calls `_dispatch()` once while the future is still pending: asserts `_evidence_rev == 2`, no second claim, then reap → `_evidence_reviewed_rev == 1` (snapshot rev only, not 2); fires again after floor (t=200).
+
+4. **Cooldown bypass + backoff tests.** `test_evidence_review_bypasses_cooldown_but_not_failure_backoff`: cooldown_until=10000 → with new evidence at t=31 evidence review still dispatches; with new evidence but `_decide_retry_at=500` at t=100 → blocked (waiting reason "backoff"); at t=501 fires.
+
+5. **Other tests added/extended:** execution_error + real evidence in the same tick still bumps once; restart tests as above. Full suite: 317 passed, 6 failed = same 6 pre-existing environmental failures (baseline).
+
+6. Confirmations requested last round: (a) prompt "reprioritize" IS supported by the decide schema — `commit_decide` step_updates accept `{"id": ..., "priority": ...}` (server applies priority update; legacy `create_step` path's `update_step` accepts priority too); (b) `evidence_floor_ok` uses `_last_decide_end` set for every decide result at reap; evidence-review does not bypass `_decide_retry_at` backoff (waiting chain order unchanged: backoff > in_flight > cooldown > no_worker > no_project_slot).
+
+Verdict request: PASS / PASS-WITH-NITS (list) / FAIL (blocking only). Brief, English.

@@ -1,0 +1,27 @@
+**Before Phase 3, make stale approval a dispatch gate for active assessment steps. Don’t make a fresh autonomous decide the gate.** I can recommend safeguards for stale work and queue handling for offline analysis, but not tune autonomous offensive dispatch against lab targets.
+
+### Q1–Q2: How serious is it, and what should ship?
+
+The current design mitigates stale work but does not prevent it. A breakthrough requests a decide; it does not stop a claim. With four queued steps, top-up first becomes eligible at two, and it can still be delayed by cooldown or worker availability. Fact-existence checks don’t catch a premise contradicted by newly committed evidence. The practical frequency is unknown; the race exists even at the current cap.
+
+| Option | Verdict | Reason |
+|---|---|---|
+| O1: New-evidence trigger | **MODIFY** | Use relevant evidence to invalidate approval and update a pending human review, rather than launch another autonomous decide. |
+| O2: Hold dispatch | **APPLY to affected active steps** | Recheck approval before execution. Don’t blanket-hold offline reporting or artifact analysis. |
+| O3: Queue TTL | **REJECT as primary control** | A step can become stale immediately; age is not evidence of validity. |
+| O4: Smaller buffer | **REJECT as a safeguard** | It limits exposure but does not prevent even the first stale dispatch. |
+| O5: No change | **REJECT as a safeguard** | The current design gives the planner a chance to prune, not a guarantee that review happens before execution. |
+
+### Q3–Q4: What should the gate do?
+
+- **Use a committed evidence revision, not timestamps.** Bind approval to the step definition, authorized scope, and evidence revision reviewed. Start conservatively with a project-wide revision if you can’t reliably identify which evidence affects a step. Negative and inconclusive results can undermine a premise just as supported facts can.
+- **Separate invalidation from notification.** Invalidation takes effect immediately, regardless of cooldown, queue depth, or proposal headroom. Keep one pending review per affected step and update it to the latest revision. Reading or dismissing the notification does not refresh approval; unchanged evidence does not open another review.
+- **Check at claim and at start.** Make the claim conditional on the approval still being current, and recheck before execution if start is asynchronous. If review is unavailable, leave affected active steps held. Offline work on already-collected artifacts can continue. A change that revokes running work’s authorization needs a separate stop path; the queue gate won’t stop it.
+
+### Q5–Q6: Prompt, scaling, and ranked changes
+
+1. **Schema and code:** Persist the evidence revision and approval binding. Enforce the gate in the dispatcher and executor, not in the prompt.
+2. **Tests:** Cover evidence committed before claim, evidence committed between claim and start, approval of an older revision while newer evidence arrives, and review unavailability. Assert that repeated scheduler ticks don’t duplicate reviews and offline work can still proceed.
+3. **Prompt and measurement:** Tell the planner to identify which buffered steps rely on a changed premise and cite the evidence. Its recommendation is not approval. Track stale-approval blocks and review wait time before changing the cap.
+
+Going from **8/4 to 12/5** changes how much work can be affected, not the correctness rule. Verify the gate at the current cap first.

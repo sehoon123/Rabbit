@@ -1,0 +1,15 @@
+## Verdict: FAIL
+
+**Blocking: restart can permanently miss unreviewed evidence.** If a Fact arrives after the last decide but before shutdown, the first tick after restart puts it in the baseline without bumping the revision. With a full backlog and no other decide trigger, those queued Steps can proceed without a review. Baseline initialization avoids redundant reviews, but it is not conservative for stale-backlog safety.
+
+Persist the review watermark across restarts, or force one initial review when a project starts with a dispatchable backlog. If restart recovery is explicitly out of scope for this rollout, this blocker can be waived.
+
+### Other findings
+
+- **Floor and watermark:** For observed, append-only Fact IDs, snapshotting the revision and acknowledging it only on success preserves evidence arriving during a decide. A successful top-up decide can itself consume the revision; a follow-up review is needed only for evidence outside its snapshot.
+- **Rate limit:** The 30-second floor limits the *evidence-review trigger*, not all decides. Top-up, drain, breakthrough, or starvation demand may dispatch earlier. Reap time, rather than actual task completion time, anchors the floor.
+- **Zero headroom:** The stated zero-request behavior leaves the yield streak unchanged, but it is not entirely without interference: re-anchoring an existing cooldown can delay ordinary top-up demand. Repeated review-only decides could keep extending that cooldown. Consider preserving the existing cooldown for zero-request completions.
+- **Failure:** Evidence remains unacknowledged. For an evidence-only retry, eligibility is after **both** the retry deadline and floor deadline—effectively their maximum, not their sum. Another demand trigger can retry after backoff without waiting for the evidence floor.
+- **Coverage:** Add a restart-with-pending-evidence test, exact floor/backoff boundary tests, and a zero-request cooldown test. Also test the real context builder: the new tests stub it, so they do not establish that the evidence acknowledged by a successful decide was actually present in its prompt. Cancellation/rejection and two-project isolation are useful additions.
+
+This review is based on the attached diff and stated existing behavior; I could not independently verify the suite or omitted helper implementations.

@@ -1,0 +1,10 @@
+
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="bash">
+<｜DSML｜ parameter name="command" string="true">cd /c/Users/sehun0519/Rabbit && ls && git status --short && git log --oneline -5</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="bash">
+<｜DSML｜ parameter name="command" string="true">cd /c/Users/sehun0519/Rabbit && grep -n "_seen_fact_ids\|_evidence_rev\|_evidence_reviewed_rev\|dispatchable\|_prime_seen_facts\|first_evidence_sight" -r . --include=*.py | head -100</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>

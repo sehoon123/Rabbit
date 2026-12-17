@@ -1,0 +1,14 @@
+# Phase 2.5 re-review (pass 3)
+
+Autonomous multi-agent security assessment (authorized HTB-style labs). Pass-2: terra FAIL (startup evidence could still be missed if the first tick had no dispatchable steps but work became dispatchable later, e.g. dead predecessor's claimed steps after lease expiry); glm PASS-WITH-NITS (same residual + test isolation nit); sol61 PASS; dsk's reply was malformed (tool-call markup, no verdict).
+
+Fix applied (loop.py):
+- On a project's FIRST sight (no `_seen_fact_ids` baseline yet), the baseline is taken AND `evidence_rev[pid] += 1` unconditionally (was: only when dispatchable existed). The baseline stays marked unreviewed (reviewed_rev starts 0) until SOME successful decide consumes snapshot revision 1.
+- Trigger is unchanged: `bool(dispatchable) and current_evidence_rev > reviewed_rev and (last_decide_end is None or now - last_decide_end >= 30s)`.
+- Effect: if the first tick has no dispatchable backlog (e.g. all steps still claimed by a dead predecessor's live lease), nothing fires immediately; when a step later becomes dispatchable (lease expiry -> unclaimed), the still-unreviewed baseline (1 > 0) triggers exactly one evidence review; success consumes it (reviewed=1) and nothing re-fires.
+- `_prime_seen_facts(loop, project)` test helper pre-seeds `_seen_fact_ids[pid]` to simulate an already-baselined project (rev stays 0, no startup bump) in tests covering other triggers; added to `test_low_water_top_up_dispatches_decide_with_claimable_step` and `test_breakthrough_triggers_early_decide_even_with_unclaimed_steps` (glm test-isolation nit).
+- New/updated test: `test_restart_without_backlog_reviews_when_work_becomes_dispatchable` — first tick with all steps claimed: decide_claims 0, `_evidence_rev == 1`; then one step's worker cleared → dispatch: decide_claims 1; success → `_evidence_reviewed_rev == 1`; next dispatch no re-fire.
+- Unused `first_evidence_sight` variable removed.
+- Full suite: 317 passed, 6 failed = same 6 pre-existing environmental failures (baseline).
+
+Verdict request: PASS / PASS-WITH-NITS (list) / FAIL (blocking only). Brief, English. Do not emit tool-call markup; answer in plain text only.

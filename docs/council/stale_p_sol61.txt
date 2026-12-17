@@ -1,0 +1,64 @@
+## Verdict: **PASS-WITH-NITS**
+
+**No blocking defect found in the supplied diff.** The revision/watermark design preserves evidence arriving during a decide and avoids repeatedly reviewing the same observed facts.
+
+Scope: review of the attached diff; I have not independently run the suite or inspected unchanged code.
+
+### Q1. Revision, watermark, and floor correctness
+
+In `cairn/src/cairn/dispatcher/scheduler/loop.py`:
+
+- **Revision tracking is sound for immutable, uniquely identified facts.** Updating the seen set for all facts prevents duplicate and `execution_error` facts from repeatedly bumping the revision.
+- **Acknowledging the dispatch-time revision is correct.** Successful completion consumes only that snapshot; evidence observed afterward remains pending.
+- **Baseline behavior is acceptable for this scoped, best-effort mitigation**, but it is conservative about scheduling churn—not stale-work prevention. Existing evidence does not itself trigger review after restart; it can still be reviewed by a subsequent ordinary decide. A previously full stale queue can execute before that happens.
+- **Using any decide completion for the floor is reasonable.** One correction to the example: if a top-up decide captured the new evidence, its success already consumes that revision, so no additional review is needed. Only evidence beyond its snapshot remains eligible after the floor.
+- **Headroom zero is correctly eligible in the new trigger.** The unchanged requested-count/completion implementation is not included, so I cannot independently confirm its internals. Under the stated zero-request behavior, the streak remains unchanged.
+
+There is one intentional interaction: re-anchoring yield cooldown after a zero-request review can postpone later ordinary top-ups. That is not streak corruption, but it is scheduling interference worth acknowledging.
+
+### Q2. Review-only decides and rate limiting
+
+**Yes, successful review-only decides should count toward the floor.** Otherwise, zero-proposal reviews could repeatedly bypass yield cooldown as evidence arrives.
+
+With continuously pending evidence and available admission capacity, evidence-triggered starts are separated by roughly **decide duration + 30 seconds**. Worker availability, project admission, retry backoff, and tick timing can increase that interval.
+
+This is not a global rate limit on all decides: other demand paths can still dispatch sooner.
+
+### Q3. Failure semantics
+
+The shown reap logic is correct:
+
+- Pending revision is removed.
+- Failed completion does not advance the reviewed watermark.
+- Completion anchors the floor.
+- The evidence remains eligible for retry.
+
+The effective next eligibility is approximately:
+
+```text
+max(last_decide_end + 30s, decide_retry_at)
+```
+
+—not the sum of both delays. Existing admission guards must also pass. This is a reasonable retry policy.
+
+### Q4. Tests and nonblocking nits
+
+The seven tests provide good core coverage. I would add these focused checks:
+
+1. **Exercise observation while genuinely in flight.**  
+   In `cairn/tests/test_scheduler_liveness.py`, the current “arriving during decide” test appends evidence during the future’s lifetime but does not dispatch again until after reap. Add a dispatch while the future remains pending; assert revision advances, no second decide starts, and success acknowledges only the earlier revision.
+
+2. **Verify zero-headroom completion behavior, not just dispatch.**  
+   Assert rendered headroom/requested count is zero, reap success, and check that the low-yield streak is unchanged and cooldown follows the intended policy.
+
+3. **Test pending evidence across blocked admission and exact timing boundaries.**  
+   At least one no-worker/project-slot case should demonstrate eventual review without another fact arriving. Test just before and exactly at the floor; separately test retry backoff longer than the floor.
+
+4. **Document and test startup semantics.**  
+   Existing facts should not trigger review under the chosen policy. Conversely, the first new fact is immediately eligible when there has been no previous decide completion—the floor is not a startup delay.
+
+The full-suite baseline claim is useful context, but these tests do not independently establish cancellation/rejection behavior or cross-project isolation.
+
+### Q5. Final assessment
+
+**PASS-WITH-NITS.** Ship O1 with the stated best-effort restart semantics. Keeping **BUFFER=4** for initial Phase 3 rollout remains appropriate; collect pruning and stale-step execution telemetry before increasing it.

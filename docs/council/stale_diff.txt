@@ -1,0 +1,307 @@
+diff --git a/cairn/src/cairn/dispatcher/prompts/v2/decide.md b/cairn/src/cairn/dispatcher/prompts/v2/decide.md
+index f528cac..1d72a0b 100644
+--- a/cairn/src/cairn/dispatcher/prompts/v2/decide.md
++++ b/cairn/src/cairn/dispatcher/prompts/v2/decide.md
+@@ -8,7 +8,7 @@ You direct an authorized security assessment campaign. Inspect the project graph
+ - **Treat `# Worker capacity` as a ceiling, not a quota**: propose only distinct, non-overlapping Steps (up to the smaller of proposal headroom and `{max_steps}`; headroom may buffer queued work even when no execute slots are free now)—avoid duplicates of recent/open Steps, parallel mutators on one resource, stacking heavy/blocking load onto one shared bottleneck or execution channel, or destructive/credential-resetting Steps while siblings rely on that access; distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid.
+ - **Evidence hierarchy**: direct target observations outweigh third-party notes or tags—never drive multi-step campaigns from unverified external claims. A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; an `inconclusive` label alone rules out nothing. Do not infer closure from prose that names no tested condition.
+ - **Leverage existing assets**: build on `# Acquired Capabilities` (cite their Fact IDs in `from`) and `# Findings`; use `read` on `artifact/<id>` paths when truncated Facts need verification.
+-- **Prune dead ends cleanly**: let healthy running (`in flight`) Steps finish; abandon only Steps you can justify as obsolete or unrecoverable.
++- **Prune dead ends cleanly**: let healthy running (`in flight`) Steps finish; abandon only Steps you can justify as obsolete or unrecoverable. Queued Steps planned before newer evidence may rest on outdated assumptions: keep still-valid ones, prune or reprioritize those the new evidence makes obsolete.
+ - **Protect target health**: when Facts or `# Stability` show a service hanging, timing out, rate-limiting, locking out, or failing under load, stop fanning out onto it—keep at most one lightweight probe.
+ - **Write boundary-scoped, autonomous Steps**: specify one hypothesis or trust/access-boundary transition, target surface, a success criterion decidable either way under the Step's own methods (it describes what the Fact will contain, not a claim that the surface is closed), and `from` Fact IDs—let Execute choose concrete commands. Avoid speculative multi-stage mandates ("finish the goal") when unknown stages remain; bundle Goal completion only when it sits directly behind the current boundary. Every Step must be executable now from existing Facts—never propose Steps waiting/polling for an in-flight/open Step's output.
+ 
+diff --git a/cairn/src/cairn/dispatcher/scheduler/loop.py b/cairn/src/cairn/dispatcher/scheduler/loop.py
+index ca16db3..6e3859a 100644
+--- a/cairn/src/cairn/dispatcher/scheduler/loop.py
++++ b/cairn/src/cairn/dispatcher/scheduler/loop.py
+@@ -33,6 +33,7 @@ DECIDE_READY_BUFFER = 4
+ DECIDE_COOLDOWN_BASE_SECS = 60.0
+ DECIDE_COOLDOWN_MAX_SECS = 900.0
+ DECIDE_COOLDOWN_MAX_STREAK = 4
++EVIDENCE_REVIEW_FLOOR_SECS = 30.0
+ 
+ 
+ def _decide_low_water(project_limit: int) -> int:
+@@ -94,8 +95,13 @@ class DispatcherLoop:
+         self._pending_decide_breakthrough: dict[str, tuple] = {}
+         self._pending_decide_requested: dict[str, int] = {}
+         self._pending_decide_stats: dict[str, dict] = {}
++        self._pending_decide_rev: dict[str, int] = {}
+         self._decide_cooldown_until: dict[str, float] = {}
+         self._decide_low_yield_streak: dict[str, int] = {}
++        self._last_decide_end: dict[str, float] = {}
++        self._seen_fact_ids: dict[str, set] = {}
++        self._evidence_rev: dict[str, int] = {}
++        self._evidence_reviewed_rev: dict[str, int] = {}
+         self._decide_retry_at: dict[str, float] = {}
+         self._decide_retry_count: dict[str, int] = {}
+         self._decide_waiting: dict[str, dict] = {}
+@@ -178,15 +184,25 @@ class DispatcherLoop:
+                 breakthrough_sig = pending_breakthroughs.pop(pid, None)
+                 requested = getattr(self, "_pending_decide_requested", {}).pop(pid, None)
+                 stats = getattr(self, "_pending_decide_stats", {}).pop(pid, None)
++                pending_rev = getattr(self, "_pending_decide_rev", {}).pop(pid, None)
+                 pending_starvation = getattr(self, "_pending_starvation_prev", {})
+                 had_starvation = pid in pending_starvation
+                 prev_starvation = pending_starvation.pop(pid, None)
+                 getattr(self, "_decide_dispatched_at", {}).pop(pid, None)
++                last_end = getattr(self, "_last_decide_end", None)
++                if last_end is None:
++                    last_end = self._last_decide_end = {}
++                last_end[pid] = time.monotonic()
+                 if result == "success":
+                     if breakthrough_sig is not None:
+                         if not hasattr(self, "_last_decided_breakthrough"):
+                             self._last_decided_breakthrough = {}
+                         self._last_decided_breakthrough[pid] = breakthrough_sig
++                    if pending_rev is not None:
++                        reviewed_map = getattr(self, "_evidence_reviewed_rev", None)
++                        if reviewed_map is None:
++                            reviewed_map = self._evidence_reviewed_rev = {}
++                        reviewed_map[pid] = pending_rev
+                     self._decide_retry_count.pop(pid, None)
+                     self._decide_retry_at.pop(pid, None)
+                     self._record_decide_completion(pid, requested, stats)
+@@ -416,7 +432,10 @@ class DispatcherLoop:
+             "_decide_retry_at", "_decide_retry_count",
+             "_last_decided_breakthrough", "_pending_decide_breakthrough",
+             "_pending_decide_requested", "_pending_decide_stats",
++            "_pending_decide_rev",
+             "_decide_cooldown_until", "_decide_low_yield_streak",
++            "_last_decide_end",
++            "_seen_fact_ids", "_evidence_rev", "_evidence_reviewed_rev",
+             "_decide_waiting", "_last_signature",
+             "_signature_since", "_last_starvation_at", "_pending_starvation_prev",
+             "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
+@@ -553,9 +572,29 @@ class DispatcherLoop:
+         step_retry_counts = getattr(self, "_step_retry_count", {})
+         step_retry_times = getattr(self, "_step_retry_at", {})
+         active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
++        fact_ids = {fact.id for fact in project.facts}
++        # Evidence revision: bump once per tick when new assessment-evidence facts
++        # arrive (execution_error facts are infrastructure noise, not evidence).
++        seen_fact_ids = getattr(self, "_seen_fact_ids", None)
++        if seen_fact_ids is None:
++            seen_fact_ids = self._seen_fact_ids = {}
++        evidence_rev_map = getattr(self, "_evidence_rev", None)
++        if evidence_rev_map is None:
++            evidence_rev_map = self._evidence_rev = {}
++        seen_facts = seen_fact_ids.get(summary.id)
++        if seen_facts is None:
++            seen_fact_ids[summary.id] = set(fact_ids)
++        else:
++            new_evidence = any(
++                fact.id not in seen_facts
++                and getattr(fact, "kind", None) != "execution_error"
++                for fact in project.facts
++            )
++            seen_facts.update(fact_ids)
++            if new_evidence:
++                evidence_rev_map[summary.id] = evidence_rev_map.get(summary.id, 0) + 1
+         # Dispatch-time revalidation: an unclaimed step whose cited facts are gone
+         # can never run; abandon it (best effort) and exclude it from dispatch this tick.
+-        fact_ids = {fact.id for fact in project.facts}
+         for step in project.steps:
+             if (
+                 step.to is None
+@@ -710,7 +749,19 @@ class DispatcherLoop:
+             len(dispatchable) < _decide_low_water(snap.project_limit)
+             and snap.proposal_headroom > 0
+         )
+-        bypass_cooldown = breakthrough_pending or starving
++        current_evidence_rev = evidence_rev_map.get(summary.id, 0)
++        reviewed_rev = getattr(self, "_evidence_reviewed_rev", {}).get(summary.id, 0)
++        last_decide_end = getattr(self, "_last_decide_end", {}).get(summary.id)
++        evidence_floor_ok = (
++            last_decide_end is None
++            or now - last_decide_end >= EVIDENCE_REVIEW_FLOOR_SECS
++        )
++        evidence_review = (
++            bool(dispatchable)
++            and current_evidence_rev > reviewed_rev
++            and evidence_floor_ok
++        )
++        bypass_cooldown = breakthrough_pending or starving or evidence_review
+         cooldown_until = getattr(self, "_decide_cooldown_until", {})
+         cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
+         demand = drain or top_up or bypass_cooldown
+@@ -744,6 +795,7 @@ class DispatcherLoop:
+                         reserved_worker_name=worker.name,
+                     )
+                     execute_capacity = (reserved_snap.free, reserved_snap.report_total)
++                    snapshot_rev = current_evidence_rev
+                     decide_max_steps = getattr(
+                         getattr(getattr(self.config, "tasks", None), "decide", None),
+                         "max_steps",
+@@ -798,6 +850,9 @@ class DispatcherLoop:
+                         if not hasattr(self, "_pending_decide_stats"):
+                             self._pending_decide_stats = {}
+                         self._pending_decide_stats[summary.id] = stats
++                        if not hasattr(self, "_pending_decide_rev"):
++                            self._pending_decide_rev = {}
++                        self._pending_decide_rev[summary.id] = snapshot_rev
+                         if not hasattr(self, "_decide_dispatched_state"):
+                             self._decide_dispatched_state = {}
+                         if not hasattr(self, "_decide_dispatched_at"):
+diff --git a/cairn/tests/test_scheduler_liveness.py b/cairn/tests/test_scheduler_liveness.py
+index f1f9c0a..337d304 100644
+--- a/cairn/tests/test_scheduler_liveness.py
++++ b/cairn/tests/test_scheduler_liveness.py
+@@ -154,6 +154,11 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
+     loop._pending_decide_stats = {}
+     loop._decide_cooldown_until = {}
+     loop._decide_low_yield_streak = {}
++    loop._pending_decide_rev = {}
++    loop._last_decide_end = {}
++    loop._seen_fact_ids = {}
++    loop._evidence_rev = {}
++    loop._evidence_reviewed_rev = {}
+     return loop
+ 
+ 
+@@ -1125,3 +1130,144 @@ def test_revalidation_patch_failure_still_excludes_step(monkeypatch) -> None:
+     assert project.steps[0].abandoned is True
+     assert loop.client.step_claims == 0
+     assert len(loop.client.step_updates) == 1
++
++
++def test_evidence_review_triggers_with_full_queue(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 2)  # queue at LOW_WATER (3) -> top-up quiet
++    loop = _loop(project, task_type="decide")
++
++    loop._dispatch()  # baseline fact set observed
++    assert loop.client.decide_claims == 0
++
++    project.facts.append(SimpleNamespace(id="f002", description="new observation", kind="observation"))
++    now[0] = 31.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++
++
++def test_evidence_review_floor_and_success_consumption(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 2)
++    loop = _loop(project, task_type="decide")
++    loop._dispatch()  # baseline
++
++    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
++    now[0] = 100.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++    next(iter(loop.futures)).set_result("success")
++    now[0] = 101.0
++    loop._reap()
++    assert loop._evidence_reviewed_rev["project-1"] == 1
++
++    # Success consumed the snapshot revision: same evidence does not re-fire.
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++
++    # New evidence: the 30s floor from the last decide completion blocks early review.
++    project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
++    now[0] = 110.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++    now[0] = 132.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 2
++
++
++def test_execution_error_fact_does_not_trigger_evidence_review(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 2)
++    loop = _loop(project, task_type="decide")
++    loop._dispatch()  # baseline
++
++    project.facts.append(SimpleNamespace(id="f002", description="boom", kind="execution_error"))
++    now[0] = 100.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 0
++
++
++def test_evidence_arriving_during_decide_stays_pending(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 2)
++    loop = _loop(project, task_type="decide")
++    loop._dispatch()  # baseline
++
++    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
++    now[0] = 100.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++    # Evidence arrives while the decide is in flight: not covered by its snapshot.
++    project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
++    now[0] = 150.0
++    next(iter(loop.futures)).set_result("success")
++    loop._reap()
++    assert loop._evidence_reviewed_rev["project-1"] == 1
++
++    now[0] = 200.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 2
++
++
++def test_evidence_review_requires_queued_step(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 4)
++    for step in project.steps:
++        step.worker = "other-worker"  # all claimed -> no dispatchable queued step
++    loop = _loop(project, task_type="decide")
++
++    loop._dispatch()  # baseline; top-up suppressed (occupied 5, headroom 0)
++    assert loop.client.decide_claims == 0
++
++    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
++    now[0] = 100.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 0
++
++
++def test_evidence_review_fires_at_zero_proposal_headroom(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 4, worker="other-worker")
++    loop = _loop(project, task_type="decide")  # s001 unclaimed, s002..s005 claimed
++
++    loop._dispatch()  # baseline: occupied 4 + queue 1 = 5 -> headroom 0, no top-up
++    assert loop.client.decide_claims == 0
++
++    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
++    now[0] = 100.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++
++
++def test_failed_evidence_review_does_not_consume_review(monkeypatch) -> None:
++    now = [0.0]
++    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
++    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
++    project = _add_steps(_project(), 2)
++    loop = _loop(project, task_type="decide")
++    loop._dispatch()  # baseline
++
++    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
++    now[0] = 100.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 1
++    next(iter(loop.futures)).set_result("failed")
++    loop._reap()
++    assert "project-1" not in loop._evidence_reviewed_rev  # evidence remains unreviewed
++
++    # After the failure backoff and the 30s floor, the same evidence retries.
++    now[0] = 140.0
++    loop._dispatch()
++    assert loop.client.decide_claims == 2

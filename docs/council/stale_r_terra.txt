@@ -1,0 +1,5 @@
+**FAIL — based on the described logic; I could not inspect the code.**
+
+Restart evidence can still be missed if the first tick has no dispatchable steps, but a backlog becomes dispatchable later without new fact IDs. If no ordinary decide runs in between, the baseline has already absorbed the pre-restart evidence and no review is triggered.
+
+Keep startup evidence marked unreviewed until a successful decide, and trigger review when a dispatchable backlog first appears. Add a test covering that transition.
