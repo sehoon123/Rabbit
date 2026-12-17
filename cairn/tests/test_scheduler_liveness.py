@@ -1030,10 +1030,10 @@ def test_top_up_waits_on_cooldown_and_breakthrough_bypasses(monkeypatch) -> None
 def test_low_yield_streak_escalates_and_resets_on_healthy(monkeypatch) -> None:
     now = [0.0]
     monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
-    loop = _loop(_project(), task_type="decide")  # low_water = max(3, ceil(1/4)) = 3
+    loop = _loop(_project(), task_type="decide")
     pid = "project-1"
 
-    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 4})
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 1})
     assert loop._decide_low_yield_streak[pid] == 0
     assert loop._decide_cooldown_until[pid] == 60.0
 
@@ -1042,11 +1042,11 @@ def test_low_yield_streak_escalates_and_resets_on_healthy(monkeypatch) -> None:
     assert loop._decide_cooldown_until[pid] == 120.0
 
     now[0] = 100.0
-    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 1})
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 0})
     assert loop._decide_low_yield_streak[pid] == 2
     assert loop._decide_cooldown_until[pid] == 340.0  # 100 + 240
 
-    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 2})
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 0})
     assert loop._decide_low_yield_streak[pid] == 3
     assert loop._decide_cooldown_until[pid] == 580.0  # 100 + 480
 
@@ -1064,8 +1064,8 @@ def test_low_yield_streak_escalates_and_resets_on_healthy(monkeypatch) -> None:
     assert loop._decide_low_yield_streak[pid] == 4
     assert loop._decide_cooldown_until[pid] == 1000.0
 
-    # Healthy (created >= min(low_water 3, requested 5)) resets the streak.
-    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 3})
+    # Any positive creation (even a single step) is healthy and resets the streak.
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 1})
     assert loop._decide_low_yield_streak[pid] == 0
     assert loop._decide_cooldown_until[pid] == 260.0  # 200 + 60
 
@@ -1386,3 +1386,116 @@ def test_evidence_review_bypasses_cooldown_but_not_failure_backoff(monkeypatch) 
     now[0] = 501.0
     loop._dispatch()
     assert loop.client.decide_claims == 2
+
+
+def test_empty_queue_evidence_review_fires_under_cooldown(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].worker = "other-worker"  # claimed -> queue empty, live work exists
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._decide_cooldown_until["project-1"] = 10_000.0
+
+    loop._dispatch()  # no fresh evidence: top-up waits on the cooldown
+    assert loop.client.decide_claims == 0
+
+    project.facts.append(SimpleNamespace(id="f002", description="neg obs", kind="negative_result"))
+    now[0] = 31.0
+    loop._dispatch()  # fresh evidence on an empty queue refills despite the cooldown
+    assert loop.client.decide_claims == 1
+
+
+def test_empty_queue_evidence_review_requires_active_work_and_headroom(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+
+    # (a) Only retry-exhausted unclaimed steps: active_open_steps empty -> no evidence bypass.
+    project = _project()
+    project.steps[0].failure_count = 3
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._decide_cooldown_until["project-1"] = 10_000.0
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 31.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+
+    # (b) Claimed steps fill limit+buffer (headroom 0) -> no empty-queue review.
+    now[0] = 0.0
+    project2 = _add_steps(_project(), 4, worker="other-worker")
+    project2.steps[0].worker = "other-worker"  # all 5 claimed -> headroom 1+4-5 = 0
+    loop2 = _loop(project2, task_type="decide")
+    _prime_seen_facts(loop2, project2)
+    loop2._decide_cooldown_until["project-1"] = 10_000.0
+    project2.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 31.0
+    loop2._dispatch()
+    assert loop2.client.decide_claims == 0
+
+
+def test_zero_yield_blocks_empty_queue_evidence_until_cooldown_expires(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].worker = "other-worker"
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    loop._pending_decide_stats["project-1"]["created_steps"] = 0
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()  # streak=1, cooldown = 100 + 120 = 220
+
+    project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
+    now[0] = 140.0  # floor ok (40s), but the zero-yield breaker defers to cooldown
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    assert loop._decide_waiting["project-1"]["reason"] == "cooldown"
+
+    now[0] = 221.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 2
+
+
+def test_queued_evidence_review_not_blocked_by_zero_yield_streak(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)  # queue at LOW_WATER -> top-up quiet
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._decide_low_yield_streak["project-1"] = 2
+    loop._decide_cooldown_until["project-1"] = 10_000.0
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 31.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_empty_queue_evidence_review_floor_boundary(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].worker = "other-worker"
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._decide_cooldown_until["project-1"] = 10_000.0
+    loop._last_decide_end["project-1"] = 100.0
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+
+    now[0] = 129.0  # 29s after last decide end: floor blocks the empty-queue review
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+
+    now[0] = 130.0  # exactly 30s: eligible
+    loop._dispatch()
+    assert loop.client.decide_claims == 1

@@ -263,8 +263,10 @@ class DispatcherLoop:
 
         ``requested`` is the proposal ceiling at dispatch (min(proposal_headroom,
         max_steps)); ``created`` is the post-dedup accepted step count reported by
-        the commit. A zero-request completion (maintenance/review-only decide) is
-        not measured: it leaves both the streak and any existing cooldown untouched.
+        the commit. Any positive creation resets the streak; only a zero-yield
+        completion escalates it. A zero-request completion (maintenance/review-only
+        decide) is not measured: it leaves both the streak and any existing
+        cooldown untouched.
         """
         if not (isinstance(requested, int) and requested > 0):
             return
@@ -276,9 +278,7 @@ class DispatcherLoop:
             cooldown_map = self._decide_cooldown_until = {}
         created = stats.get("created_steps") if isinstance(stats, dict) else None
         if isinstance(created, int):
-            low_water = _decide_low_water(self.config.runtime.max_project_workers)
-            healthy = created >= min(low_water, requested)
-            if healthy:
+            if created > 0:
                 streak_map[pid] = 0
             else:
                 streak_map[pid] = min(
@@ -771,13 +771,27 @@ class DispatcherLoop:
             last_decide_end is None
             or now - last_decide_end >= EVIDENCE_REVIEW_FLOOR_SECS
         )
+        cooldown_until = getattr(self, "_decide_cooldown_until", {})
+        # Empty-queue refill: no dispatchable work but live work exists (claimed or
+        # retry-eligible) and there is proposal headroom -> fresh evidence may refill.
+        # While the last measured decide had zero yield (streak>0) and its cooldown is
+        # still active, defer to cooldown to avoid information-less churn.
+        zero_yield_blocked = (
+            getattr(self, "_decide_low_yield_streak", {}).get(summary.id, 0) > 0
+            and now < cooldown_until.get(summary.id, 0.0)
+        )
+        empty_queue_refill = (
+            not dispatchable
+            and snap.proposal_headroom > 0
+            and bool(active_open_steps)
+            and not zero_yield_blocked
+        )
         evidence_review = (
-            bool(dispatchable)
-            and current_evidence_rev > reviewed_rev
+            current_evidence_rev > reviewed_rev
             and evidence_floor_ok
+            and (bool(dispatchable) or empty_queue_refill)
         )
         bypass_cooldown = breakthrough_pending or starving or evidence_review
-        cooldown_until = getattr(self, "_decide_cooldown_until", {})
         cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
         demand = drain or top_up or bypass_cooldown
         reasons: list[str] = []
