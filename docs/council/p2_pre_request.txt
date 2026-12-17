@@ -1,0 +1,90 @@
+Phase 2 PRE-IMPLEMENTATION council: V1 level-triggered refill + commit-time dedup + dispatch-time revalidation. Autonomous multi-agent security assessment (authorized HTB-style labs).
+
+## Shipped state (Phase 0a gate, 0a-2 snapshot, Phase 1 dedicated decide lane)
+
+- Config: 12 execute-only workers + `decide-1` ([decide]); `max_workers: 13`; `max_project_workers: 8` (Phase 3 → 12); `max_steps: 8`; `max_running_projects: 4`.
+- `CapacitySnapshot`: project_limit (=8 execute quota), report_total (=min(12,8)=8), running (execute futures), running_decide, claimed, unmatched_claimed, occupied (=|running_step_ids ∪ claimed_ids|), queued_ready (=len(dispatchable)), free (=max(0, min(worker_idle, global_idle, project_limit - occupied))), proposal_target (=max(0, free - queued_ready)).
+- Execute admission: `capacity>0 and project_slot_allowed and loop_snap.occupied >= project_limit → break`. Decide admission: worker available + capacity>0 + project_slot_allowed (max_running_projects clause only; decide does NOT consume the execute project quota).
+- Current `needs_decide` in `_dispatch_single_project`:
+  ```
+  active_open_steps = [claimed OR failure_count < recovery_attempts]
+  condition_b = not dispatchable and self.last_decided.get(pid) != signature
+  if condition_b: gate_snap = snapshot(...); gate_open = gate_snap.proposal_target > 0
+  actually_suppressed = condition_b and not gate_open and active_open_steps and not breakthrough and not starving
+    -> gate state + counter + log "decide (b) supply-gated ..."
+  needs_decide = (not active_open_steps) or (condition_b and gate_open) or breakthrough_pending or starving
+  ```
+  Waiting reasons today: backoff (failed-decide `_decide_retry_at`, failure path sets min(3*2^count, 60)), in_flight, no_worker, no_project_slot. `last_decided` currently updated in `_reap` only on decide success; `_pending_decide_signatures`/`_pending_decide_breakthrough`/`_pending_starvation_prev` are set at dispatch and consumed in `_reap`.
+- Starvation: `no_progress = bool(open_steps) and now - signature_times[pid] >= 900`; `starving = no_progress and now - starvation_times[pid] >= 600` (cooldown). `_last_signature`/`_signature_since` also feed `graph_age_seconds` for # Liveness.
+- Breakthrough: `(supported_facts, finding_ids, capability_ids)` tuple != `_last_decided_breakthrough[pid]`.
+- decide context builds `worker_capacity=(reserved_snap.proposal_target, reserved_snap.report_total)`; prompting renders:
+  `# Worker capacity: {idle_workers} of {total_workers} execute workers idle ({claimed} in flight, {queued} queued{stalled})`
+  and the v2 decide.md bullet says: "**Treat `# Worker capacity` as a ceiling, not a quota**: propose only distinct, non-overlapping Steps (up to idle capacity / `{max_steps}`)..."
+- `run_decide_task` (tasks/decide.py) commits via `client.commit_decide(pid, worker, mutations, identity=...)`; server returns `{"accepted": True, "created_steps": [...], "created_goals": [...]}`; run_decide_task returns "success"/"failed"/"rejected". Tests assert `outcome == "success"`.
+- Steps have `from_` (alias "from") fact-id list; project payload includes steps + facts each tick. `client.update_step(pid, sid, abandoned=True)` exists (PATCH). Open steps with inactive goal are filtered from open_steps.
+- `_reap()` runs before `_dispatch()` each tick; same thread.
+
+## Agreed prior guidance for Phase 2 (from the design rounds)
+
+V1 level-triggered refill with refinements: ① supply-deficit guard; ② cooldown anchored at decide END; ③ drain/breakthrough/starvation bypass backoff; ④ yield = post-dedup accepted steps vs requested deficit. LOW_WATER = max(3, ceil(0.25*capacity)) (=3 at cap 8 and cap 12); BUFFER=4 starting (cap 12 → 5 later). Backoff: effective cooldown 60→120→240→480→900 max, reset on healthy yield; deterministic threshold. Dedup at commit (dispatcher-side, exact normalized duplicates); dispatch-time deterministic revalidation (missing from-facts); revalidation drop must be visible to refill. Snapshot/report should show free slots and proposal headroom distinctly (design round suggested: "Execution slots free now: 0/8; Ready queue: 0; Desired additional queued work: 4"). No adaptive buffer, no model tiering, no separate subsystems.
+
+## DRAFT Phase 2 design — critique and answer
+
+P2-A TRIGGER (loop.py). Replace condition (b)/supply gate with:
+```python
+LOW_WATER = 3   # max(3, ceil(quarter of project_limit)) == 3 for caps 8 and 12
+BUFFER = 4      # ready-work buffer (target additions)
+proposal_headroom = max(0, project_limit + BUFFER - occupied - queued_ready)
+top_up = (
+    len(dispatchable) < LOW_WATER
+    and proposal_headroom > 0
+    and now >= cooldown_until[pid]         # anchored at last decide END; default 0
+)
+needs_decide = (not active_open_steps) or breakthrough_pending or starving or top_up
+```
+- `proposal_headroom` (new field in snapshot or computed from fields) replaces `proposal_target` as the exposed "how many more steps would fill capacity+buffer". Should the snapshot field `proposal_target` become `max(0, project_limit + BUFFER - occupied - queued_ready)` while `free` stays worker-available headroom? Note current `proposal_target` uses `free` (min worker_idle, global_idle, quota-occupied) — buffer logic wants quota-based headroom even when workers are busy (so refill can happen while 8/8 executing). Confirm formula and that decide's admission is separate (worker availability + capacity).
+- Cooldown state: `_decide_cooldown_until[pid]`, `_decide_low_yield_streak[pid]`. On decide completion (`_reap`): if result "success", compute yield at next `_dispatch_single_project` tick (see P2-C) then set cooldown = now + min(900, 60*2**streak); if healthy reset streak=0 → cooldown 60s. Drain/breakthrough/starvation bypass cooldown. First decide (no prior completion): cooldown_until absent → allowed.
+- What happens to the existing failure retry `_decide_retry_at` (min(3*2^count,60))? Keep separate from cooldown? Unify? (Draft: keep failure retry; it is orthogonal & untouched; cooldown only for successful completions.)
+- What happens to `condition_b`, `last_decided`, `_pending_decide_signatures`, `_decide_gate_state`/`_decide_gate_suppressed`/gate log? Draft: remove condition_b + gate state/counter/log; keep `last_decided`? Draft is to DELETE `last_decided`/`_pending_decide_signatures` (only used by condition_b) — but many tests assign `loop.last_decided = {}`. Alternatives: keep updating it harmlessly or remove + patch tests. Which is cleaner?
+- Waiting reason: add "cooldown" when top_up is blocked by cooldown? Or keep silent (waiting pops)? Existing reasons: backoff/in_flight/no_worker/no_project_slot. Draft: when needs_decide is false due only to cooldown, no waiting entry (keep waiting simple). Confirm.
+
+P2-B REPORT + PROMPT. With buffer headroom, `worker_capacity=(proposal_target, report_total)` now yields e.g. "4 of 8 execute workers idle (8 in flight, 0 queued)" — misleading "idle". Options:
+ (i) change the header template to distinguish: e.g. `# Worker capacity: {free} of {limit} execute slots free now ({claimed} in flight, {queued} queued) | proposal headroom: {headroom} (capacity + {BUFFER} buffer)` and adjust the v2 decide.md bullet "(up to idle capacity / {max_steps})" → e.g. "(up to the proposal headroom / {max_steps})";
+ (ii) pass headroom as the first number but keep the word "idle" (double-count risk), or reword the header number only;
+ (iii) don't change header/prompt; headroom only used for trigger (buffer may then be filled poorly because the model sees idle=0 and "(up to idle capacity)" → 0 proposals) — ineffective.
+ Draft leans (i). Question: exact header text + whether editing v2/decide.md is warranted now (prompt is carefully tuned; tests assert exact substring "# Worker capacity: 2 of 4 execute workers idle (1 in flight, 1 queued, 1 stalled)" in two places). NB: the decide prompt also says "(up to idle capacity / `{max_steps}`)" — with headroom=4 and idle=0 the model needs to know headroom is legitimate to propose into. Which scheme keeps "ceiling, not quota" intact and is simplest?
+
+P2-C YIELD MEASUREMENT. Proposal:
+- at decide dispatch: `_decide_step_baseline[pid] = frozenset(step.id for step in project.steps)` and `_decide_without_pending...`; in `_reap` for decide: set `_decide_just_finished[pid] = result`.
+- at next `_dispatch_single_project` tick (after get_project): if pid in `_decide_just_finished`: pop; created = len({s.id for s in project.steps} - baseline). healthy iff created >= ...what threshold? Options: (a) created >= min(LOW_WATER, requested_target_at_dispatch); (b) created >= 1 (only zero is low); (c) created > 0 AND >= half of requested. Requested target captured at dispatch (`_decide_requested[pid] = proposal_headroom shown`). Draft: healthy iff created >= min(LOW_WATER, requested) where requested>0; if requested==0 impossible (trigger requires headroom>0). For burst beyond request, fine.
+- On healthy: streak=0, cooldown=now+60; else streak+=1, cooldown=now+min(900, 60<<streak).
+- Should failed decides (result != success) also increment streak? Draft: no — existing `_decide_retry_at` retry backoff handles them; streak only from successful completions' yield.
+- Alternative: compute accepted from `commit_decide` response inside run_decide_task (returns created_steps) and communicate via... (tests assert run_decide_task == "success"). Baseline-diff avoids changing return contract. Which do you prefer?
+
+P2-D COMMIT-TIME DEDUP (tasks/decide.py, before commit_decide). Filter `mutations["steps"]`:
+- normalize(desc) = " ".join(desc.strip().lower().split()) (possibly strip trailing punctuation)
+- existing open step descriptions from `project.steps` where `to is None and not abandoned` → normalized set
+- drop proposals whose normalized description matches existing set OR an earlier proposal in the same batch; log dropped count.
+- Note: project is the snapshot fetched at decide start (may be slightly stale by commit — no other decide writes steps concurrently for this project).
+- Should dedup also match recently concluded steps? (Draft: no — open only; the model can legitimately re-propose after a concluded negative?) 
+- Should the comparison be only description, or normalized description + same from-set? (Draft: normalized description only.)
+- Where should it live: run_decide_task before calling client.commit_decide (mutations dict) — or server commit? Draft: dispatcher side (no server API changes).
+
+P2-E DISPATCH-TIME REVALIDATION. In `_dispatch_single_project`, after fetching project: for each open unclaimed step (to is None, not abandoned, goal active), if not set(step.from_) <= {f.id for f in project.facts}:
+- call `client.update_step(pid, step.id, abandoned=True)` (PATCH), log "dispatch revalidation dropped stale step project=%s step=%s from=%s", exclude from open_steps locally regardless (even if API fails?).
+- is missing from-facts the right/only deterministic check? (Council previously mentioned supersession/conflicts are not modeled; `from` facts are never deleted in the current DB schema? — verify: do facts get deleted? there is no delete endpoint likely; still defensive.)
+- "visible to the level trigger": dropped step decrements queue_ready & occupied → headroom/queue thresholds see it.
+
+P2-F STATE CLEANUP + TESTS. Add new dicts to `__init__` and `_clear_project_state`. Tests: rewrite liveness tests that encode condition_b semantics (there are ~8: signature-change fires decide only when no step claimable; decide-does-not-self-trigger-on-newly-created-open-steps; supply-gate-suppresses...; waiting-reason priority; etc.), add tests: top-up fires at queue<3 with headroom; no top-up when queue>=LOW_WATER or headroom==0; cooldown blocks top-up (bypass for drain/breakthrough/starvation); low-yield streak escalates cooldown & reset on healthy; headroom formula incl. busy workers (8/8 occupied → headroom 4); decide context header/values; dedup drops normalized duplicates (incl. in-batch) and preserves non-dupes; revalidation abandons missing-from-fact step and refusal to dispatch; boundary (missing-fact drop → trigger refill).
+
+## Questions
+
+Q1. P2-A: exact `needs_decide` formula — is `queue < LOW_WATER && proposal_headroom > 0 && cooldown_ok` right? What about `not dispatchable` (queue==0) case: covered by queue<LOW. And when all steps are claimed (queue 0) but occupied == project_limit and headroom = BUFFER(4) > 0 → top-up fires while saturated (intended, build buffer). Confirm. Any starvation/cooldown ambiguity (starvation already bypasses; but starving condition also has its own 600s cooldown)?
+Q2. P2-A cleanup: delete condition_b / last_decided / _pending_decide_signatures / gate state? Or keep? And is adding waiting reason "cooldown" worth it?
+Q3. P2-B: header + prompt wording decision — pick (i)/(ii)/(iii) or better. Should Phase 2 edit v2/decide.md? Exact suggested text.
+Q4. P2-C: yield baseline-diff vs commit-response; healthy threshold; failed decide handling; where state lives; cooldown formula.
+Q5. P2-D: dedup normalization/scope/placement.
+Q6. P2-E: revalidation scope and failure handling.
+Q7. P2-F: any tests/state keys I missed; anything about `_decide_backlog`/`_decide_dispatched_state` or `decide_running` reporting that should change with this phase?
+
+Answer in English. Be concrete and critical; flag over-engineering too.

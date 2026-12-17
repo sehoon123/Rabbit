@@ -1,0 +1,139 @@
+## Recommendation
+
+Proceed with the level-triggered design, with two important corrections:
+
+1. **Do not let a persistent drain condition bypass cooldown on every tick.** A successful decide that creates no work would otherwise immediately run again forever.
+2. **Measure yield from the commit response, not a project snapshot diff.** The diff cannot reliably attribute created steps to this decide.
+
+I cannot inspect the repository in this session, so references to existing state and API behavior below are based on the supplied description. In particular, verify fact deletion and commit response semantics before implementing.
+
+### Q1 — Trigger and cooldown
+
+For ordinary refill, the proposed condition is right:
+
+```python
+headroom = max(0, project_limit + BUFFER - occupied - queued_ready)
+top_up_eligible = queued_ready < LOW_WATER and headroom > 0
+top_up = top_up_eligible and now >= cooldown_until.get(pid, 0)
+```
+
+Yes: with eight occupied slots and an empty ready queue, headroom is four and a top-up is intended. Decide admission remains separate; saturation of the **execute project quota** does not prevent a decide, but global capacity and an available decide worker still do.
+
+**Qualifications:**
+
+- Use distinct step IDs and ensure `occupied` and `queued_ready` are disjoint.
+- This headroom is a **refill target**, not a hard bound on all open steps: delayed, exhausted, or otherwise non-dispatchable steps are outside `queued_ready`. Retries becoming ready can also increase the queue later.
+- If other configurations permit `project_limit > report_total`, decide whether the effective capacity should instead be `report_total`; otherwise the prompt can target more work than the execute pool can ever service. Explicitly handle zero execute capacity.
+- Compute `LOW_WATER` dynamically if capacities other than 8 and 12 are supported.
+
+Use **event-like drain bypass**, rather than `not active_open_steps` as an unconditional bypass:
+
+- Treat entry into drain, including initial observation, as a one-shot bypass opportunity.
+- Consume it when dispatching a decide. Remaining drained after a zero-yield success must obey cooldown.
+- Re-arm after the project leaves drain and subsequently enters it again. Preserve an observed new drain event while a decide is in flight.
+
+Breakthrough and starvation can bypass the **yield cooldown**. Preserve their existing consumption and success/failure semantics; a persistent breakthrough must not cause repeated successful decides for the same event. Starvation’s existing 600-second cooldown remains independent, so it can legitimately bypass a 900-second yield cooldown.
+
+**Failure retry:** keep it separate and apply it even to drain, breakthrough, and starvation retries. This deliberately narrows the prior “bypass backoff” wording: letting persistent drain or a failed, still-pending breakthrough bypass failure retry creates a failure loop. If immediate retry on a *new* breakthrough is required, specify and test a one-shot exception with a retry floor; I would defer it.
+
+### Q2 — Cleanup and waiting state
+
+Delete `condition_b`, its supply-gate state/counter/log, `last_decided`, and `_pending_decide_signatures` **after verifying they have no other consumers**. Update tests rather than keeping dead compatibility state.
+
+Do **not** remove `_last_signature`/`_signature_since`, breakthrough tracking, starvation tracking, or their pending per-decide state: those have independent liveness roles.
+
+Add `"cooldown"` as a waiting reason. It is useful operationally: otherwise an intentionally suppressed refill looks indistinguishable from no demand. Emit it only when ordinary top-up is otherwise eligible, no bypass applies, and cooldown is the blocker. Keep the existing waiting-reason priority explicit and tested; do not report a cooldown wait merely because the queue is healthy.
+
+### Q3 — Report and prompt
+
+Choose **(i)** and edit `v2/decide.md` now. Passing headroom as “idle workers” is incorrect, and leaving the old prompt makes buffered refill ineffective.
+
+For example:
+
+```text
+# Worker capacity: 0 of 8 execute slots available now; 8 occupied, 0 ready queued; proposal headroom: 4 (includes a buffer of 4)
+```
+
+Retain stalled information when applicable. “Available now” should mean the existing `free` calculation, including worker/global admission limits; “occupied” should use the union count, not just claims.
+
+Suggested prompt text:
+
+> **Treat proposal headroom as a ceiling, not a quota:** propose only distinct, non-overlapping Steps that are justified by the current evidence, up to the smaller of proposal headroom and `{max_steps}`. Headroom may include queued-work buffer even when no execute slots are currently available. Make other appropriate graph updates independently of this ceiling.
+
+A bypass decide can have zero headroom; it may still update goals or facts, but should not be instructed to add steps. Update the two exact-string tests and any other consumers of the capacity tuple/header together. Prefer explicitly named capacity fields over overloading the first element of `worker_capacity`.
+
+### Q4 — Yield and cooldown
+
+**Prefer authoritative `created_steps` from `commit_decide`.** A baseline diff can count unrelated writes, miss deleted/hidden steps, and is delayed until the next project fetch. Confirm that `created_steps` means newly accepted steps, not merely requested or existing IDs.
+
+Preserve the public `"success"` contract if needed: for example, introduce an internal structured-result function used by the dispatcher and retain a string-returning wrapper for existing callers. Carry the accepted count and requested headroom in the per-future result; avoid shared mutable project-global state written by worker threads.
+
+On a successful decide with `requested > 0`:
+
+```python
+healthy = accepted_created >= min(LOW_WATER, requested)
+streak = 0 if healthy else min(streak + 1, MAX_STREAK)
+delay = min(900, 60 * 2**streak)
+cooldown_until = decide_end + delay
+```
+
+Thus healthy yield gives 60 seconds; the first low yield gives 120. Cap the streak or exponent before exponentiation.
+
+For a bypass decide with `requested == 0`, yield is **not measurable**: do not reset or increment the streak. Re-anchor cooldown at completion using the existing streak. Failed/rejected decides do not update yield streak; use the existing failure retry path.
+
+Anchor at actual completion if the future result provides a completion timestamp in the same clock domain; otherwise `_reap` time is a safe, slightly conservative approximation. Do not wait until a later project fetch to start the cooldown. Ensure only one decide per project is in flight and associate all pending metadata with that specific future.
+
+### Q5 — Dedup
+
+Place this immediately before `commit_decide` if the agreed scope is dispatcher-side best-effort dedup. Dedup both against existing relevant open steps and earlier proposals in the batch; log the drop count.
+
+**Do not call it an atomic commit-time guarantee.** The decide-start snapshot can be stale, and even a fresh pre-commit read leaves a race. If concurrent step writers exist and duplicates must be prevented, enforcement must be atomic on the server. Verify the single-writer assumption; a fresh read immediately before commit improves best-effort behavior but does not close the race.
+
+Be conservative about identity:
+
+- Do not strip punctuation. Paths, commands, flags, and case can be semantically significant.
+- Description-only matching can suppress legitimate work under a different goal or with different `from` facts. Prefer a key including goal identity, the normalized `from` set, and a conservatively normalized description.
+- Even collapsing internal whitespace or case-folding can change meaning inside quoted commands. If the desired policy nevertheless uses case-insensitive whitespace normalization, document the false-positive tradeoff and test command/path examples.
+- Exclude inactive-goal steps from the comparison if they cannot be dispatched and would otherwise block replacement work.
+- Do not include concluded steps in V1; re-proposal after a concluded negative can be legitimate.
+
+Use the actual mutation schema and validate fields before constructing keys.
+
+### Q6 — Dispatch-time revalidation
+
+Missing `from` facts is a reasonable **narrow, defensive** check, provided the fetched facts are known to be complete and authoritative. Do not invent supersession or conflict rules. Verify whether facts can actually be deleted; if they cannot, document this primarily as an integrity safeguard rather than a common refill mechanism.
+
+For each open, unclaimed, active-goal step:
+
+1. If dependencies are missing, **never dispatch it this tick**.
+2. Attempt the abandon PATCH.
+3. On success, log the abandonment and exclude it from the local calculations.
+4. On failure, log the failure distinctly; still exclude it locally for this tick, but do not claim it was abandoned. Retry on a later tick with bounded/rate-limited error behavior.
+
+Recompute the local ready queue and headroom after exclusion, so refill sees the loss. Do not abandon based on a partial or failed project/fact fetch.
+
+Also verify the concurrency assumption: an unconditional PATCH can race with another dispatcher claiming the step. If another writer can claim concurrently, use a server-side conditional/atomic operation or otherwise establish single-dispatcher ownership.
+
+### Q7 — State, reporting, and tests
+
+Add and clear the cooldown, streak, and minimal drain-edge state in project cleanup. Preserve pending breakthrough/starvation handling. Ensure cleanup does not discard metadata for an in-flight future in a way that lets its later reap recreate stale project state.
+
+Audit `_decide_backlog`, `_decide_dispatched_state`, and `decide_running` rather than changing them blindly:
+
+- A cooldown-suppressed project should be observable as waiting, not falsely reported as dispatched/running.
+- A top-up with queued work must no longer be omitted merely because `dispatchable` is nonempty.
+- Backlog and waiting counts should have documented, non-overlapping meanings.
+
+In addition to the proposed tests, cover:
+
+- **Persistent drain + successful zero yield:** no tight decide loop; a later drain transition bypasses once.
+- Persistent breakthrough/failure: failure retry still applies; a new breakthrough while a decide is in flight is not lost.
+- Bypass with headroom zero: no accidental healthy-yield reset.
+- Accepted response count versus proposed count, including all-duplicates and rejected/failed commits.
+- Completion-time cooldown anchoring, capped streak, and independent failure retry.
+- Non-ready delayed steps becoming ready later; headroom is not a global open-step bound.
+- PATCH failure, incomplete fact fetch, and claim/abandon concurrency assumptions.
+- Capacity configurations where project quota exceeds execute pool or execute capacity is zero.
+- Project removal/recreation and in-flight completion cleanup.
+
+The drain-edge rule and authoritative yield are the main changes needed before implementation; the rest can remain deliberately small.

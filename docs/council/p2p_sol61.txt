@@ -1,0 +1,48 @@
+**Verdict: FAIL pending verification of one concurrency guard in Q3; otherwise PASS-WITH-NITS.** This is a diff-only review; I did not rerun tests.
+
+### Q1. Trigger / cooldown
+Correct as shown:
+- `breakthrough_pending or starving` both creates demand and skips the `cooldown` waiting branch.
+- Drain obeys cooldown.
+- Priority is **backoff → in_flight → cooldown → no_worker → no_project_slot**.
+- Updating starvation time at dispatch rate-limits starvation-triggered dispatches to 600 seconds **provided that timestamp remains recorded**. Cancellation/failure rollback may permit earlier retries, still governed by retry backoff.
+- Starvation can intentionally shorten an escalated **900-second** completion cooldown to **600 seconds since dispatch**. It is not a strict 900-second minimum.
+
+### Q2. Yield accounting
+The arithmetic and wiring look correct:
+- Healthy cooldown: **60s**.
+- Consecutive low yields: **120, 240, 480, 900s**, capped.
+- `created >= min(low_water, requested)` correctly handles small requests.
+- Zero-request leaves the streak unchanged and re-anchors cooldown.
+- Per-project dictionaries are safe under the stated single-flight invariant; reading stats after future completion is appropriate.
+
+Nit: missing/non-list `created_steps` silently means “unmeasured,” not zero. Verify the real commit endpoint always supplies that list; otherwise repeated zero-yield successes will not escalate.
+
+### Q3. Revalidation — blocking guard to verify
+Local abandonment before PATCH, with exclusion despite PATCH failure, is reasonable best-effort behavior. Retrying next tick requires `get_project()` to return fresh server state.
+
+However, **`step.worker is None` only protects the fetched snapshot**:
+
+1. GET reports the step unclaimed.
+2. Another worker claims it.
+3. This unconditional PATCH abandons the now-claimed step.
+
+If “claimed steps untouched” is required, the server must atomically enforce **abandon only if still unclaimed/open and still invalid**, or reject a stale version. A second client-side read is insufficient.
+
+**No such conditional protection is visible in this diff.** If the endpoint already provides it, this blocker is resolved.
+
+### Q4. Dedup
+Matches the stated key/scope and covers both commit paths.
+
+Two nits:
+- Same-batch **abandon S + propose an identical replacement** drops the replacement, then abandons S. Either explicitly disallow that pattern or account for pending abandons.
+- Whitespace normalization is not fully conservative for commands/paths: `"a  b"` and `"a b"` can be different literal payloads. Document that limitation.
+
+### Q5. Header / prompt
+The rendered header clearly separates **free execution slots now** from **proposal headroom**.
+
+Replace the ambiguous slash with:
+> “up to the smaller of proposal headroom and `{max_steps}`”
+
+### Q6. Required follow-up
+Verify/add the atomic revalidation guard and a claim-between-GET-and-PATCH regression test. With that established, **PASS-WITH-NITS** for the remaining items above.

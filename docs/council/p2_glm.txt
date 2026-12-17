@@ -1,0 +1,135 @@
+Read all four files. Verdict up front: the draft is sound and correctly scoped, but it contains **one real regression risk (drain + cooldown bypass → decide hammering)**, **one ordering bug waiting to happen (yield measurement vs. trigger evaluation in the same tick)**, and **two missed cleanups (the `supply_gated` report section and the second commit path in `run_decide_task`)**. Details per question.
+
+---
+
+## Q1 — Trigger formula
+
+**Confirm the formula, with one critical exception.**
+
+`top_up = len(dispatchable) < LOW_WATER and proposal_headroom > 0 and now >= cooldown_until` is right, and yes:
+
+- `queue == 0` is covered by `queue < LOW_WATER`; no separate `not dispatchable` clause needed.
+- Saturated top-up (occupied == limit, queue 0, headroom = BUFFER) firing while 8/8 execute is the intended behavior — new steps just queue, and execute admission (`occupied >= project_limit → break`) is untouched. Coherent.
+- `proposal_headroom = max(0, project_limit + BUFFER - occupied - queued_ready)` — confirmed. One nice property you get for free: headroom is **reserve-independent** (reserving the decide worker changes `global_idle`/`free` but not quota-based headroom), so the reserved and non-reserved snapshots agree on it.
+- Starvation's own 600s cooldown composes fine with the yield-cooldown bypass: a starving project fires at most one decide per 600s regardless.
+
+**The critical exception: drain must NOT bypass the yield cooldown.** Today, a no-op decide can't re-fire because condition_b requires a signature change and `last_decided` is committed on success. Under the new design, `not active_open_steps` is a *level*, not an edge — a drained project where decide keeps returning zero steps (or only abandons/deletes) will re-fire drain **back-to-back for the project's lifetime** (bounded only by decide duration + 3s interval). That's a token-burning infinite loop on exactly the projects most likely to produce no-op decides. The escalation cooldown exists for precisely this. Recommended bypass set:
+
+- **Breakthrough** — bypasses (self-limiting via `_last_decided_breakthrough` sig change).
+- **Starvation** — bypasses (self-limiting via 600s `_last_starvation_at`).
+- **Drain** — **obeys cooldown**. A healthy drain decide (creates ≥3 steps) only sees a 60s cooldown anyway; a zero-yield drain decide *should* back off. If you're worried about the very first decide on a fresh project: cooldown_until is absent → allowed, so cold start is unaffected.
+
+Also keep the existing composition: `_decide_retry_at` (failure backoff) gates *all* triggers, as today (the waiting branch checks it first). Don't add new bypasses there.
+
+Two minor notes, both acceptable as-is:
+- `dispatchable` excludes steps in execute backoff (≤60s) — slight over-provisioning relative to "real" queued work; harmless given dedup.
+- Retry-capped unclaimed steps are excluded from `active_open_steps`, so a retry-cap-only project still hits the drain path — preserved.
+
+**Snapshot field**: don't silently redefine `proposal_target`; it has exactly two consumers (gate + decide context) and both are rewritten this phase. Rename to `proposal_headroom` with the quota-based formula, keep `free` as worker-bounded. Note `test_capacity_snapshot_matches_old_worker_capacity_anchors` asserts `(proposal_target, report_total) == (2,8)/(0,8)/(2,8)` — those anchors must be recomputed (e.g., anchor 2: 8+4−5−1=6; anchor 3: 8+4−7−1=4; anchor 4: 8+4−0−0=12).
+
+---
+
+## Q2 — condition_b cleanup
+
+**Delete all of it, patch the tests.** Specifically:
+
+- Remove: `condition_b`, `gate_snap`/`gate_open`, `_decide_gate_state`, `_decide_gate_suppressed`, `last_decided`, `_pending_decide_signatures`, the gate log line, and the `sig` commit in `_reap`.
+- **Missed by the draft**: `_report_scheduler_state` emits a `"supply_gated"` section built from `_decide_gate_state`/`_decide_gate_suppressed`. Remove that section too (nothing in test_scheduler_liveness asserts it, so it's free). Optionally, since you're losing the "why suppressed" signal, add `queue` and `headroom` ints to each `decide_queue` entry — additive, fire-and-forget observability. That's the cheap replacement for the design-round's "show free slots and headroom distinctly" at the report level.
+- Keep the `signature` computation itself — `_last_signature`/`_signature_since` still feed starvation and `graph_age_seconds`.
+- `last_decided` removal: the ~5 test assignments (`loop.last_decided = {}` etc.) are in the same PR as the ~8 test rewrites; a vestigial write-only dict is worse than the churn. Full removal. `_clear_project_state` uses `getattr(..., None)` so a missing attr is safe there; just drop it from the attrs tuple.
+
+**Waiting reason "cooldown": add it.** Compute `top_up_pending = queue < LOW_WATER and headroom > 0 and now < cooldown_until` when needs_decide is otherwise false, and record `reason: "cooldown"`. Rationale: `_decide_waiting` exists precisely to answer "why isn't decide running," and "queue low, headroom exists, backed off after low yield" is the single most interesting new state. It also makes the cooldown-escalation tests trivial to write. Order in the waiting chain: `backoff` (failure) → `in_flight` → `cooldown` → `no_worker` → `no_project_slot` (cooldown is a project property, checked before fleet state — pick this order and document it; the existing `test_decide_waiting_reason_priority...` gets a cooldown leg).
+
+---
+
+## Q3 — Header + prompt
+
+**Option (i). Option (iii) is not "cosmetic" — it's a functional failure**: with headroom=4 and the prompt saying "(up to idle capacity)" while the header shows 0 idle, a well-behaved model proposes 0 steps and the entire buffer refill is dead on arrival. You must edit both the header and the one v2/decide.md bullet; this is in-scope for Phase 2, not prompt retuning.
+
+Exact header (keep the `# Worker capacity:` prefix; change `worker_capacity` to a 3-tuple `(free, report_total, headroom)`):
+
+```
+# Worker capacity: {free} of {total} execute slots free now ({claimed} in flight, {queued} queued{stalled}); proposal headroom: {headroom} (propose up to this many distinct Steps; queued Steps wait for free slots)
+```
+
+This keeps "ceiling, not quota" intact — headroom is stated as a maximum, and the "wait for free slots" clause stops the model from assuming queued proposals run immediately. v2/decide.md bullet: change "(up to idle capacity / `{max_steps}`)" → "(up to the proposal headroom / `{max_steps}`)". Touch nothing else in the prompt.
+
+The two tests asserting the exact old substring must be updated (they're in the prompting tests, not test_scheduler_liveness — don't miss them). Also note the salvage path in decide.py already caps batches via `validate_decide_payload(..., max_steps=...)`, so headroom > max_steps is naturally bounded.
+
+---
+
+## Q4 — Yield measurement
+
+**Baseline-diff. Prefer it decisively.** Reasons:
+
+1. `run_decide_task`'s string return contract is asserted by tests and consumed by `_reap`; threading a count through means either breaking the contract or an ugly side-channel.
+2. Baseline-diff is *provably safe* under your invariants: only decide creates steps, and one decide per project at a time (in_flight gate + server claim), so between dispatch and next tick the step-id set only shrinks via conclusion (impossible within one interval) — never grows from another writer.
+3. It naturally measures **post-dedup accepted steps**, since dedup runs inside `run_decide_task` before commit — dropped proposals never acquire ids. This is exactly the agreed yield definition, for free.
+
+**Ordering requirement (the bug waiting to happen)**: yield measurement must run at the *top* of `_dispatch_single_project`, right after `get_project` and **before** the `needs_decide` evaluation, in the same tick. Otherwise a decide that just completed will re-fire top_up once before its cooldown is ever set. Concretely: pop `_decide_just_finished`, compute `created = len({s.id} − baseline)`, set streak/cooldown, *then* evaluate the trigger. (Check against `test_starvation_dispatches_decide_after_unchanged_signature_and_obeys_cooldown`: the t=902 dispatch must measure yield → set cooldown 120s → then top_up is blocked → `decide_claims` stays 1. With the wrong order it fails.)
+
+**Threshold: option (a)**, with `requested = min(headroom_at_dispatch, max_steps)` (the prompt says "up to headroom / max_steps", so that's what the model was actually asked for). Healthy iff `created >= min(LOW_WATER, requested)`. Reject (c) — "half of requested" adds a tuning knob to punish a model that proposes 5/8, which escalation to 900s would make actively harmful. (a) is deliberately lenient: it only catches the degenerate cases (0–1 steps, or dedup wiped the batch).
+
+Known edge, accept and document: a decide that only abandons steps / deletes goals / completes the goal counts as zero-yield. Under level-triggered semantics that's correct — the deficit persists, so retry-with-escalation is the right response, and goal completion deactivates the project anyway.
+
+**Failed decides: agree, don't touch streak.** `_decide_retry_at` already handles them; double-punishing failure + low yield conflates two different signals.
+
+**Cooldown formula**: increment streak first, then `cooldown = now + min(900, 60 << streak)`. Sequence: healthy → streak 0 → 60s; low → 1 → 120 → 240 → 480 → 900 cap. Matches the agreed ladder. Note the anchor is effectively "decide END + one dispatch interval" (measurement happens next tick) — that's fine, just be consistent and don't also set anything in `_reap`.
+
+**State consolidation**: you're adding `_decide_step_baseline`, `_decide_requested`, `_decide_just_finished`, `_decide_cooldown_until`, `_decide_low_yield_streak` — five more dicts on a class that already has ~20. Use **one** dict, e.g. `_decide_yield[pid] = {"baseline": frozenset, "requested": int}` for the dispatch-side capture, plus `_decide_yield_result[pid] = result_str` for the reap→next-tick handoff, plus `_decide_cooldown_until`/`_decide_low_yield_streak`. All must be in `_clear_project_state`.
+
+---
+
+## Q5 — Commit-time dedup
+
+Agree with dispatcher-side, before commit. Four corrections/additions:
+
+1. **Cover both commit paths.** `run_decide_task` has the `commit_decide` fast path *and* the legacy per-mutation fallback (`create_step` loop). Apply the filter to `mutations["steps"]` once, right after `_filter_unsafe_in_flight_abandons` and before the `if mutations and callable(getattr(client, "commit_decide", ...))` branch, so both paths see it.
+2. **Normalization**: lowercase + whitespace-collapse + strip trailing punctuation (`.,;:!?`). Trailing-punctuation stripping is cheap and catches "Enumerate /admin" vs "Enumerate /admin." — models are inconsistent about it. Don't go further (no stemming, no token sets — over-engineering).
+3. **Log hygiene**: log the *dropped count* (and indices), **never the descriptions**. decide.py currently goes to real lengths (`_LOG_TOKEN`) to avoid echoing model-authored text into logs; don't regress that.
+4. **Scope: open steps only, description-only — both confirmed.** Including concluded steps creates a permanent description blackhole (a legitimately-warranted re-proposal after new capability changes the premise could never fire); description-only is coarser but the target failure mode is verbatim/near-verbatim re-proposal, and from-set matching is easily evaded by a model that shuffles hallucinated ids anyway.
+
+The staleness caveat is a non-issue given single-writer decides (same argument as Q4). The designed feedback loop — dedup drops reduce yield → escalation — is correct and is the main defense against a model stuck in a re-proposal loop.
+
+---
+
+## Q6 — Dispatch-time revalidation
+
+- **Missing from-facts is the only deterministic check available**, and I can't verify from the files read that facts are never deleted (no delete endpoint is visible in what I have access to). Treat it as a defensive invariant guard, not a feature — don't invest more checks here (supersession/conflicts aren't modeled; empty `from_` is a subset of anything and passes, which is fine).
+- **Unclaimed steps only** — never abandon a claimed step here; that's mid-execution work and `_filter_unsafe_in_flight_abandons` already governs decide-side abandons.
+- **Failure handling**: attempt the PATCH; **exclude the step from `claimable`/`dispatchable` this tick regardless of PATCH outcome** (never execute a step whose facts are missing), and log PATCH failure distinctly. If the PATCH failed, the next tick's fresh `get_project` re-detects and retries — a bounded one-PATCH-per-tick retry with no extra state. Excluding it from `dispatchable` automatically decrements `queued_ready` → the level trigger sees the deficit → refill fires. That satisfies "revalidation drop must be visible to refill" with zero extra plumbing. (`occupied` is unaffected either way — it only counts claimed ids.)
+- Placement: after `get_project`/yield-measurement, before `claimable` is built.
+
+---
+
+## Q7 — State, tests, reporting
+
+**State keys to add** (all in `__init__`, `_clear_project_state`, *and* the `_loop` test fixture — note `DispatcherLoop.__new__` bypasses `__init__`, so every directly-accessed new attr will AttributeError in tests unless the fixture sets it; the existing `getattr(self, ..., {})` defensive pattern exists purely because of this — since you're rewriting the fixture anyway, set the keys there and use plain attribute access for the new code):
+
+- `_decide_yield` (baseline + requested), `_decide_yield_result`, `_decide_cooldown_until`, `_decide_low_yield_streak`.
+
+**Tests in test_scheduler_liveness.py that break, and why** — this is more than the "~8" in your list, and the failure reasons matter:
+
+| Test | Fate |
+|---|---|
+| `test_supply_gate_suppresses_decide_and_keeps_signature_pending` | **Inverted**: 4 claimed / limit 4 → headroom 4 → top-up *fires*. Replace with a headroom==0 case (occupied+queued ≥ limit+BUFFER) asserting no decide. |
+| `test_signature_change_dispatches_decide_only_when_no_step_is_claimable` | Unclaimed case now fires (queue 1 < 3, headroom > 0). Premise deleted — replace with queue-level tests. |
+| `test_decide_does_not_self_trigger_on_newly_created_open_steps` | It now *does* trigger (queue 0 < LOW_WATER); the no-self-trigger property is enforced by cooldown instead. Rewrite as: no re-fire within 60s cooldown; fires after cooldown if queue still low. |
+| `test_signature_change_restarts_starvation_timer` | **Breaks silently**: at t=300, queue=1 < 3, headroom = 1+4−0−1 = 4 > 0 → decide fires → `decide_claims == 0` fails. Fix by making queue ≥ LOW_WATER *and* headroom == 0 (needs ≥ limit+BUFFER queued with default limit 1 → 5+ steps, or raise the limit and step count). |
+| `test_capacity_snapshot_matches_old_worker_capacity_anchors` | All three `(proposal_target, report_total)` anchors recompute under the headroom formula. |
+| `test_starvation_dispatches_decide_after_unchanged_signature_and_obeys_cooldown` | Passes **only** if yield measurement precedes trigger evaluation in-tick (see Q4). Keep as the ordering regression test. |
+| `test_decide_waiting_reason_priority_preserves_first_wait_time` | Extend with a `cooldown` leg in the new priority order. |
+| `test_breakthrough_triggers_early_decide_even_with_unclaimed_steps` | Still passes (breakthrough bypass + cooldown blocks re-fire). Verify the second dispatch measures zero yield → streak 1 → cooldown, so no re-fire. |
+| `test_retry_cap_triggers_decide_immediately_without_starvation_wait` | Still passes (drain, cooldown absent). |
+| `test_decide_runs_when_execute_quota_is_full` | Still passes (top-up fires even without the breakthrough). |
+
+**New tests beyond your list**:
+- Drain-with-zero-yield does **not** re-fire within cooldown (the regression I flagged in Q1 — this is the test that pins it).
+- Yield measurement ordering: decide completes → same/next tick measures and sets cooldown before trigger evaluation.
+- `requested` captured at dispatch, not recomputed at measurement (headroom shifts mid-flight don't corrupt the threshold).
+- Dedup: falls through to the legacy `create_step` path, not just `commit_decide`.
+- Revalidation: PATCH failure still excludes from dispatchable and decrements the queue seen by the trigger.
+
+**`_decide_backlog` / `_decide_dispatched_state` / `_decide_dispatched_at` / `decide_running` reporting**: unchanged — backlog (concluded-since-dispatch) is still meaningful and independent of the trigger refactor. Only the `supply_gated` report section goes (Q2).
+
+**Over-engineering to avoid**: no config knobs for LOW_WATER/BUFFER (module constants; LOW_WATER as `max(3, ceil(0.25 * project_limit))` computed from config, BUFFER constant 4 with the cap-12→5 note as a comment); no concluded-step dedup window; no threshold option (c); no separate subsystem for any of this. The draft's scope discipline is good — the only place it under-scoped is the drain/cooldown interaction, and the only place it over-scoped slightly is considering the commit-response yield plumbing.

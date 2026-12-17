@@ -1,0 +1,37 @@
+POST-IMPLEMENTATION review — Phase 2 (V1 level-triggered refill + dedup + dispatch revalidation). Autonomous multi-agent security assessment (authorized HTB-style labs).
+
+## What was implemented (following your pre-council guidance)
+
+1. **Trigger (loop.py)**: `condition_b`/supply-gate/log removed. `proposal_target` renamed `proposal_headroom = max(0, project_limit + DECIDE_READY_BUFFER(4) - occupied - queued_ready)`; `free` unchanged. `DECIDE_READY_BUFFER=4`; `_decide_low_water(limit)=max(3, ceil(limit/4))` (=3 at caps 8/12). New trigger:
+   ```python
+   drain = not active_open_steps
+   top_up = len(dispatchable) < low_water and snap.proposal_headroom > 0
+   bypass_cooldown = breakthrough_pending or starving
+   cooldown_ok = bypass_cooldown or now >= cooldown_until.get(pid, 0.0)
+   demand = drain or top_up or bypass_cooldown
+   needs: backoff (failure retry) > in_flight > cooldown > no_worker > no_project_slot
+   ```
+   Drain does NOT bypass cooldown (per GLM); breakthrough/starvation bypass (self-limiting events). Persistent drain zero-yield → escalated cooldown retry (not every tick).
+2. **Cooldown/yield**: `_pending_decide_requested[pid] = min(headroom_at_dispatch, max_steps)` and `_pending_decide_stats[pid] = stats` at dispatch. `_reap` (success) calls `_record_decide_completion`: `created = stats["created_steps"]`; if requested>0 and created is int: healthy iff `created >= min(low_water, requested)` → streak 0/`min(streak+1, 4)`; cooldown = now + min(900, 60*2**streak); zero-request leaves streak unchanged; always re-anchors cooldown at completion. Failed/rejected decides untouched (existing `_decide_retry_at` backoff).
+3. **Removed**: `last_decided`, `_pending_decide_signatures`, `_decide_gate_state/_suppressed`, `supply_gated` report section; tests updated. `_clear_project_state` updated with new dicts. `_last_signature/_signature_since`, breakthrough/starvation state kept.
+4. **Report + prompt**: header now `# Worker capacity: {free} of {total} execute slots free now ({claimed} claimed, {queued} ready queued{stalled}); proposal headroom: {headroom} (propose up to this many distinct Steps; queued Steps wait for free slots)`. `build_decision_context(..., proposal_headroom=None)` optional kwarg (existing callers/tests unchanged when omitted). Loop passes `worker_capacity=(reserved_snap.free, reserved_snap.report_total)` + `proposal_headroom=reserved_snap.proposal_headroom`. v2/decide.md bullet: "(up to idle capacity / {max_steps})" → "(up to the proposal headroom / `{max_steps}`; headroom may buffer queued work even when no execute slots are free now)".
+5. **Dedup (tasks/decide.py)**: `_dedupe_step_proposals(mutations, project)` before both commit paths: key = (whitespace-normalized description, sorted from ids, goal_id); compares open, non-abandoned, active-goal steps + earlier retained proposals in batch; no lowercase/punctuation stripping; logs dropped count only.
+6. **commit_stats**: `run_decide_task(..., commit_stats: dict | None = None)`; commit path sets `commit_stats["created_steps"] = len(data["created_steps"])`; legacy create_step path sets count of successes. `run_decide_task` still returns "success"/"failed"/"rejected" (string contract preserved).
+7. **Revalidation (loop.py)**: after `get_project`, for open unclaimed active-goal steps whose `from_` is not a subset of project fact ids: `step.abandoned = True` locally, `client.update_step(pid, sid, abandoned=True)` (log info/ warning on status), excluded from open/dispatchable/queue this tick regardless of PATCH result.
+8. **Tests**: suite 305 passed, 6 failed = same 6 pre-existing environmental failures as baseline. Updated obsolete tests (starvation w/ queue=3, cooldown-based self-trigger, breakthrough-info with queue=3, snapshot anchors, headroom-zero top-up suppressed, header string tests, integration stopping test uses 3-step queue). Added: low-water top-up with claimable step; cooldown waiting + breakthrough bypass; low-yield streak escalation/reset & zero-request; reap yield wiring; drain zero-yield respects cooldown; revalidation abandon + PATCH-failure exclusion; dedup unit tests (normalization, case-sensitivity, in-batch, concluded ignored) and commit_stats (legacy + commit paths).
+
+## Questions
+
+Q1. Any correctness bug in the trigger/cooldown/yield code as implemented (see diff)? Specifically:
+   - drain obeys cooldown; breakthrough/starvation bypass — is the `bypass_cooldown` placement (`cooldown_ok = bypass_cooldown or now >= ...`) right? Breakthrough/starvation also skip the cooldown waiting entry. Confirm.
+   - starving computed with `_last_starvation_at` mutated at dispatch (existing) — bypass repeats only after its 600s cooldown? Confirm no runaway.
+   - `waiting` priority order & names.
+Q2. `_record_decide_completion` details: streak cap 4 → 900s; zero-request no-measure; healthy threshold `created >= min(low_water, requested)`; requested = min(headroom, max_steps) — any issue? Note requested captured in a dict keyed by pid (single-flight per project; decide stats popped in _reap).
+Q3. Revalidation: local `step.abandoned = True` mutation before PATCH; PATCH failure still excludes this tick (retries next tick). Acceptable? Any missed guard (e.g. claimed steps untouched)?
+Q4. Dedup key & scope: description whitespace-normalized only (no lowercase/punct), sorted from ids, goal_id; open + active-goal; ignores concluded. Both commit paths covered. OK?
+Q5. Header + prompt wording: is the rendered text right, and does `proposal headroom` appear clearly? (Note `worker_capacity` tuple semantics changed from "idle workers" to "free slots now" — tests updated.)
+Q6. Verdict: PASS / PASS-WITH-NITS (list) / FAIL (blocking).
+
+The source diff and test diff are attached below as two files.
+
+Answer in English. Be concrete and brief.

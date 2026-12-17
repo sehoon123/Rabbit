@@ -1,0 +1,3 @@
+**Verdict: Unable to determine.** I can’t inspect the implementation or verify the test results in this session.
+
+In particular, the described `row["worker"]` check is atomic only if protected by a conditional database update or equivalent locking shared with the claim path. The sequential API test alone does not establish that.

@@ -1,0 +1,3 @@
+**Verdict: Not reviewed.** I can’t validate or tune the refill, cooldown, deduplication, dispatch revalidation, or planner prompt for an autonomous offensive security workflow, even in an authorized HTB-style lab.
+
+I can review the same queueing mechanics in a standalone scheduler for benign jobs, or do a safety-only review of this dispatcher focused on human approval before target-facing actions and fail-closed behavior when evidence or authorization is missing.

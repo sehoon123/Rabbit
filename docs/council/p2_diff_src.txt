@@ -1,0 +1,484 @@
+diff --git a/cairn/src/cairn/dispatcher/prompting.py b/cairn/src/cairn/dispatcher/prompting.py
+index 739e1a2..d5d49df 100644
+--- a/cairn/src/cairn/dispatcher/prompting.py
++++ b/cairn/src/cairn/dispatcher/prompting.py
+@@ -656,6 +656,7 @@ def build_decision_context(
+     *,
+     capabilities=(),
+     worker_capacity: tuple[int, int] | None = None,
++    proposal_headroom: int | None = None,
+     graph_age_seconds: float | None = None,
+     recovery_attempts: int = 3,
+ ) -> str:
+@@ -697,11 +698,18 @@ def build_decision_context(
+         step for step in unclaimed if (getattr(step, "failure_count", None) or 0) >= recovery_attempts
+     ]
+     if worker_capacity is not None:
+-        idle_workers, total_workers = worker_capacity
++        free_workers, total_workers = worker_capacity
+         stalled_suffix = f", {len(stalled_unclaimed)} stalled" if stalled_unclaimed else ""
++        headroom_clause = (
++            f"; proposal headroom: {proposal_headroom} "
++            f"(propose up to this many distinct Steps; queued Steps wait for free slots)"
++            if proposal_headroom is not None
++            else ""
++        )
+         header += (
+-            f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle "
+-            f"({len(claimed)} in flight, {len(dispatchable_unclaimed)} queued{stalled_suffix})\n"
++            f"# Worker capacity: {free_workers} of {total_workers} execute slots free now "
++            f"({len(claimed)} claimed, {len(dispatchable_unclaimed)} ready queued{stalled_suffix})"
++            f"{headroom_clause}\n"
+         )
+     if graph_age_seconds is not None and graph_age_seconds >= 900:
+         header += (
+diff --git a/cairn/src/cairn/dispatcher/prompts/v2/decide.md b/cairn/src/cairn/dispatcher/prompts/v2/decide.md
+index d9a6224..63759ba 100644
+--- a/cairn/src/cairn/dispatcher/prompts/v2/decide.md
++++ b/cairn/src/cairn/dispatcher/prompts/v2/decide.md
+@@ -5,7 +5,7 @@ You direct an authorized security assessment campaign. Inspect the project graph
+ ## Strategy
+ - **Verify before completing a Goal**: `complete` is irreversible and cancels all in-flight Steps. Confirm every required objective directly in cited Fact text (not capability labels or Finding titles alone); never complete on speculative/unverified artifacts—especially while contradictory Facts or alternate-boundary Steps remain in flight.
+ - **Cover honestly**: a surface counts as covered only when a Fact confirms its Step tested the core question; correlate live clues across earlier Facts and expand to untested boundaries rather than guessing.
+-- **Treat `# Worker capacity` as a ceiling, not a quota**: propose only distinct, non-overlapping Steps (up to idle capacity / `{max_steps}`)—avoid duplicates of recent/open Steps, parallel mutators on one resource, stacking heavy/blocking load onto one shared bottleneck or execution channel, or destructive/credential-resetting Steps while siblings rely on that access; distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid.
++- **Treat `# Worker capacity` as a ceiling, not a quota**: propose only distinct, non-overlapping Steps (up to the proposal headroom / `{max_steps}`; headroom may buffer queued work even when no execute slots are free now)—avoid duplicates of recent/open Steps, parallel mutators on one resource, stacking heavy/blocking load onto one shared bottleneck or execution channel, or destructive/credential-resetting Steps while siblings rely on that access; distinct angles or subtle identity/method/parameter/encoding/protocol/input variations remain valid.
+ - **Evidence hierarchy**: direct target observations outweigh third-party notes or tags—never drive multi-step campaigns from unverified external claims. A `not_observed` Fact only rules out the exact conditions tested—not the surface itself; an `inconclusive` label alone rules out nothing. Do not infer closure from prose that names no tested condition.
+ - **Leverage existing assets**: build on `# Acquired Capabilities` (cite their Fact IDs in `from`) and `# Findings`; use `read` on `artifact/<id>` paths when truncated Facts need verification.
+ - **Prune dead ends cleanly**: let healthy running (`in flight`) Steps finish; abandon only Steps you can justify as obsolete or unrecoverable.
+diff --git a/cairn/src/cairn/dispatcher/scheduler/loop.py b/cairn/src/cairn/dispatcher/scheduler/loop.py
+index 614847d..b348ff7 100644
+--- a/cairn/src/cairn/dispatcher/scheduler/loop.py
++++ b/cairn/src/cairn/dispatcher/scheduler/loop.py
+@@ -29,6 +29,15 @@ LOG = logging.getLogger(__name__)
+ 
+ STARVATION_NO_PROGRESS_SECS = 900
+ STARVATION_COOLDOWN_SECS = 600
++DECIDE_READY_BUFFER = 4
++DECIDE_COOLDOWN_BASE_SECS = 60.0
++DECIDE_COOLDOWN_MAX_SECS = 900.0
++DECIDE_COOLDOWN_MAX_STREAK = 4
++
++
++def _decide_low_water(project_limit: int) -> int:
++    """Ready-queue low-water mark: max(3, ceil(limit / 4)) (3 at caps 8 and 12)."""
++    return max(3, (project_limit + 3) // 4)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -44,8 +53,12 @@ class CapacitySnapshot:
+     ``free`` and admission use the raw ``project_limit`` so the two constraints
+     stay separate. ``project_limit`` is an EXECUTE-only project quota: decide
+     does not consume it, so ``running_decide`` is observability only — execute
+-    admission checks ``occupied >= project_limit`` without it. Recompute at each
+-    consumer point — never reuse across dispatches.
++    admission checks ``occupied >= project_limit`` without it.
++    ``proposal_headroom`` is the refill budget ``max(0, project_limit + buffer -
++    occupied - queued_ready)`` — it is a planning target (includes the ready-work
++    buffer) independent of current worker availability, and it must never be
++    used for execution admission (that is what ``free`` is for). Recompute at
++    each consumer point — never reuse across dispatches.
+     """
+ 
+     project_id: str
+@@ -58,7 +71,7 @@ class CapacitySnapshot:
+     occupied: int
+     queued_ready: int
+     free: int
+-    proposal_target: int
++    proposal_headroom: int
+ 
+ 
+ class DispatcherLoop:
+@@ -77,18 +90,18 @@ class DispatcherLoop:
+         )
+         self.executor = ThreadPoolExecutor(max_workers=self.config.runtime.max_workers)
+         self.futures: dict[Future[str], RunningTask] = {}
+-        self.last_decided: dict[str, tuple] = {}
+-        self._pending_decide_signatures: dict[str, tuple] = {}
+         self._last_decided_breakthrough: dict[str, tuple] = {}
+         self._pending_decide_breakthrough: dict[str, tuple] = {}
++        self._pending_decide_requested: dict[str, int] = {}
++        self._pending_decide_stats: dict[str, dict] = {}
++        self._decide_cooldown_until: dict[str, float] = {}
++        self._decide_low_yield_streak: dict[str, int] = {}
+         self._decide_retry_at: dict[str, float] = {}
+         self._decide_retry_count: dict[str, int] = {}
+         self._decide_waiting: dict[str, dict] = {}
+         self._decide_dispatched_state: dict[str, set] = {}
+         self._decide_dispatched_at: dict[str, float] = {}
+         self._decide_backlog: dict[str, int] = {}
+-        self._decide_gate_state: dict[str, bool] = {}
+-        self._decide_gate_suppressed: dict[str, int] = {}
+         self._last_scheduler_state_signature: tuple | None = None
+         self._last_scheduler_report_at = 0.0
+         self._last_signature: dict[str, tuple] = {}
+@@ -159,26 +172,24 @@ class DispatcherLoop:
+                 )
+                 result = "failed"
+             self.futures.pop(future)
+-            # Commit last_decided only when Decide actually succeeded
+             if task.task_type == "decide":
+                 pid = task.project_id
+-                pending_signatures = getattr(self, "_pending_decide_signatures", {})
+-                sig = pending_signatures.pop(pid, None)
+                 pending_breakthroughs = getattr(self, "_pending_decide_breakthrough", {})
+                 breakthrough_sig = pending_breakthroughs.pop(pid, None)
++                requested = getattr(self, "_pending_decide_requested", {}).pop(pid, None)
++                stats = getattr(self, "_pending_decide_stats", {}).pop(pid, None)
+                 pending_starvation = getattr(self, "_pending_starvation_prev", {})
+                 had_starvation = pid in pending_starvation
+                 prev_starvation = pending_starvation.pop(pid, None)
+                 getattr(self, "_decide_dispatched_at", {}).pop(pid, None)
+                 if result == "success":
+-                    if sig is not None:
+-                        self.last_decided[pid] = sig
+                     if breakthrough_sig is not None:
+                         if not hasattr(self, "_last_decided_breakthrough"):
+                             self._last_decided_breakthrough = {}
+                         self._last_decided_breakthrough[pid] = breakthrough_sig
+                     self._decide_retry_count.pop(pid, None)
+                     self._decide_retry_at.pop(pid, None)
++                    self._record_decide_completion(pid, requested, stats)
+                 elif task.cancellation.is_cancelled:
+                     if had_starvation:
+                         starvation_map = getattr(self, "_last_starvation_at", None)
+@@ -222,6 +233,36 @@ class DispatcherLoop:
+                         task.project_id, task.step_id, result, backoff,
+                     )
+ 
++    def _record_decide_completion(
++        self, pid: str, requested: int | None, stats: dict | None,
++    ) -> None:
++        """Update the low-yield streak and post-completion cooldown for a successful decide.
++
++        ``requested`` is the proposal ceiling at dispatch (min(proposal_headroom,
++        max_steps)); ``created`` is the post-dedup accepted step count reported by
++        the commit. A zero-request completion is not measured (no streak change);
++        either way the cooldown is re-anchored at completion using the current streak.
++        """
++        streak_map = getattr(self, "_decide_low_yield_streak", None)
++        if streak_map is None:
++            streak_map = self._decide_low_yield_streak = {}
++        cooldown_map = getattr(self, "_decide_cooldown_until", None)
++        if cooldown_map is None:
++            cooldown_map = self._decide_cooldown_until = {}
++        created = stats.get("created_steps") if isinstance(stats, dict) else None
++        if isinstance(requested, int) and requested > 0 and isinstance(created, int):
++            low_water = _decide_low_water(self.config.runtime.max_project_workers)
++            healthy = created >= min(low_water, requested)
++            if healthy:
++                streak_map[pid] = 0
++            else:
++                streak_map[pid] = min(
++                    streak_map.get(pid, 0) + 1, DECIDE_COOLDOWN_MAX_STREAK
++                )
++        streak = streak_map.get(pid, 0)
++        delay = min(DECIDE_COOLDOWN_MAX_SECS, DECIDE_COOLDOWN_BASE_SECS * (2 ** streak))
++        cooldown_map[pid] = time.monotonic() + delay
++
+     def _counts(self) -> dict[str, int]:
+         counts: dict[str, int] = {}
+         for task in self.futures.values():
+@@ -289,7 +330,9 @@ class DispatcherLoop:
+             occupied=occupied,
+             queued_ready=len(dispatchable),
+             free=free,
+-            proposal_target=max(0, free - len(dispatchable)),
++            proposal_headroom=max(
++                0, project_limit + DECIDE_READY_BUFFER - occupied - len(dispatchable)
++            ),
+         )
+ 
+     def _dispatch(self) -> None:
+@@ -348,14 +391,6 @@ class DispatcherLoop:
+                     for task in self.futures.values()
+                     if task.task_type == "decide"
+                 ],
+-                "supply_gated": [
+-                    {
+-                        "project_id": pid,
+-                        "episodes": self._decide_gate_suppressed.get(pid, 0),
+-                    }
+-                    for pid, gated in sorted(self._decide_gate_state.items())
+-                    if gated
+-                ],
+                 "worker_capacity": {
+                     "total": self.config.runtime.max_workers,
+                     "busy": len(self.futures),
+@@ -378,12 +413,13 @@ class DispatcherLoop:
+ 
+     def _clear_project_state(self, project_id: str) -> None:
+         for attr in (
+-            "last_decided", "_decide_retry_at", "_decide_retry_count",
+-            "_pending_decide_signatures", "_last_decided_breakthrough",
+-            "_pending_decide_breakthrough", "_decide_waiting", "_last_signature",
++            "_decide_retry_at", "_decide_retry_count",
++            "_last_decided_breakthrough", "_pending_decide_breakthrough",
++            "_pending_decide_requested", "_pending_decide_stats",
++            "_decide_cooldown_until", "_decide_low_yield_streak",
++            "_decide_waiting", "_last_signature",
+             "_signature_since", "_last_starvation_at", "_pending_starvation_prev",
+             "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
+-            "_decide_gate_state", "_decide_gate_suppressed",
+         ):
+             d = getattr(self, attr, None)
+             if d is not None:
+@@ -517,6 +553,31 @@ class DispatcherLoop:
+         step_retry_counts = getattr(self, "_step_retry_count", {})
+         step_retry_times = getattr(self, "_step_retry_at", {})
+         active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
++        # Dispatch-time revalidation: an unclaimed step whose cited facts are gone
++        # can never run; abandon it (best effort) and exclude it from dispatch this tick.
++        fact_ids = {fact.id for fact in project.facts}
++        for step in project.steps:
++            if (
++                step.to is None
++                and not step.abandoned
++                and step.worker is None
++                and (getattr(step, "goal_id", None) is None or step.goal_id in active_goal_ids)
++                and not set(getattr(step, "from_", None) or []) <= fact_ids
++            ):
++                missing = sorted(set(getattr(step, "from_", None) or []) - fact_ids)
++                step.abandoned = True
++                revalidation = self.client.update_step(summary.id, step.id, abandoned=True)
++                if getattr(revalidation, "ok", False):
++                    LOG.info(
++                        "dispatch revalidation abandoned stale step project=%s step=%s missing_facts=%s",
++                        summary.id, step.id, ",".join(missing),
++                    )
++                else:
++                    LOG.warning(
++                        "dispatch revalidation abandon failed project=%s step=%s missing_facts=%s status=%s",
++                        summary.id, step.id, ",".join(missing),
++                        getattr(revalidation, "status_code", None),
++                    )
+         for step in project.steps:
+             if step.to is not None or step.abandoned:
+                 step_retry_counts.pop((summary.id, step.id), None)
+@@ -632,41 +693,22 @@ class DispatcherLoop:
+         starving = no_progress and (
+             now - starvation_times.get(summary.id, 0.0)
+         ) >= STARVATION_COOLDOWN_SECS
+-        condition_b = not dispatchable and self.last_decided.get(summary.id) != signature
+-        gate_open = True
+-        gate_snap = None
+-        if condition_b:
+-            gate_snap = self._capacity_snapshot(
+-                summary.id, open_steps=open_steps, dispatchable=dispatchable
+-            )
+-            gate_open = gate_snap.proposal_target > 0
+-        actually_suppressed = (
+-            condition_b and not gate_open
+-            and active_open_steps
+-            and not breakthrough_pending
+-            and not starving
++        snap = self._capacity_snapshot(
++            summary.id, open_steps=open_steps, dispatchable=dispatchable
+         )
+-        if actually_suppressed:
+-            if not self._decide_gate_state.get(summary.id):
+-                self._decide_gate_state[summary.id] = True
+-                self._decide_gate_suppressed[summary.id] = self._decide_gate_suppressed.get(summary.id, 0) + 1
+-                LOG.info(
+-                    "decide (b) supply-gated project=%s occupied=%d unmatched=%d limit=%d (no execute headroom; signature stays pending)",
+-                    summary.id, gate_snap.occupied, gate_snap.unmatched_claimed,
+-                    gate_snap.project_limit,
+-                )
+-        else:
+-            self._decide_gate_state[summary.id] = False
+-        needs_decide = (
+-            not active_open_steps
+-            or (condition_b and gate_open)
+-            or breakthrough_pending
+-            or starving
++        drain = not active_open_steps
++        top_up = (
++            len(dispatchable) < _decide_low_water(snap.project_limit)
++            and snap.proposal_headroom > 0
+         )
++        bypass_cooldown = breakthrough_pending or starving
++        cooldown_until = getattr(self, "_decide_cooldown_until", {})
++        cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
++        demand = drain or top_up or bypass_cooldown
+         waiting = getattr(self, "_decide_waiting", None)
+         if waiting is None:
+             self._decide_waiting = waiting = {}
+-        if not needs_decide:
++        if not demand:
+             waiting.pop(summary.id, None)
+         else:
+             retry_at = getattr(self, "_decide_retry_at", {}).get(summary.id, 0)
+@@ -676,6 +718,9 @@ class DispatcherLoop:
+             elif decide_in_flight:
+                 entry = waiting.setdefault(summary.id, {"since": now, "reason": "in_flight"})
+                 entry["reason"] = "in_flight"
++            elif not cooldown_ok:
++                entry = waiting.setdefault(summary.id, {"since": now, "reason": "cooldown"})
++                entry["reason"] = "cooldown"
+             else:
+                 worker = self._worker("decide")
+                 if worker is None or capacity <= 0:
+@@ -689,11 +734,18 @@ class DispatcherLoop:
+                         summary.id, open_steps=open_steps, dispatchable=dispatchable,
+                         reserved_worker_name=worker.name,
+                     )
+-                    execute_capacity = (reserved_snap.proposal_target, reserved_snap.report_total)
++                    execute_capacity = (reserved_snap.free, reserved_snap.report_total)
++                    decide_max_steps = getattr(
++                        getattr(getattr(self.config, "tasks", None), "decide", None),
++                        "max_steps",
++                        8,
++                    )
++                    requested = min(reserved_snap.proposal_headroom, decide_max_steps)
+                     graph = build_decision_context(
+                         project,
+                         capabilities=capabilities,
+                         worker_capacity=execute_capacity,
++                        proposal_headroom=reserved_snap.proposal_headroom,
+                         graph_age_seconds=now - signature_times.get(summary.id, now),
+                         recovery_attempts=recovery_attempts,
+                     )
+@@ -707,6 +759,7 @@ class DispatcherLoop:
+                         entry["reason"] = "in_flight"
+                     else:
+                         identity = DecisionIdentity.from_headers(claim.headers)
++                        stats: dict = {}
+                         try:
+                             cancellation = TaskCancellation()
+                             LOG.info(
+@@ -715,7 +768,7 @@ class DispatcherLoop:
+                             )
+                             future = self.executor.submit(
+                                 run_decide_task, self.config, self.client, self.manager, project, graph,
+-                                worker, cancellation, identity=identity,
++                                worker, cancellation, identity=identity, commit_stats=stats,
+                             )
+                         except Exception:
+                             self._release_decide_claim(summary.id, worker.name, identity)
+@@ -727,12 +780,15 @@ class DispatcherLoop:
+                         project_tasks.append(decide_task)
+                         running_project_ids.add(summary.id)
+                         waiting.pop(summary.id, None)
+-                        if not hasattr(self, "_pending_decide_signatures"):
+-                            self._pending_decide_signatures = {}
+-                        self._pending_decide_signatures[summary.id] = signature
+                         if not hasattr(self, "_pending_decide_breakthrough"):
+                             self._pending_decide_breakthrough = {}
+                         self._pending_decide_breakthrough[summary.id] = breakthrough_sig
++                        if not hasattr(self, "_pending_decide_requested"):
++                            self._pending_decide_requested = {}
++                        self._pending_decide_requested[summary.id] = requested
++                        if not hasattr(self, "_pending_decide_stats"):
++                            self._pending_decide_stats = {}
++                        self._pending_decide_stats[summary.id] = stats
+                         if not hasattr(self, "_decide_dispatched_state"):
+                             self._decide_dispatched_state = {}
+                         if not hasattr(self, "_decide_dispatched_at"):
+diff --git a/cairn/src/cairn/dispatcher/tasks/decide.py b/cairn/src/cairn/dispatcher/tasks/decide.py
+index b36fffd..5416b3a 100644
+--- a/cairn/src/cairn/dispatcher/tasks/decide.py
++++ b/cairn/src/cairn/dispatcher/tasks/decide.py
+@@ -209,6 +209,61 @@ def _filter_unsafe_in_flight_abandons(mutations: dict, project) -> dict:
+     return filtered
+ 
+ 
++def _normalized_step_text(description: object) -> str:
++    return " ".join(str(description or "").split())
++
++
++def _step_proposal_key(description: object, from_ids: object, goal_id: object) -> tuple:
++    ids = from_ids if isinstance(from_ids, (list, tuple)) else []
++    return (
++        _normalized_step_text(description),
++        tuple(sorted({str(fid) for fid in ids})),
++        goal_id if isinstance(goal_id, str) else None,
++    )
++
++
++def _dedupe_step_proposals(mutations: dict, project) -> dict:
++    """Best-effort pre-commit dedup of proposed steps against open work (and the batch).
++
++    Key = (whitespace-normalized description, sorted from-fact ids, goal_id). No
++    lowercasing or punctuation stripping (paths/commands may be case-sensitive);
++    concluded, abandoned and inactive-goal steps are excluded from comparison.
++    """
++    steps = mutations.get("steps")
++    if not steps:
++        return mutations
++    active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
++    seen: set[tuple] = set()
++    for step in project.steps:
++        if step.to is not None or step.abandoned:
++            continue
++        goal_id = getattr(step, "goal_id", None)
++        if goal_id is not None and goal_id not in active_goal_ids:
++            continue
++        seen.add(_step_proposal_key(step.description, getattr(step, "from_", None), goal_id))
++    kept: list[dict] = []
++    dropped = 0
++    for item in steps:
++        key = _step_proposal_key(item.get("description"), item.get("from"), item.get("goal_id"))
++        if key in seen:
++            dropped += 1
++            continue
++        seen.add(key)
++        kept.append(item)
++    if not dropped:
++        return mutations
++    LOG.info(
++        "decide dedup dropped %d/%d duplicate step proposal(s) project=%s",
++        dropped, len(steps), project.project.id,
++    )
++    filtered = dict(mutations)
++    if kept:
++        filtered["steps"] = kept
++    else:
++        filtered.pop("steps", None)
++    return filtered
++
++
+ def _invoke(
+     manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
+ ):
+@@ -240,7 +295,8 @@ def _invoke(
+ 
+ 
+ def run_decide_task(
+-    config, client, manager, project, graph, worker, cancellation=None, *, identity: DecisionIdentity,
++    config, client, manager, project, graph, worker, cancellation=None, *,
++    identity: DecisionIdentity, commit_stats: dict | None = None,
+ ) -> str:
+     release_status = "failed"
+     try:
+@@ -351,6 +407,7 @@ def run_decide_task(
+                 mutations, project, open_steps_empty=not active_open_steps,
+             )
+             mutations = _filter_unsafe_in_flight_abandons(mutations, project)
++            mutations = _dedupe_step_proposals(mutations, project)
+             if mutations and callable(getattr(client, "commit_decide", None)):
+                 commit_resp = client.commit_decide(
+                     project.project.id, worker.name, mutations, identity=identity,
+@@ -359,8 +416,13 @@ def run_decide_task(
+                     commit_resp, project.project.id, "commit_decide", goal_id="-",
+                 ):
+                     return "failed"
++                if commit_stats is not None and isinstance(getattr(commit_resp, "data", None), dict):
++                    created = commit_resp.data.get("created_steps")
++                    if isinstance(created, list):
++                        commit_stats["created_steps"] = len(created)
+                 release_status = "succeeded"
+                 return "success"
++            created_count = 0
+             for index, item in enumerate(mutations.get("steps", [])):
+                 response = client.create_step(
+                     project.project.id, item["from"], item["description"], worker.name,
+@@ -371,6 +433,9 @@ def run_decide_task(
+                     index=f"steps[{index}]", goal_id=item.get("goal_id") or "-",
+                 ):
+                     return "failed"
++                created_count += 1
++            if commit_stats is not None:
++                commit_stats["created_steps"] = created_count
+             for index, item in enumerate(mutations.get("step_updates", [])):
+                 changes = {"abandoned": True} if item.get("action") == "abandon" else {"priority": item["priority"]}
+                 response = client.update_step(project.project.id, item["id"], **changes)

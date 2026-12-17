@@ -1,0 +1,35 @@
+## Verdict: FAIL
+
+Two issues need attention before relying on this in an assessment:
+
+1. **Dedup can suppress distinct work.** In `cairn/src/cairn/dispatcher/tasks/decide.py`, whitespace normalization conflates descriptions such as testing passwords `"a  b"` and `"a b"`, with the same facts and goal. Use exact descriptions, or a normalization that preserves meaningful whitespace; add a regression test.
+
+2. **Revalidation has a claim race.** In `cairn/src/cairn/dispatcher/scheduler/loop.py`, the snapshot can show `worker is None`, then another dispatcher can claim the step before the unconditional abandon PATCH. Unless the server already rejects abandoning claimed steps, use an atomic conditional abandon. If missing facts must never be dispatched, validate them atomically at claim time too.
+
+### Q1. Trigger and waiting
+
+The cooldown placement and stated priority are correct: breakthrough/starvation skip the cooldown wait, but not failure backoff or in-flight checks.
+
+Assuming the described dispatch bookkeeping, persistent starvation can bypass cooldown again after 600 seconds **from dispatch**, provided no-progress still holds. Thus it can shorten the effective 900-second low-yield cooldown; a decide lasting over 600 seconds could be followed immediately by another starvation-triggered decide. Verify cancellation/failure rollback separately; that unchanged code is not shown.
+
+`no_worker` also covers `capacity <= 0`, so it does not necessarily mean no suitable worker exists. Waiting `since` is retained across reason changes, so it measures total waiting time, not time in the current reason.
+
+### Q2. Yield accounting
+
+The threshold, zero-request handling, cap, and per-project storage are coherent under single-flight.
+
+Check the **real commit API contract**: if a successful response omits `created_steps` or returns it in another shape, yield is silently unmeasured and persistent zero-yield decides may remain on the base cooldown. Add an integration test for successful step-creating, non-step-only, and empty decisions. The supplied commit test uses a fabricated response reporting two created steps for one retained proposal.
+
+### Q3. Revalidation
+
+Excluding a stale step locally on PATCH failure is reasonable, provided each tick fetches a **fresh, authoritative, complete** project snapshot. Otherwise the local mutation can prevent the promised retry. Besides the race above, consider locally running futures whose server-side claim has disappeared.
+
+### Q4. Dedup
+
+Both commit paths are covered, and the open/active-goal scope is reasonable. The meaningful-whitespace collision is blocking as noted above.
+
+### Q5. Prompt and header
+
+Headroom is clearly rendered when both arguments are supplied. However, it is an **advisory prompt ceiling**, not an enforced limit in the shown changes; enforce it before commit if exceeding it is unacceptable. Also, header counts are recomputed from the project rather than taken from `reserved_snap`, so they can differ from scheduler counts, particularly around retries/local state.
+
+I reviewed the attached diffs only; I could not independently run the tests or verify the six baseline failures.

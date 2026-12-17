@@ -1,0 +1,49 @@
+## Post-Implementation Review — Phase 2
+
+### Q1. Trigger/cooldown/yield correctness
+
+**`bypass_cooldown` placement — correct.** `cooldown_ok = bypass_cooldown or now >= cooldown_until.get(...)` means breakthrough/starvation both (a) skip the `elif not cooldown_ok` waiting entry and (b) proceed straight to the worker check. Since `bypass_cooldown` short-circuits the `or`, a stale cooldown never blocks a bypass event. Confirmed.
+
+**Starvation runaway — no.** `starving` requires `now - _last_starvation_at >= 600`, and `_last_starvation_at` is mutated at dispatch (existing behavior). Bypass repeats at most every 600s per starvation episode. Breakthrough is self-limiting via `_last_decided_breakthrough[pid] = breakthrough_sig` on success — same signature won't re-fire. Combined with streak-escalated cooldown on the non-bypass paths, no runaway path exists.
+
+**Priority order & names** (`backoff > in_flight > cooldown > no_worker > no_project_slot`) — correct and matches the described semantics.
+
+**One observation (non-blocking):** on a *failed/rejected* decide, cooldown is not re-anchored (only `_decide_retry_at` backoff applies). If a bypass-triggered decide fails, the stale cooldown remains — but the bypass condition itself is still active, so it re-fires correctly. No bug, just worth knowing.
+
+### Q2. `_record_decide_completion`
+
+No issues found:
+- Streak cap 4 → 900s max — matches test anchors exactly.
+- Zero-request no-measure (streak unchanged, cooldown re-anchored) — correct for the headroom=0 bypass edge case.
+- `created >= min(low_water, requested)` — sensible: doesn't penalize a small-but-full request.
+- `requested = min(headroom, max_steps)` captured at dispatch in pid-keyed dicts, popped in `_reap` — single-flight per project makes this race-free. Correct.
+
+### Q3. Revalidation
+
+**Acceptable.** Local `step.abandoned = True` before PATCH is safe (step is a local copy from the API response; next tick refetches fresh state, so a failed PATCH naturally retries). Exclusion-this-tick-regardless-of-PATCH-result is the right call — a step with missing `from_` facts can never execute.
+
+**Guards verified:** `step.to is None` (open), `not step.abandoned`, `step.worker is None` (claimed steps untouched), goal active-or-None. Correct.
+
+**Nit:** a persistently-failing PATCH retries every tick with a warning — no backoff. Low-volume in practice; acceptable.
+
+### Q4. Dedup
+
+Correct. Whitespace-only normalization (no case/punct stripping) is the right call for paths/commands. Sorted from-ids + goal_id as key components are sound. In-batch dedup via the growing `seen` set works. Both commit paths covered (dedup runs before the `commit_decide`/legacy branch point). Concluded/abandoned/inactive-goal steps correctly excluded from comparison.
+
+**Nit:** `item.get("from")` as a bare string (not list) would be treated as empty ids by `_step_proposal_key` — potential false-match edge case, but upstream schema validation likely prevents this.
+
+### Q5. Header + prompt
+
+Rendered text is correct and clear. `proposal headroom: N (propose up to this many distinct Steps; queued Steps wait for free slots)` reads well alongside "free slots now". The decide.md wording change ("headroom may buffer queued work even when no execute slots are free now") accurately explains the new semantics. Test updates reflect the changes consistently.
+
+**Nit:** when headroom is 0, the text reads "propose up to this many distinct Steps" with N=0 — slightly awkward but harmless.
+
+### Q6. Verdict
+
+**PASS-WITH-NITS:**
+1. Persistently-failing revalidation PATCH retries every tick without backoff (log noise only).
+2. Dedup `from` as bare string edge case (likely unreachable via schema validation).
+3. Header wording at headroom=0 is mildly awkward.
+4. Failed/rejected decides don't re-anchor cooldown (by design, but worth documenting).
+
+No blocking issues. The trigger logic, cooldown/yield accounting, and test coverage (including the updated snapshot anchors and new unit tests) are all consistent and correct.

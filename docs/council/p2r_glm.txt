@@ -1,0 +1,22 @@
+## Pass-2 verdict: PASS-WITH-NITS
+
+All five claimed fixes verified directly in code and tests:
+
+**Fix 1 (dedup normalization)** — `cairn/src/cairn/dispatcher/tasks/decide.py`: `_normalized_step_text` is now strip-only. Regression tests in `tests/cairn_y_core/test_decide_mutations.py` cover outer-whitespace dedup and case/internal-whitespace retention. ✓
+
+**Fix 2 (claim race, atomic)** — Verified end-to-end:
+- `server/models.py`: `UpdateStepRequest.if_unclaimed: bool = False`.
+- `server/routers/steps.py::update_step`: pops `if_unclaimed` from the dump (so it never reaches SQL), and under `BEGIN IMMEDIATE` — the same transaction mode as `claim_step` — drops the abandon when `row["worker"] is not None`. The check-then-write is genuinely atomic w.r.t. claims. Legacy unguarded path preserved (`test_claimed_unconcluded_step_can_still_be_abandoned` still passes semantics).
+- `scheduler/loop.py` revalidation sends `abandoned=True, if_unclaimed=True`; local `step.abandoned = True` exclusion happens regardless of response, and the next tick re-GETs. No lasting divergence.
+- `test_update_step_if_unclaimed_ignores_claimed_step` present in `tests/test_audit_regressions.py`, covering both claimed (stays False) and unclaimed (True) cases. ✓
+
+**Fix 3 (same-batch abandon)** — `_dedupe_step_proposals` excludes `abandoning_ids` from the comparison set; test `test_dedupe_step_proposals_ignores_steps_abandoned_in_same_batch` present. Ordering is also correct: dedup runs *after* `_filter_unsafe_in_flight_abandons`, so a step whose abandon was filtered (healthy in-flight) stays in the comparison set and its "replacement" is still deduped — which is the desired behavior. ✓
+
+**Fix 4 (prompt wording)** — `prompts/v2/decide.md` matches the new wording verbatim. ✓
+
+**Nits (non-blocking):**
+1. **Revalidation log ambiguity** — when the `if_unclaimed` guard no-ops the abandon, the response is still 200/ok, so the INFO log "dispatch revalidation abandoned stale step" fires even though nothing was abandoned. The returned row is available; comparing `abandoned` in the response would disambiguate.
+2. **Guard composition semantics** — `{"abandoned": true, "if_unclaimed": true, "priority": 5}` drops the abandon but still applies the priority. Reasonable, but "returns the unchanged row" only holds when abandon is the sole field (true for the dispatcher today); worth a doc comment.
+3. **No `extra="forbid"` on `UpdateStepRequest`** — a hand-rolled client typo (e.g., `if_unclaime`) would silently disable the guard. Only the typed dispatcher uses it today.
+
+Note: I verified all code paths and test content by inspection; I could not execute the suite in this session, so the "307 passed / 6 failed, same as baseline" figure is accepted as stated but not independently re-run.

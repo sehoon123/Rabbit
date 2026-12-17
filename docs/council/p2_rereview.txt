@@ -1,0 +1,23 @@
+Phase 2 re-review (pass 2) — fixes in response to your pass-1 findings. Autonomous multi-agent security assessment (authorized HTB-style labs).
+
+Pass-1 verdicts: terra FAIL (2 blocking), sol61 FAIL pending Q3 guard verification, glm PASS-WITH-NITS, sol62 did not review.
+
+Fixes applied:
+
+1. **Dedup normalization relaxed (terra blocking #1).** `_normalized_step_text(description)` is now `str(description or "").strip()` ONLY — internal whitespace, case and punctuation are preserved (no collapsing, no lowercasing, no punctuation stripping). Regression test updated: outer-whitespace-only difference is deduped; internal double space and case differences are preserved (retained).
+
+2. **Revalidation claim race closed atomically (terra blocking #2, sol61 Q3 guard).**
+   - Server: `UpdateStepRequest` gained `if_unclaimed: bool = False`; `PATCH /projects/{pid}/steps/{sid}` pops `if_unclaimed` from the update fields; when `abandoned=True and if_unclaimed and row["worker"] is not None` the abandon is ignored (returns the unchanged row). Normal `update_step` without `if_unclaimed` (legacy decide path, UI operators) is unchanged.
+   - Dispatcher revalidation now sends `client.update_step(pid, sid, abandoned=True, if_unclaimed=True)`; local exclusion from dispatch this tick is unchanged regardless of the response.
+   - New API test `test_update_step_if_unclaimed_ignores_claimed_step` verifies: claimed step → `abandoned` stays False; unclaimed step → abandoned True.
+   - Context: the dispatcher loop is single-threaded and is the only claimer in this deployment (server has no operator-claim API; claims only come from the dispatcher's claim loop), so the race window was structurally tiny; the server-side guard now makes it atomic anyway.
+
+3. **Dedup vs same-batch abandon (sol61 Q4 nit).** `_dedupe_step_proposals` now collects `step_updates` with `action == "abandon"` and excludes those step ids from the existing-open comparison set, so "abandon S + propose identical replacement" keeps the replacement. Test added.
+
+4. **Prompt wording (sol61 Q5 nit).** v2/decide.md: "(up to the proposal headroom / `{max_steps}`; ...)" → "(up to the smaller of proposal headroom and `{max_steps}`; headroom may buffer queued work even when no execute slots are free now)".
+
+5. Other pass-1 notes acknowledged as documented/non-blocking: revalidation PATCH failure retries once per tick (bounded, fresh GET each tick); `created_steps` is always returned by the real commit endpoint (`{"accepted": true, "created_steps": [...], "created_goals": [...]}`) and missing/non-list is treated as unmeasured; failed/rejected decides keep the existing `_decide_retry_at` backoff and do not touch the yield streak; headroom=0 wording "propose up to this many distinct Steps" is mildly awkward but unambiguous; header counts come from the project payload by design (existing behavior).
+
+Tests: full suite 307 passed, 6 failed = the same 6 pre-existing environmental failures as baseline (zero new).
+
+Verdict request: PASS / PASS-WITH-NITS (list) / FAIL (blocking only). Answer in English, be brief.

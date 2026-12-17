@@ -1,0 +1,467 @@
+## Overall verdict
+
+Proceed with the design, but change four things before implementation:
+
+1. **Make urgent backoff bypasses one-shot per event.** A persistent empty project must not bypass backoff every tick.
+2. **Use the commit response for yield**, preferably through a small optional result record that preserves `run_decide_task(...) == "success"`.
+3. **Do not deduplicate on description alone** unless descriptions are guaranteed to contain all target/context information.
+4. **Separate actual execution availability from proposal headroom everywhere in the prompt.**
+
+This is a design review based on the supplied state; I have not inspected the repository. In particular, fact deletion behavior and all consumers of the existing snapshot fields still need verification.
+
+## Q1. Trigger, headroom, and cooldown
+
+### Headroom formula: yes
+
+Use:
+
+```python
+proposal_headroom = max(
+    0,
+    project_limit + BUFFER - occupied - queued_ready,
+)
+```
+
+Keep `free` unchanged: it represents executable capacity available **now**, including shared-worker constraints. Proposal headroom represents desired additional work for this project, independent of whether workers are currently busy.
+
+Thus:
+
+```text
+project_limit=8, occupied=8, queued_ready=0 → headroom=4
+project_limit=8, occupied=8, queued_ready=3 → headroom=1
+project_limit=8, occupied=8, queued_ready=4 → headroom=0
+```
+
+The third case does not top up; the second also does not top up because the queue has reached `LOW_WATER`. That is the intended low-water behavior, not continuous maintenance of an exactly full buffer.
+
+Prefer naming the field **`proposal_headroom`**, rather than silently changing the meaning of `proposal_target`. Replace the old field and its consumers together if it is internal.
+
+Decide admission remains separate:
+
+- decide worker available;
+- existing global `capacity > 0` requirement;
+- project-slot admission;
+- no execute-project-quota consumption.
+
+Consequently, headroom can exist while admission is blocked. That is correct.
+
+### The ordinary refill trigger is correct
+
+```python
+refill_needed = (
+    queued_ready < LOW_WATER
+    and proposal_headroom > 0
+)
+```
+
+Queue zero is covered. Saturated execution with an empty queue should trigger refill when cooldown permits.
+
+### Critical correction: persistent urgency cannot bypass forever
+
+This literal formula is unsafe:
+
+```python
+needs_decide = (
+    not active_open_steps
+    or breakthrough_pending
+    or starving
+    or top_up
+)
+```
+
+An empty project whose decide repeatedly returns zero steps would decide every tick, completely defeating low-yield cooldown. Failed decides can similarly hammer the service if persistent urgency bypasses failure retry.
+
+Use this distinction:
+
+```python
+demand = (
+    refill_needed
+    or not active_open_steps
+    or breakthrough_pending
+    or starving
+)
+
+urgent_override = (
+    fresh_drain_event
+    or fresh_breakthrough_event
+    or fresh_starvation_event
+)
+
+needs_decide = demand and (
+    now >= cooldown_until
+    or urgent_override
+)
+
+failure_retry_allowed = (
+    now >= decide_retry_at
+    or urgent_override
+)
+```
+
+**Fresh** means an override has not already been consumed for that event. Consume it when a decide is actually admitted, not merely considered.
+
+- **Drain:** one override when active work transitions to empty. Repeated empty results are the same drain episode.
+- **Breakthrough:** one override per breakthrough revision.
+- **Starvation:** one override per eligible starvation window.
+
+The initial decide still runs immediately because no completion cooldown exists.
+
+This honors the agreed urgent-bypass behavior without introducing a retry storm. It needs a small amount of bookkeeping, not a new subsystem.
+
+Your existing starvation `600s` cooldown remains independently meaningful: it controls when another starvation event becomes eligible. Do not let failure rollback repeatedly recreate an immediately bypassable starvation event.
+
+## Q2. Cleanup and waiting reasons
+
+### Remove obsolete condition-(b) state
+
+Remove:
+
+- `condition_b`;
+- supply-gate evaluation;
+- `_decide_gate_state`;
+- `_decide_gate_suppressed`;
+- supply-gate logging;
+- `last_decided`;
+- `_pending_decide_signatures`;
+
+**provided a reference search confirms the last two serve no other purpose.** Updating obsolete state “harmlessly” obscures the new policy.
+
+Update tests rather than retaining dead production state solely because tests assign it.
+
+Do **not** remove these just because their names look related:
+
+- `_last_signature`;
+- `_signature_since` / signature timing;
+- breakthrough acknowledgement state;
+- pending starvation bookkeeping that remains necessary.
+
+Those still support liveness and completion handling.
+
+### Add a cooldown waiting reason
+
+I would add **`"cooldown"`**, but only when there is actual decide demand and cooldown is the blocking condition.
+
+Silence makes this important state indistinguishable from “no refill needed.” Since the phase intentionally introduces longer idle periods after poor yield, observability is worthwhile.
+
+Preserve a deterministic priority among blockers. At minimum:
+
+- an existing decide should report `in_flight`;
+- failed-attempt retry blocking should remain distinguishable from successful-attempt cooldown;
+- a healthy queue should not report `cooldown`.
+
+Do not emit a log every tick; transition-based logging is enough.
+
+## Q3. Report and prompt wording
+
+Choose **(i)**. Editing `v2/decide.md` is necessary because “up to idle capacity” contradicts buffered refill.
+
+Suggested header:
+
+```text
+# Worker capacity: {free}/{report_total} execute slots free now; {occupied} occupied; {queued_ready} ready queued; proposal headroom: {headroom} (project limit {project_limit} + buffer {buffer})
+```
+
+Append stalled work separately when nonzero:
+
+```text
+; {stalled} stalled
+```
+
+Use `occupied` for the occupancy number. Do not label `claimed` alone as the complete number “in flight” when occupancy also includes unmatched running steps.
+
+Suggested prompt bullet:
+
+> **Treat proposal headroom as a ceiling, not a quota**: propose only distinct, non-overlapping Steps, at most the smaller of the reported proposal headroom and `{max_steps}`. Headroom includes queued-work buffer, so you may propose Steps even when no execution slots are free now. Propose fewer—or none—when no useful distinct work is available.
+
+At headroom zero, no new Steps should be proposed; an urgent decide can still perform other allowed mutations.
+
+Keep `worker_capacity` describing actual free slots and total slots. Pass proposal headroom as a separate context value rather than putting it into a tuple whose first element historically meant “idle workers.”
+
+Update both exact-string tests. Preserving misleading wording to avoid changing tests would be the wrong trade-off.
+
+## Q4. Yield measurement and cooldown
+
+### Prefer commit-response yield
+
+The commit response already provides the authoritative answer:
+
+```python
+accepted_count = len(response["created_steps"])
+```
+
+A project-ID baseline diff is only an approximation:
+
+- another writer may create steps during the decide;
+- accepted steps could disappear before the next observation;
+- project-fetch failure delays measurement;
+- the observation can occur well after completion.
+
+“No concurrent decide” is not the same invariant as “no other step writer.”
+
+Preserve the string-return contract with a small optional per-invocation record, for example:
+
+```python
+run_decide_task(..., commit_stats=None) -> str
+```
+
+Populate that record from the accepted commit response. Store it with the future’s metadata and read it only after completion. Existing tests asserting `"success"` remain valid.
+
+Distinguish **unknown count** from a known count of zero. Do not silently treat absent metadata as zero yield.
+
+This is preferable to a new reporting subsystem or changing every caller to a large result protocol.
+
+### Requested target
+
+Capture the proposal ceiling actually shown to the model:
+
+```python
+requested = min(proposal_headroom_at_dispatch, max_steps)
+```
+
+Capture it at dispatch; do not reconstruct it from post-decide capacity.
+
+Also, `requested == 0` **is possible**: breakthrough or starvation can trigger with no proposal headroom. The draft’s “impossible” claim only holds for ordinary refill.
+
+### Healthy threshold
+
+Your option **(a)** is a reasonable V1 policy:
+
+```python
+healthy = accepted_count >= min(LOW_WATER, requested)
+```
+
+Evaluate it only when `requested > 0`.
+
+For `requested == 0`:
+
+- do not classify the outcome as low yield;
+- do not reset or increment the yield streak;
+- apply the existing streak’s cooldown.
+
+This avoids penalizing evaluation-only decisions.
+
+### Cooldown update
+
+For successful completions with positive requested target:
+
+```python
+if healthy:
+    streak = 0
+else:
+    streak = min(streak + 1, 4)
+
+delay = min(900, 60 * (2 ** streak))
+cooldown_until = finished_at + delay
+```
+
+This produces:
+
+```text
+healthy:       60s
+first low:    120s
+second low:   240s
+third low:    480s
+fourth+:      900s
+```
+
+If you want the **first low-yield result** to receive 60 seconds, that is a different indexing convention; choose explicitly.
+
+Anchor to the completion timestamp captured in `_reap`, not a later successful project fetch. An actual worker-finish timestamp would be more precise, but is unnecessary complexity for V1.
+
+### Failed/rejected decides
+
+Keep failure retry separate. It covers a different condition and has a different timescale.
+
+For non-success:
+
+- do not change the yield streak;
+- do not invent a successful-completion cooldown;
+- apply existing failure retry handling;
+- allow only a **fresh** urgent event to bypass it.
+
+Check `"rejected"` and exception paths as well as `"failed"`.
+
+The draft’s “failure retry untouched” wording conflicts with the previously agreed bypass requirement unless those bypass semantics already exist.
+
+## Q5. Deduplication
+
+### Normalization
+
+Use a deliberately conservative normalization:
+
+```python
+normalized_description = " ".join(description.lower().split())
+```
+
+`casefold()` is also reasonable, but unnecessary unless Unicode matching matters.
+
+**Do not strip trailing punctuation in V1.** Descriptions may contain commands, paths, expressions, or other punctuation-bearing content. Exact normalized dedup should not become fuzzy matching.
+
+### Key: description alone is potentially unsafe
+
+Consider:
+
+```text
+Description: "Enumerate services"
+from: [host_A_fact]
+```
+
+versus:
+
+```text
+Description: "Enumerate services"
+from: [host_B_fact]
+```
+
+Those are not necessarily duplicates.
+
+Prefer:
+
+```python
+key = (
+    normalized_description,
+    tuple(sorted(set(step.from_))),
+)
+```
+
+Include other execution-bearing structured fields if they exist. Do not invent additional semantic matching.
+
+Description-only dedup is acceptable only if the schema/prompt guarantees that descriptions fully identify the action and target. The supplied information does not establish that guarantee.
+
+This conservative key will miss some semantic duplicates. That is acceptable for V1; false-positive suppression can destroy legitimate work.
+
+### Scope
+
+Deduplicate against:
+
+- relevant existing open work;
+- earlier **retained** proposals in the same batch.
+
+Do not include concluded steps by default. Re-execution after a changed environment can be legitimate.
+
+Align existing-work scope with scheduling reality:
+
+- exclude abandoned work;
+- exclude inactive-goal work;
+- include claimed work and temporarily backed-off work;
+- explicitly resolve how permanently retry-exhausted work is treated.
+
+Otherwise, a non-runnable old record can permanently suppress useful proposals. Conversely, allowing identical replacements must not accidentally become an undocumented retry-limit bypass.
+
+### Placement
+
+Filtering immediately before `commit_decide` in `tasks/decide.py` is appropriate for the agreed dispatcher-side V1.
+
+Prefer a fresh project read there if practical. The decide-start snapshot can contain work that has since concluded or been abandoned, causing unnecessary suppression.
+
+Call this **pre-commit deduplication**, not an atomic uniqueness guarantee. Other writers or dispatchers can still race it. No server API change is needed for the stated scope.
+
+Log proposed, dropped, and accepted counts separately.
+
+## Q6. Dispatch-time revalidation
+
+Missing referenced facts are a suitable narrow deterministic check:
+
+```python
+set(step.from_) <= fact_ids
+```
+
+Apply it only when:
+
+- the project payload contains the complete relevant fact set;
+- the step is open;
+- the goal is active;
+- the step is unclaimed.
+
+Do not infer supersession, contradiction, or obsolescence from prose. Those are outside this phase.
+
+If facts are never deleted, this mostly catches malformed or inconsistent references—not normal stale knowledge. Verify that assumption rather than claiming this is broad stale-work detection.
+
+### PATCH failure handling
+
+**Do not execute the invalid step even if abandonment fails.**
+
+However, distinguish:
+
+- locally excluded from dispatch;
+- successfully persisted as abandoned.
+
+On PATCH failure:
+
+- keep it out of the current dispatchable set;
+- log the persistence failure accurately;
+- retry through the normal loop;
+- do not mark the whole project as successfully repaired.
+
+Also ensure pre-commit dedup does not treat a known-invalid, non-dispatchable record as useful existing supply forever. Sharing a small validity predicate is reasonable; building a validation framework is not.
+
+### Visibility to refill
+
+Recompute dispatchable work and snapshot inputs **after** filtering.
+
+One correction to the draft:
+
+> Dropping an unclaimed queued step reduces `queued_ready`, but ordinarily does **not** reduce `occupied`.
+
+Occupancy is running-or-claimed, so an unclaimed queued step was not contributing to it.
+
+The lower queue increases headroom and may trigger refill. It does not inherently bypass cooldown; a newly entered drain episode can use the drain override described above.
+
+## Q7. State, backlog, reporting, and tests
+
+### State
+
+Keep per-attempt data with the future where feasible:
+
+- requested proposal ceiling;
+- commit statistics;
+- pending breakthrough identity;
+- whatever completion bookkeeping remains necessary.
+
+Per-project state includes:
+
+- cooldown deadline;
+- capped low-yield streak;
+- minimal consumed/pending urgency bookkeeping.
+
+If using commit statistics, you do **not** need:
+
+- step-ID baselines;
+- `_decide_just_finished`;
+- deferred yield-evaluation state.
+
+Clear all new state in `_clear_project_state`, including cancellation, project disappearance, and stale completion paths.
+
+### `_decide_backlog` and `_decide_dispatched_state`
+
+Audit them explicitly:
+
+- Backlog demand must be **revalidated** before admission. A project may acquire enough queued work while waiting.
+- Backlog membership must not become a permanent substitute for current trigger evaluation.
+- Repeated low-water ticks must not enqueue duplicate decide requests.
+- Consuming an urgency override belongs at actual admission, not backlog insertion.
+- A newly arriving breakthrough while decide is running must survive that decide’s completion.
+- Signature-based dispatch state must not continue suppressing level-triggered refill.
+
+Do not change `decide_running` to mean “wants a decide” or “is cooling down.” It should remain actual in-flight decide work.
+
+### Additional tests
+
+Beyond your list, add:
+
+1. **Empty project + zero-step success:** one attempt, then cooldown—not one attempt per tick.
+2. **Empty project + failure:** retry backoff is effective after the one-shot bypass is consumed.
+3. **Persistent breakthrough + repeated failure:** no unrestricted retry loop.
+4. **New breakthrough during an in-flight decide:** not accidentally acknowledged by the older attempt.
+5. **Urgent decide at headroom zero:** valid, no low-yield penalty.
+6. **Cooldown anchored to completion:** delayed next project fetch does not restart the timer.
+7. **Actual requested ceiling respects `max_steps`.**
+8. **Unrelated concurrent step creation:** does not inflate measured yield.
+9. **Revalidation PATCH failure:** invalid step is not dispatched; persistence failure remains visible.
+10. **Revalidation removes queued, not occupied, work.**
+11. **Same description, different `from` sets:** retained under the conservative dedup key.
+12. **Inactive-goal or invalid old steps:** do not poison dedup/refill.
+13. **Backlog demand becomes obsolete before admission:** no unnecessary decide.
+14. **Project cleanup and late future completion:** no leaked or resurrected state.
+
+**Scope control:** avoid fuzzy dedup, adaptive buffers, semantic fact validation, and a generic policy framework. The valuable additions here are a clear capacity contract, authoritative yield measurement, bounded urgent overrides, and deterministic filtering.
