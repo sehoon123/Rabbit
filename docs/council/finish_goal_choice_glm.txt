@@ -1,0 +1,19 @@
+Verified the quoted fragments match `cairn/src/cairn/dispatcher/prompts/v2/execute.md`. Answer:
+
+Q1. CHOICE: 2 (dsk).
+
+Replacement instruction: in `v2/execute.md`, Handoff bullet, replace the fragment
+
+`without an immediate Goal win after quick checks`
+
+with
+
+`unless the Goal is reachable by direct continuation of what you have already proven`
+
+Nothing else changes. Resulting sentence reads: "…or you cross a **major new privilege, access, or network boundary** (…) unless the Goal is reachable by direct continuation of what you have already proven—persist ephemeral access…". This is the single smallest edit that removes the exact stop trigger the council identified as the blocker, while staying WHAT-not-HOW, generic, and adding zero new shackles. Why not the others: terra embeds three guardrail clauses into a subordinate clause (heavy, redundant with rules stated elsewhere); glm leaves the HO stop trigger intact, so CS and HO would give contradictory instructions at a boundary; sol61 is the right semantics but the largest rewrite, and "supported next action" is a softer evidentiary bar than "what you have already proven".
+
+Q2. No conflict with the intro. The intro's two halves map cleanly onto the new HO: "Chain directly through immediate wins" = the unless-exception; "hand off promptly across major boundaries" = the default at a boundary. HO is the operative return rule and carries the precise exception (the old "without an immediate Goal win" already created this intro-vs-HO structure; dsk just widens the exception from "immediate win" to "direct continuation", which is the same direction the intro's "chain directly" already points). No redundancy with the verbatim-evidence/acquired clauses: the em-dash persist/return instructions still govern the handoff action only, and "proven" harmonizes with the prompt's existing evidence vocabulary ("verified, reusable impact", "Match prose certainty to tested evidence"). No fix needed.
+
+Q3. Over-chaining is bounded by the three load-bearing words already in the clause: "Goal" (continuation must run toward the Goal, not lateral exploration—scope creep onto other surfaces still triggers handoff), "direct" (a new investigation still triggers handoff), "proven" (speculative pivots don't qualify; ties into the negative-control/evidence-certainty rules). Sibling overlap and destructive/shared-state actions need no restatement here: the CS non-overlap bullet and the "Direct evidence & preserve shared state" bullet govern all worker actions unconditionally—repeating them inside the exception (terra's approach) risks being read as applying *only* during continuation and violates the minimal-edit taste. Residual judgment ("is this continuation direct?") is inherent to a WHAT-level standard; the hard license to stop at any boundary without a quick win is gone. No extra words needed.
+
+Q4. Fallback: glm's CS sentence ("If verified progress opens a direct path to the Goal, finish that path within this Step before returning.") — it adds the affirmative duty without touching HO again. Only if workers still stop early *and* glm's sentence also fails, consider a Decide-prompt clause; not before.

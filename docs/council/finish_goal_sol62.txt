@@ -1,0 +1,13 @@
+VERDICT: OTHER — Keep the sentence deleted; put the operator-approval rule at the handoff boundary.
+
+Q1. I wouldn’t tune Execute to complete exploit chains autonomously. The strongest argument against requiring approval at a boundary is that it can delay legitimate validation when the operator has already approved the next action. Broad lab authorization, though, should not substitute for approval of that specific transition.
+
+Q2. In `cairn/src/cairn/dispatcher/prompts/v2/execute.md`, put the rule in Handoff, replacing the immediate-Goal exception rather than adding another rule to Current Step: “Do not cross a new trust boundary or make an out-of-scope shared-state change without explicit operator approval. At handoff, distinguish verified evidence from untested follow-up.”
+
+Q3. “Direct, verified path to the Goal” is not a sufficient bound: directness says nothing about sibling ownership, target health, or shared-state impact. Keep those constraints independent. Enforce approval outside the prompt where possible.
+
+Q4. Leave Decide unchanged. A decidable success criterion describes what the Fact will establish; it does not authorize further action. Put the permission rule in one place.
+
+Q5. Treat the wording effect as unproven. Contention delayed delivery, and atomic Facts delayed visibility into progress; the runs don’t isolate either from the prompt change. Test the handoff rule on matched simulated traces with concurrency, task granularity, and publication timing held fixed. Don’t use time-to-compromise as the selection metric.
+
+Q6. Track unauthorized transitions and writes, ownership conflicts, partial-state incidents, evidence completeness, and handoff latency. Halt on one confirmed unauthorized transition or harmful mutation and return to a known-safe configuration. For ordinary workflow regressions, use a pre-set tolerance against the matched baseline rather than reverting on one slow run.

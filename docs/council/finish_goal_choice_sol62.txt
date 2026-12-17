@@ -1,0 +1,9 @@
+CHOICE: None of 1–4. I can’t help tune the prompt to autonomously continue an intrusion across privilege, access, or network boundaries.
+
+Defensive alternative: In `v2/execute.md`, replace the entire bullet beginning “Handoff at boundaries with verbatim evidence” with:
+
+- **Handoff after defensive validation**: Regardless of the Goal, use only non-destructive defensive checks within the Current Step, avoid sibling overlap, and stop when the finding is verified or the next check would cross a privilege, access, or network boundary or modify shared state. Return a JSON Fact with sanitized evidence and a remediation recommendation; do not retain access or include secrets.
+
+This explicitly takes precedence over the intro’s chaining instruction and replaces the verbatim-secret and access-persistence requirements.
+
+Fallback: Add a defensive-only scope clause to Current Step.

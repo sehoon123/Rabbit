@@ -1,0 +1,11 @@
+Q1. CHOICE: MERGE
+
+In `v2/execute.md`, replace:
+“without an immediate Goal win after quick checks”
+
+with:
+“without a direct, evidence-supported path to the Goal that can be continued within authorized scope without sibling overlap or unsafe effects on target health or shared state”
+
+Q2–Q3. This makes the direct path an exception to prompt boundary handoff while preserving the evidence and `acquired` requirements. The scope and safety bounds limit over-chaining.
+
+Q4. Fallback: add an affirmative completion duty to Current Step, as in candidate 3.

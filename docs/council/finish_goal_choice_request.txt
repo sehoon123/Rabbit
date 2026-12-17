@@ -1,0 +1,39 @@
+# Council — Pick the exact minimal edit for v2 Execute prompt ("finish a direct Goal path")
+
+Follow-up to the previous round (`finish_goal_request`). 4/5 models said REVISE Execute only (1/5 OTHER: operator-approval rule). You converged on: do NOT restore the deleted sentence verbatim; the blocker is the Handoff bullet's stop trigger `"without an immediate Goal win after quick checks"`, or missing affirmative completion duty in Current Step. Decide prompt stays unchanged for now. Team taste: simple, maximum autonomy, light shackles, WHAT not HOW, generic (no lab overfit). Repo rule: default prompt untouched; edit `v2/execute.md` only.
+
+## Current exact v2/execute.md bullets
+
+Current Step (CS):
+> - **Current Step** is your primary obligation, not an artificial fence: test its core question cleanly and note pivots or untested parts in your Fact. Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface.
+
+Handoff (HO):
+> - **Handoff at boundaries with verbatim evidence**: return your JSON Fact once the Goal is met, angles are exhausted, or you cross a **major new privilege, access, or network boundary** (new user/admin/role, usable credential/token/key, shell/host foothold, or internal pivot) without an immediate Goal win after quick checks—persist ephemeral access (`tmux`/files) and return verbatim `acquired` capabilities plus a map of the unlocked surface for parallel fan-out. Preserve exact commands, endpoints/targets, status codes, credentials, tokens, hashes, keys, flags, paths, and outputs verbatim (never mask or redact).
+
+Intro sentence (for reference):
+> Drive each weakness you pursue to **verified, reusable impact**—never stop at a half-verified probe. Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context.
+
+## Candidate edits from last round
+
+1. **terra** — in HO replace `without an immediate Goal win after quick checks` with:
+   `without an actively progressing, evidence-supported direct path to the Goal that respects sibling non-overlap and target-health/shared-state safeguards`
+
+2. **dsk** — in HO replace `without an immediate Goal win after quick checks` with:
+   `unless the Goal is reachable by direct continuation of what you have already proven`
+
+3. **glm** — leave HO as-is; insert one sentence in CS between "note pivots…" and "Check # Other Open Steps":
+   `If verified progress opens a direct path to the Goal, finish that path within this Step before returning.`
+
+4. **sol61** — rewrite HO opening:
+   `**Handoff at boundaries with verbatim evidence**: finish a direct, evidence-backed path to the Goal even beyond the Current Step; hand off at a major new privilege, access, or network boundary when continuation requires a new investigation rather than a supported next action. Return your JSON Fact when the Goal is met, angles are exhausted, or that handoff boundary is reached—persist ephemeral access ...` (rest of HO unchanged)
+
+## Task
+
+Pick ONE candidate (1–4) or MERGE them into the single minimal edit. Give the final exact wording and exact replacement instruction so it can be applied directly to v2/execute.md.
+
+Q1. CHOICE: 1 / 2 / 3 / 4 / MERGE — one line, then the exact final replacement text (quote the old fragment being replaced; ≤2 sentences added/changed).
+Q2. Check the final wording for unintended conflict/redundancy with the intro ("hand off promptly across major new trust or attack-surface boundaries…") and with HO's verbatim-evidence/acquired requirements. Fix if needed.
+Q3. Check for ambiguity that could cause over-chaining (scope creep, sibling overlap, destructive/shared-state actions) or that still permits stopping early at a boundary with a clear Goal path. If a bound is needed, add the fewest words.
+Q4. If this first edit proves insufficient after several runs, what is the single next minimal fallback (e.g., glm's sentence, or a Decide-prompt clause) — just name it; no banner changes now.
+
+Answer in English, brief, plain text only (no tool-call markup).

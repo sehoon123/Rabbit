@@ -1,0 +1,19 @@
+VERDICT: REVISE — adjust the Handoff exception, not the deleted sentence.
+
+Q1. The Handoff bullet’s “immediate Goal win after quick checks” is the more likely constraint: it can make a worker hand off even when an evidence-supported Goal path is still progressing. The strongest argument against changing it is that the observed difference is heavily confounded; relaxing handoff could increase wasted or overlapping work without improving completion time.
+
+Q2. In the Handoff bullet, replace “without an immediate Goal win after quick checks” with:
+
+“without an actively progressing, evidence-supported direct path to the Goal that respects sibling non-overlap and target-health/shared-state safeguards”
+
+Leave the rest of the bullet and the existing provenance rules unchanged. Evidence should support the path and next action, not require the entire chain to be proven in advance.
+
+Q3. Yes. An explicit bound is worthwhile because this exception otherwise competes with the handoff rule. The proposed wording requires both active progress and compliance with existing safeguards; a merely speculative continuation should hand off. Avoid adding a separate list of prohibited techniques or extra checks.
+
+Q4. Execute-only for now. Decide’s boundary-scoped steps are useful for parallelism, and changing both prompts would obscure attribution. Revisit Decide only if traces show its wording independently prevents reasonable continuation.
+
+Q5. Give substantial weight to contention, Fact visibility, scheduling, and model variance; the examples do not establish a prompt effect. A/B-test rather than infer causality from the next run. Randomize comparable isolated runs with the same budgets and concurrency, and record shared-resource contention and publication delays. Use at least 20 runs per arm if feasible; treat that as exploratory, not precise.
+
+Q6. Track goal completion by deadline, time-to-goal including unsolved runs, worker time per success, within-step chain completions, duplicate or abandoned work, boundary-to-Fact delay, Decide cycles, contention, and provenance or state incidents.
+
+Pause immediately for any confirmed destructive, out-of-scope, or serious target-health incident; investigate before resuming. After the comparison, revert if results consistently show a material regression—for example, completion down by 10 percentage points or time-to-goal up by 20% without a compensating completion gain. If uncertainty is large, extend the test rather than treating a noisy threshold crossing as conclusive.

@@ -1,0 +1,11 @@
+Q1. CHOICE: 2 (dsk).
+Replace in the Handoff bullet:
+OLD: `without an immediate Goal win after quick checks`
+NEW: `unless the Goal is reachable by direct continuation of what you have already proven`
+Result reads: "...or internal pivot) unless the Goal is reachable by direct continuation of what you have already proven—persist ephemeral access ... and return verbatim `acquired` capabilities plus a map of the unlocked surface for parallel fan-out." Only this fragment changes.
+
+Q2. No conflict. Intro's "chain directly through immediate wins" is reinforced, not contradicted; "hand off promptly across major new trust or attack-surface boundaries" remains the default and is only excepted when a proven direct path reaches the Goal. HO's verbatim-evidence / persist-ephemeral-access / `acquired` requirements are untouched and still fire on every actual handoff; continuing through a boundary to finish the Goal keeps those practices in place. No fix needed.
+
+Q3. Bounds are adequate with no added words: "of what you have already proven" limits continuation to already-demonstrated access/capability (no scope creep into new investigation), and Current Step's "avoid overlap or pivoting onto a sibling's surface" covers sibling overlap. The clause decides continue-vs-handoff, not whether an action is permitted, so destructive/shared-state conduct stays under existing goal authorization and any target-health rules. If no such rule exists elsewhere, the fewest-word bound is one word: `direct, non-destructive continuation`; otherwise leave it unshackled.
+
+Q4. Fallback: glm's Current Step sentence (insert `If verified progress opens a direct path to the Goal, finish that path within this Step before returning.`).

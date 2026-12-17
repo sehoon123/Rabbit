@@ -1,0 +1,73 @@
+# Council — Should the dispatcher stop overriding the planner's in-flight Step abandons?
+
+Autonomous multi-agent security assessment system (Cairn, authorized labs). The dispatcher has a server graph, a Decide lane (LLM planner), and Execute workers. Team design taste: simplicity ("elegance is in simple"), maximum agent autonomy, light shackles — "shackle the warrant, never the verdict space".
+
+Current v2 decide prompt guidance:
+> **Prune dead ends cleanly**: let healthy running (`in flight`) Steps finish; abandon only Steps you can justify as obsolete or unrecoverable. Queued Steps planned before newer evidence may rest on outdated assumptions: keep still-valid ones, prune or reprioritize those the new evidence makes obsolete.
+
+## Current code
+
+In `tasks/decide.py`, after Decide returns and before mutations are committed:
+
+```python
+def _filter_unsafe_in_flight_abandons(mutations: dict, project) -> dict:
+    """Prevent Decide from prematurely SIGKILLing healthy, actively-running workers.
+    Decide only sees graph Facts (not live worker terminal output), so abandoning a
+    healthy claimed step mid-exploit destroys 15-25+ minutes of active work ...
+    Unclaimed steps, retry-capped steps, steps that have already failed repeatedly
+    (failure_count >= 2), and steps belonging to a deleted sub-goal may still be
+    abandoned freely."""
+    for item in step_updates:
+        if item.get("action") == "abandon":
+            step = steps_by_id.get(item.get("id"))
+            if (step.worker is not None and step.to is None and not step.abandoned
+                    and (step.failure_count or 0) < 2
+                    and step.goal_id not in deleted_goal_ids):
+                LOG.info("decide skipped abandoning healthy in-flight step ...")
+                continue   # silently dropped; no feedback in next Decide context
+        kept_updates.append(item)
+    ...
+# caller: mutations = _filter_unsafe_in_flight_abandons(mutations, project)
+```
+
+Server: `commit_decide` applies `step_updates` via `PATCH /steps/{id}`; `abandoned=True` is accepted for any unconcluded step (separate dispatch-revalidation uses `if_unclaimed=True`, not part of this question).
+
+Dispatcher (`scheduler/loop.py`), each tick:
+- builds `abandoned_step_ids = {step.id for step in project.steps if step.abandoned}`
+- for each running execute task: `if task.step_id in abandoned_step_ids: task.cancellation.cancel("step abandoned")`
+- `TaskCancellation.cancel` signals the attached exec process (`ExecProcess.cancel` kills the tagged process tree in the container)
+- execute returns `"failed"` with `failure_reason=None`; server `release_step` marks execution `cancelled`, clears `step.worker`; step stays `abandoned=1`; no outcome Fact is produced (workspace artifacts remain on disk).
+- goal-completion cancellation and inactive-goal cancellation are separate paths, unchanged.
+
+What Decide sees: graph only — goals, unclaimed/stalled steps, "Steps in flight (claimed by a worker — running now, outcome pending)" with Step fields (`worker`, `created_at`, `last_heartbeat_at`, `failure_count`, `failure_reason`, `priority`), recent facts, findings. It never sees live worker terminal output/logs, and is never told when an abandon is dropped.
+
+## Observed usage (5 recent completed projects; generic, no target details)
+
+- 39 distinct Step IDs were targeted by `"action":"abandon"` in committed decide outputs (some repeated across consecutive decides; one in-flight step was targeted 7 times).
+- 20 requests hit unclaimed (`worker=None`) steps and were applied (`abandoned=1`), never executed. All 20 applied abandons were unclaimed steps.
+- ~10 distinct in-flight (claimed) steps had a planner abandon request while running; the filter dropped it. Every one of them later concluded normally and produced an outcome Fact. Several finished 16 seconds to 4 minutes after the attempted abandon; one finished ~24 minutes after the first attempt (7 blocked attempts) and produced that campaign's key supported breakthrough fact.
+- Some blocked attempts followed a new Fact that directly refuted the running step's premise (e.g., a negative result on the oracle/permission the step was built on); the step was still forced to run to completion (the filter only cares about worker/failure_count), yielding negative/unrecoverable outcome facts minutes later.
+- Only dispatcher logs record the skip; the planner's context has no trace of it, so it may retry the same abandon on later decides.
+
+## Tension
+
+- Autonomy/simplicity: silently overriding the planner's explicit abandon is a hidden verdict-space restriction; v2 prompt already supplies the planning rule ("abandon only Steps you can justify as obsolete or unrecoverable"), so the hard-coded `failure_count >= 2` gate duplicates and overrides prompt judgment invisibly.
+- Safety: Decide lacks live worker output; an abandon can kill 15–25 minutes of healthy active work that was nearly finished; cancelling mutating steps mid-flight leaves no Fact and may leave target/artifacts in partial state, and a retry duplicates work. (Conversely, keeping a refuted-premise mutator running is also a cost/risk.)
+- Simplicity: removing means deleting one filter call (loop cancellation machinery already exists). Keeping means hidden overrides and repeated attempts.
+
+## Options (not exhaustive)
+
+- A. Keep as-is.
+- B. Remove the decide-side filter entirely: every committed `step_updates.abandon` applies to in-flight steps too; loop cancels the task; prompt guidance remains the only (soft) shackle.
+- C. Relax the filter, e.g.: allow in-flight abandon once `failure_count >= 1`; protect only "fresh" steps (started < N minutes ago); or keep the block but tell the planner in its next context / error response that the abandon was rejected.
+- D. Anything simpler/better.
+
+## Questions
+
+Q1. Verdict on (B) removing the filter given the design taste and evidence: REMOVE, KEEP, or RELAX? Give the single strongest argument against your own verdict.
+Q2. If REMOVE: what companion change, if any, is needed at the same time — prompt wording (note v2 already has the line above; default prompt still says `failure_count >= 2`), telemetry/feedback, tests, or none? Keep it minimal.
+Q3. If KEEP or RELAX: give the simplest concrete predicate/alternative and why it beats deleting. Explicitly say whether silent rejection is acceptable.
+Q4. Failure modes after removing: what to watch (metrics/logs) and what threshold would justify restoring a guard?
+Q5. Hidden coupling/races if a committed abandon cancels an in-flight task (step finishing concurrently, goal completion, finish/release idempotency, killed subprocess orphans, facts already published)?
+
+Answer in English, brief, plain text only (no tool-call markup). Start with: VERDICT: KEEP / REMOVE / RELAX — one line. Then Q1–Q5.

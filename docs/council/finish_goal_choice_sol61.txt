@@ -1,0 +1,15 @@
+Q1. CHOICE: MERGE (1 + 2)
+
+In v2/execute.md, replace only:
+"without an immediate Goal win after quick checks"
+
+with:
+"unless direct, evidence-backed continuation can finish the Goal without starting a new investigation, overlapping siblings, or violating target-health/shared-state safeguards"
+
+Leave all other text unchanged.
+
+Q2. This supplies a narrow direct-completion exception to the intro’s general boundary-handoff rule, consistent with its instruction to chain through direct wins. Persistence, JSON Fact, verbatim evidence, and acquired-capability requirements remain unchanged.
+
+Q3. “Direct, evidence-backed continuation” excludes speculative chains; “without starting a new investigation” limits scope creep. The remaining bounds explicitly protect sibling work and target/shared state. A boundary alone no longer triggers handoff when that supported completion path exists.
+
+Q4. Add glm’s affirmative completion sentence to Current Step.

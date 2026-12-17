@@ -1,0 +1,11 @@
+VERDICT: KEEP — retain the in-flight guard, but make rejections visible.
+
+Q1. The evidence favors keeping the guard: every observed blocked Step eventually produced an outcome Fact, including one key finding. That doesn’t prove every run was worth finishing, but it shows the planner can’t reliably distinguish obsolete work from valuable work it can’t see. The strongest argument against KEEP: a new Fact can decisively refute a running mutator’s premise, and the guard can leave it making unnecessary changes.
+
+Q2. No removal changes. The smallest useful change is an operator-visible rejection record with the Step ID and reason. Align both prompts with the actual constraint.
+
+Q3. Keep the existing predicate. The sample doesn’t establish that age or failure count is a better proxy for whether stopping is safe, and I wouldn’t expand planner-controlled cancellation of autonomous exploit workers. Silent rejection is not acceptable: it makes a denied action look like a committed decision and leaves repeated requests unexplained.
+
+Q4. For a read-only defensive trial, track rejected or repeated requests, cancel-to-stop latency, lost outcomes, and conflicting terminal states. One confirmed lost accepted outcome, contradictory terminal record, or job still running after cancellation was reported complete is enough to pause the trial and restore the guard.
+
+Q5. The main race is completion versus cancellation: a late release must not overwrite a completed result, and overlapping goal and Step cancellation must not finalize the same run twice. A cancellation request is not proof every subprocess stopped, and stopping a process doesn’t undo partial side effects. Facts already published should retain their provenance; cancellation alone doesn’t invalidate them.

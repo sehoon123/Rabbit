@@ -1,0 +1,45 @@
+# Council — Revisit the removed "Finish a direct Goal path" instruction in the v2 Execute prompt
+
+Autonomous multi-agent security assessment (Cairn, authorized labs). Team taste: "elegance is in simple", maximum agent autonomy, light shackles — "shackle the warrant, never the verdict space". Prompts live in `cairn/src/cairn/dispatcher/prompts/{default,v2}/`; active group is `v2`. Repo rule: `default` must stay untouched; prompt edits go to `v2` only, and only with the operator's approval.
+
+## Background: why the sentence was removed
+
+An earlier adjudication round (P1) deleted one sentence from Execute's "Current Step" bullet, arguing the chain-vs-handoff rule was stated three times and that "rather than swallowing multi-stage chains into discovery" made workers second-guess the Handoff bullet. v2 commit message: "dedupe chain-vs-handoff rule".
+
+Default (old) Current-Step bullet:
+> **Current Step** is your primary obligation, not an artificial fence: test its core question cleanly and note pivots or untested parts in your Fact. **Finish a direct Goal path; on other live vulns, prove reusable impact and hand off at major boundaries rather than swallowing multi-stage chains into discovery.** Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface.
+
+Current v2 Current-Step bullet (sentence deleted):
+> **Current Step** is your primary obligation, not an artificial fence: test its core question cleanly and note pivots or untested parts in your Fact. Check `# Other Open Steps`—avoid overlap or pivoting onto a sibling's surface.
+
+Other relevant v2 Execute text (same as default except where noted):
+- Intro: "Drive each weakness you pursue to **verified, reusable impact**—never stop at a half-verified probe. **Chain directly through immediate wins, and hand off promptly across major new trust or attack-surface boundaries so peers fan out with fresh context.**"
+- Handoff bullet: "**Handoff at boundaries with verbatim evidence**: return your JSON Fact once the Goal is met, angles are exhausted, or you cross a **major new privilege, access, or network boundary** (new user/admin/role, usable credential/token/key, shell/host foothold, or internal pivot) **without an immediate Goal win after quick checks**—persist ephemeral access (`tmux`/files) and return verbatim `acquired` capabilities plus a map of the unlocked surface for parallel fan-out. Preserve exact commands, ..."
+- v2 added: boundary/standard framing; negative-control gate for `not_observed`; "Make impact reproducible"; "Match prose certainty to tested evidence".
+- v2 Decide bullet: "**Write boundary-scoped, autonomous Steps**: specify one hypothesis or trust/access-boundary transition, target surface, a success criterion decidable either way under the Step's own methods (it describes what the Fact will contain, not a claim that the surface is closed), and `from` Fact IDs—let Execute choose concrete commands."
+
+## Observed behavior difference (same model family; default-prompt era vs v2 era)
+
+Runs on a multi-stage web-app chain (generic: XSS session theft → SQL injection → Java deserialization RCE → read secret → submit):
+
+- Default-prompt era (project cap 8, shared 12 workers incl. decide, Execute max_steps 8):
+  - A generic recon step (`s001`) went inside one 20-min run from page map → confirmed DOM XSS → exploit-server delivery → stolen victim session → SQL injection leaked admin password/admin session.
+  - A narrow `/post?postId` SQL-injection probe step (`s015`) chained in one 19-min run: confirmed no postId SQLi → pivoted to authenticated `/filtered_search` → leaked admin credential → logged in → discovered gzip+base64 Java-serialized preference cookie → ysoserial CommonsCollections2/4 RCE → read secret → submitted correct answer. Goal solved at +25.6 min.
+  - Another run solved in +40 min: recon step did stage 1+2, an admin-panel enumeration step did Java deserialization RCE, a forensic-on-log step submitted the secret.
+- v2 era (cap 12 execute-only workers + dedicated decide lane, Execute max_steps 16):
+  - Steps stopped at each boundary: one step confirmed DOM XSS only; separate steps probed WAF bypass variants; another step delivered the payload and exfiltrated the victim's pages and returned a Fact; SQLi/admin/deserialization were left for new Decide-proposed steps. First usable victim session arrived at +29.4 min; the planner queued more duplicate probes for several minutes.
+  - Counter-example inside the same run: one v2 worker (`s038`, nominally a victim-delivery diagnosis step) read a sibling's workspace artifacts and chained, inside one ~12-min run: authenticated `/filtered_search` SQLi → admin password → admin login → `/admin_panel` → detected gzip+base64 Java-serialized `admin-prefs` cookie → began ysoserial payload attempts. So v2 workers can still pivot; behavior is variable, not deterministic.
+  - Same run had confounders: exploit-server single-slot/stored-file contention with 12 concurrent workers (victim delivery stalled ~16 min), WAF parenthesis-bypass detour across 5 steps, Decide latency median ~69s, and atomic Facts only published when a Step ends (so actual worker progress was invisible for up to ~15 min).
+
+## Question
+
+We want your judgment on whether to restore the removed "Finish a direct Goal path" intent in `v2/execute.md` (or elsewhere), without reintroducing the failure mode the old adjudication feared ("swallowing multi-stage chains", scope creep, sibling overlap, destructive mutators, shared-bottleneck pileups), and keeping the prompt simple / light shackles / generic (no lab overfit).
+
+Q1. Verdict: RESTORE the exact deleted sentence / REVISE with new minimal wording / KEEP as-is / CHANGE A DIFFERENT RULE (e.g., Handoff bullet "without an immediate Goal win after quick checks", or Decide's success-criterion wording)? Give the single strongest argument against your own verdict.
+Q2. If changing Execute: where should the rule live (intro / Current Step bullet / Handoff bullet) and what exact minimal wording (≤2 sentences) do you recommend? It must remain a standard (WHAT) not a method (HOW), must not overfit, and must coexist with sibling-non-overlap, target-health/shared-state, and evidence-provenance rules.
+Q3. Does restoring the rule risk the old failure mode (workers over-chaining, duplicating peers, mutating shared state destructively, hitting shared bottlenecks)? Should we add an explicit bound ("only a direct, verified path to the Goal", "respect sibling ownership/target health"), or is the existing Handoff/Other-Open-Steps language sufficient?
+Q4. Should the v2 Decide prompt also change (e.g., its "success criterion decidable either way" or boundary-scoped wording may read as a fence to Execute), or is Execute-only the simpler correct fix? If Decide too, give exact minimal wording.
+Q5. How much weight should we give prompt wording vs the confounders above (contention, concurrency, step granularity, atomic Fact visibility, model variance)? Would you A/B-test or simply ship and observe the next runs?
+Q6. Guardrail metrics + rollback threshold: what to watch after the change (e.g., chain completion inside one step, time-to-goal, duplicate steps, abandoned/overlapping work, destructive/partial-state incidents, decide cycles), and what result would justify reverting?
+
+Answer in English, brief, plain text only (no tool-call markup). Start with: VERDICT: RESTORE / REVISE / KEEP / OTHER — one line. Then Q1–Q6.

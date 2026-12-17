@@ -1,0 +1,24 @@
+VERDICT: REMOVE — preserve planner authority; make cancellation consequences visible.
+
+Q1. Remove the filter. Worker ownership and failure_count are not evidence that a step remains relevant. The filter silently substitutes those proxies for the planner’s judgment, including when newer facts refute the premise.
+
+Strongest argument against: the planner repeatedly tried to kill a step that later produced the campaign’s key breakthrough. That is direct evidence of cancellation misjudgment under limited visibility. Conversely, merely finishing and producing a Fact does not prove every protected step was worth preserving.
+
+Q2. Minimal companions:
+- Align the default prompt with v2; remove the failure_count >= 2 rule. Explicitly state that abandoning an in-flight step kills its process, does not roll back effects, and may lose unpublished work. Lack of an outcome is not itself evidence of failure.
+- Surface the existing cancelled execution status and cancellation reason in Decide context. A concise cancellation receipt suffices; no synthetic outcome Fact is necessary.
+- Add focused lifecycle tests for completion/cancellation races and duplicate cancellation. Do not require live-log access or a new approval mechanism.
+
+Q3. No replacement predicate. Failure count and arbitrary age thresholds do not establish obsolescence. Silent rejection is not acceptable; any remaining lifecycle-based rejection should be explicit.
+
+Q4. Log abandon intent, application, and actual cancellation separately, with step/execution IDs, elapsed runtime, and planner rationale when available. Watch cancelled runtime, immediate replacement/retry of equivalent work, repeated abandons, missing cleanup, and reviewed cases where cancellation destroyed useful work. Runtime alone is not proof of waste or value.
+
+Suggested rollout stop rules: one confirmed harmful partial-state incident, or two reviewed, avoidable cancellations of still-valid work in the first 20 in-flight cancellations. Those justify a temporary, visible guard while diagnosing the cause—not automatically reinstating failure_count >= 2. Lifecycle corruption should block rollout independently of planner quality.
+
+Q5. Verify these contracts; the supplied description does not establish them:
+- Completion versus abandon: define which transition wins atomically. A late abandon must not rewrite an already-concluded step or erase its outcome.
+- Release ownership: late release/finish must match the execution or claim, never clear a newer worker’s ownership.
+- Duplicate cancellation: abandon, goal completion, and inactive-goal cancellation must converge idempotently, without extra failures or contradictory terminal states.
+- Process lifecycle: cancellation before process attachment must prevent later launch; cleanup must run on cancellation, confirm termination, and handle descendants that escape tagging.
+- Published facts: preserve valid facts already committed; cancellation is not rollback. Late publications must remain attributable to the cancelled execution.
+- Partial effects: workspace persistence does not establish target consistency. Record cancellation explicitly so subsequent planning does not mistake an interrupted experiment for a negative result.

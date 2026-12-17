@@ -1,0 +1,22 @@
+VERDICT: REMOVE — trust the planner, with visible cancellation and lifecycle checks.
+
+Q1. Remove the filter. It enforces an arbitrary proxy for judgment and silently contradicts the planner. The observations show both useful completions and wasted work on refuted premises; they do not establish what would have happened had cancellation been allowed.
+
+Strongest argument against removal: Decide cannot see live progress. It could destroy a nearly finished breakthrough, as the blocked attempts might have done, or leave a mutating operation partially applied.
+
+Q2. Make these companion changes:
+- Remove the conflicting failure-count rule from the default prompt. State that abandoning an in-flight step kills its worker, may leave partial effects, and produces no outcome Fact.
+- Show the next Decide whether an in-flight cancellation was requested and confirmed. Don’t fabricate an outcome Fact.
+- Test cancellation and completion races before rollout. Log requested, applied, and confirmed cancellations with step ID and timing.
+
+Q3. Not applicable. Silent rejection would not be acceptable.
+
+Q4. Monitor in-flight abandon requests, applied abandons, confirmed kills, runtime at cancellation, later retries, and partial-state incidents. Review cancelled runs using available worker traces, alongside a sample of completed runs. Avoid treating a negative outcome as wasted work.
+
+As a provisional trigger, pause the rollout for one serious orphan or unsafe partial-state incident; fix the lifecycle issue, including other cancellation paths. If reviewers find clearly avoidable loss of useful work in three of the first 20 in-flight cancellations, consider a transparent confirmation guard. These are review thresholds, not statistical proof.
+
+Q5. Check explicitly:
+- Finish versus abandon: define which transition wins atomically; don’t silently overwrite a completed outcome. Use execution identity to prevent stale releases affecting a newer claim.
+- Goal cancellation: repeated or concurrent cancellations and releases must be idempotent.
+- Process termination: verify descendants exit; local killing cannot undo remote side effects. Don’t report cancellation as confirmed prematurely.
+- Published facts: retain facts already written, with provenance; cancellation must not imply they never existed. Preserve visibility of partial artifacts and uncertain target state.

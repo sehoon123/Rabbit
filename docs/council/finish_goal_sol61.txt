@@ -1,0 +1,34 @@
+VERDICT: REVISE — change the Handoff rule, not restore the deleted sentence.
+
+Q1. The current “immediate Goal win after quick checks” exception favors stopping at each boundary, even when continuation is well supported. Clarify that boundary crossing alone need not end a direct Goal path, without authorizing open-ended discovery.
+
+Strongest argument against: workers can rationalize almost any promising chain as “direct,” delaying useful Facts and parallel fan-out. The observed slowdown also does not establish a prompt-caused regression.
+
+Q2. Put the rule in Handoff, where continuation versus return is actually decided. Replace its opening sentence with:
+
+“Finish a direct, evidence-backed path to the Goal even beyond the Current Step; hand off at a major new privilege, access, or network boundary when continuation requires a new investigation rather than a supported next action. Return your JSON Fact when the Goal is met, angles are exhausted, or that handoff boundary is reached.”
+
+Retain the existing boundary examples and persistence, capability-map, and verbatim-evidence requirements. Do not add another version in the intro or Current Step.
+
+Q3. Yes, broadening continuation risks over-chaining and delayed publication. The useful explicit bound is direct, evidence-backed continuation versus opening a new investigation—not “only a verified path,” which could imply knowing the whole chain works before attempting it.
+
+Existing sibling-non-overlap, target-health, shared-state, and provenance rules should remain sufficient. Goal proximity must not override them. Repeating those rules here would add clutter without resolving ownership or contention.
+
+Q4. Leave Decide unchanged initially. A Step needs a locally decidable success criterion; that is not necessarily a termination fence. Execute already says the Current Step is not an artificial fence.
+
+Changing both prompts would obscure which intervention helped. Revisit Decide only if traces show it consistently creating redundant micro-steps or treating useful continuation as out of scope.
+
+Q5. Treat wording as a plausible contributor, not the established cause. Contention directly explains substantial delay; concurrency, WAF difficulty, planner latency, unpublished progress, and model variance can explain additional differences. The chaining v2 worker rules out a deterministic prohibition.
+
+Prefer repeated, matched full-run A/B tests with isolated lab instances, comparable configurations, and multiple trials. Otherwise, ship as a reversible experiment and inspect several runs—not one success or failure.
+
+Q6. Watch:
+- Goal success rate and median/tail time-to-goal.
+- Productive continuation across boundaries, not merely longer chains.
+- Time from acquiring a capability to publishing it.
+- Duplicate Steps, sibling overlap, abandoned work, and Decide cycles.
+- Shared-resource blocking and destructive or partial-state incidents.
+
+Rollback immediately for a serious attributable shared-state or scope incident. For performance, predeclare a practical threshold—for example, consistently over 20% worse time-to-goal or duplicate/overlapping work across matched runs, without improved success rate.
+
+Do not count “more stages completed inside one Step” as success if Goal completion or team throughput worsens.
