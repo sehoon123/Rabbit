@@ -29,6 +29,8 @@ LOG = logging.getLogger(__name__)
 
 STARVATION_NO_PROGRESS_SECS = 900
 STARVATION_COOLDOWN_SECS = 600
+# Ready-work buffer. Kept at 4 for the Phase 3 cap raise (8→10→12); bump to 5
+# only after evidence-review telemetry shows stale queued steps are pruned.
 DECIDE_READY_BUFFER = 4
 DECIDE_COOLDOWN_BASE_SECS = 60.0
 DECIDE_COOLDOWN_MAX_SECS = 900.0
@@ -37,7 +39,7 @@ EVIDENCE_REVIEW_FLOOR_SECS = 30.0
 
 
 def _decide_low_water(project_limit: int) -> int:
-    """Ready-queue low-water mark: max(3, ceil(limit / 4)) (3 at caps 8 and 12)."""
+    """Ready-queue low-water mark: max(3, ceil(limit / 4)) (3 at caps 8, 10 and 12)."""
     return max(3, (project_limit + 3) // 4)
 
 
@@ -206,6 +208,11 @@ class DispatcherLoop:
                     self._decide_retry_count.pop(pid, None)
                     self._decide_retry_at.pop(pid, None)
                     self._record_decide_completion(pid, requested, stats)
+                    created_steps = stats.get("created_steps") if isinstance(stats, dict) else None
+                    LOG.info(
+                        "decide completed project=%s requested=%s created=%s",
+                        pid, requested, created_steps,
+                    )
                 elif task.cancellation.is_cancelled:
                     if had_starvation:
                         starvation_map = getattr(self, "_last_starvation_at", None)
@@ -773,6 +780,17 @@ class DispatcherLoop:
         cooldown_until = getattr(self, "_decide_cooldown_until", {})
         cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
         demand = drain or top_up or bypass_cooldown
+        reasons: list[str] = []
+        if drain:
+            reasons.append("drain")
+        if top_up:
+            reasons.append("top_up")
+        if breakthrough_pending:
+            reasons.append("breakthrough")
+        if starving:
+            reasons.append("starving")
+        if evidence_review:
+            reasons.append("evidence_review")
         waiting = getattr(self, "_decide_waiting", None)
         if waiting is None:
             self._decide_waiting = waiting = {}
@@ -849,6 +867,12 @@ class DispatcherLoop:
                         project_tasks.append(decide_task)
                         running_project_ids.add(summary.id)
                         waiting.pop(summary.id, None)
+                        LOG.info(
+                            "decide dispatched project=%s trigger=%s requested=%d headroom=%d occupied=%d queued_dispatchable=%d max_steps=%d",
+                            summary.id, ",".join(reasons) or "-", requested,
+                            reserved_snap.proposal_headroom, reserved_snap.occupied,
+                            len(dispatchable), decide_max_steps,
+                        )
                         if not hasattr(self, "_pending_decide_breakthrough"):
                             self._pending_decide_breakthrough = {}
                         self._pending_decide_breakthrough[summary.id] = breakthrough_sig

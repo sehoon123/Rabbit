@@ -4853,8 +4853,8 @@ def test_default_dispatch_templates_use_65536_max_tokens_and_decide_high() -> No
 
     root_cfg = DispatchConfig.load(repo_root / "dispatch.yaml")
     assert root_cfg.runtime.max_workers == 13
-    assert root_cfg.runtime.max_project_workers == 8
-    assert root_cfg.tasks.decide.max_steps == 8
+    assert root_cfg.runtime.max_project_workers == 10
+    assert root_cfg.tasks.decide.max_steps == 16
     assert len(root_cfg.workers) == 13
     decide_only = [w for w in root_cfg.workers if w.task_types == ["decide"]]
     execute_only = [w for w in root_cfg.workers if w.task_types == ["execute"]]

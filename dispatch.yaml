@@ -14,7 +14,7 @@ runtime:
   # CAIRN_MAX_PROJECT_WORKERS — per-project concurrent execute tasks (decide lane excluded)
   # CAIRN_MAX_RUNNING_PROJECTS — max active projects
   max_workers: 13
-  max_project_workers: 8
+  max_project_workers: 10
   max_running_projects: 4
   interval: 3
   prompt_group: default
@@ -22,7 +22,7 @@ runtime:
 tasks:
   decide:
     timeout: 900
-    max_steps: 8
+    max_steps: 16
   execute:
     timeout: 1200
 
