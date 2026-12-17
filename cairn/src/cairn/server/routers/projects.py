@@ -280,6 +280,12 @@ def commit_decide(project_id: str, body: CommitDecideRequest, request: Request):
     now = utcnow()
     created_steps: list[str] = []
     created_goals: list[str] = []
+    skipped_abandons: list[str] = []
+    deleted_goal_ids = {
+        item.get("id")
+        for item in body.sub_goals
+        if item.get("action") == "delete" and isinstance(item.get("id"), str) and item.get("id")
+    }
     with db.get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         project = active_project(conn, project_id)
@@ -348,10 +354,30 @@ def commit_decide(project_id: str, body: CommitDecideRequest, request: Request):
                 raise HTTPException(404, f"Step {step_id} not found")
             if item.get("action") == "abandon":
                 if not row["concluded_at"]:
-                    conn.execute(
-                        "UPDATE steps SET abandoned=1 WHERE project_id=? AND id=?",
-                        (project_id, step_id),
+                    # Enforce the healthy in-flight guard atomically against current
+                    # state (not Decide's stale snapshot): a worker that claimed the
+                    # Step after Decide's snapshot must not be cancelled mid-flight.
+                    guard_sql = "worker IS NULL OR COALESCE(failure_count, 0) >= 2"
+                    guard_params: list[object] = []
+                    if deleted_goal_ids:
+                        placeholders = ",".join("?" for _ in deleted_goal_ids)
+                        guard_sql += f" OR goal_id IN ({placeholders})"
+                        guard_params.extend(sorted(deleted_goal_ids))
+                    cursor = conn.execute(
+                        "UPDATE steps SET abandoned=1 "
+                        "WHERE project_id=? AND id=? AND abandoned=0 AND concluded_at IS NULL "
+                        f"AND ({guard_sql})",
+                        (project_id, step_id, *guard_params),
                     )
+                    if cursor.rowcount == 0:
+                        healthy_worker = (
+                            row["worker"] is not None
+                            and not row["abandoned"]
+                            and (row["failure_count"] or 0) < 2
+                            and row["goal_id"] not in deleted_goal_ids
+                        )
+                        if healthy_worker:
+                            skipped_abandons.append(step_id)
             elif "priority" in item:
                 conn.execute(
                     "UPDATE steps SET priority=? WHERE project_id=? AND id=?",
@@ -418,7 +444,12 @@ def commit_decide(project_id: str, body: CommitDecideRequest, request: Request):
             "UPDATE projects SET planning_revision=planning_revision+1, event_seq=event_seq+1 WHERE id=?",
             (project_id,),
         )
-    return {"accepted": True, "created_steps": created_steps, "created_goals": created_goals}
+    return {
+        "accepted": True,
+        "created_steps": created_steps,
+        "created_goals": created_goals,
+        "skipped_abandons": skipped_abandons,
+    }
 
 
 @router.post("/projects/{project_id}/decide/release", response_model=ProjectMeta)

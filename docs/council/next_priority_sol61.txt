@@ -1,0 +1,73 @@
+TOP NEXT MOVES: [1. Atomic stale-abandon guard; 2. Shared-resource/callback prompt hygiene] — then measure 3–5 runs; pilot compaction separately.
+
+Q1. What to ship next?
+
+Ship B first: low effort, low risk, fixes demonstrated destruction of healthy work.
+
+Ship C’s small prompt changes second: low effort, modest behavioral risk. Address shared-resource ownership and late evidence, not BSCP-specific tactics.
+
+Next is A, revised below: medium effort/risk, disabled by default initially. D needs only wording. Observe concurrently rather than making F the sole action.
+
+Do NOT now add semantic dedupe, resource-lock infrastructure, lower concurrency/timeouts, asset graphs, or hypothesis frameworks. Two post-change runs do not justify scheduler retuning or causal claims about solve time.
+
+Q2. Compaction: REVISE.
+
+Do not build token infrastructure just to retrieve already-available Facts. The simpler first implementation is dispatcher-materialized, project-specific Fact files, accessed through Decide’s existing read tool.
+
+Minimal design:
+- Trusted dispatcher writes a consistent revision snapshot into a private directory, using validated Fact IDs and atomic publication. Include only that project’s data.
+- Prompt supplies absolute paths and a compact navigation index. No credential enters Decide’s environment, prompt, or files.
+- Compact negative Facts only. Preserve tested conditions, result, limitations, IDs, and retrieval paths; explicitly account for entries moved out of the prompt. Keep positive evidence, important contradictions, and Interim Milestones unchanged.
+- Require retrieval before reopening or materially relying on a compacted result whose preview is insufficient.
+- If snapshot/index construction fails, use the existing full-context path. Log retrieval failures; never silently treat missing evidence as absent.
+
+This avoids new credential exposure; it does not sandbox unrestricted filesystem reads. Clearing process.env is not a security boundary.
+
+Keep the HTTP endpoint, scoped token, and custom read_fact tool deferred unless another consumer genuinely needs them.
+
+Q3. Exact stale-abandon fix?
+
+Enforce the existing healthy-worker rule server-side, against current state, atomically with the abandonment write.
+
+For ordinary planner abandonment, skip it when the current Step has a worker, is unconcluded, has failure_count < 2, and its goal is not deleted. Use a conditional update or the same write transaction—not an earlier read followed by an unconditional update.
+
+Share this enforcement between commit_decide and PATCH abandonment paths. Keep the client filter. Return skipped Step IDs/reasons while accepting unrelated valid operations; no new if_unclaimed protocol is necessary.
+
+Test worker claims both before and after commit, plus PATCH bypass attempts. Existing failure/recovery handles unhealthy assignments.
+
+Interim Facts neither conclude a Step nor waive protection. Preserve complete’s final-outcome validation. Valid terminal cleanup should use an explicit terminal path, not stale planner abandonment.
+
+Q4. Prompt or lock for victim delivery?
+
+Prompt first, expressed generically:
+
+“One Step owns a shared mutable delivery resource through configuration, delivery, and observation; siblings should not overwrite it without handoff. Immediately before reporting no response, refresh the authoritative response/log source.”
+
+Also require timestamped uncertainty: “No callback observed by T” does not establish delivery failure. If delayed evidence remains plausible, preserve an explicit follow-up rather than declaring the route retired.
+
+A final poll narrows—but cannot eliminate—the race. Avoid indefinite polling. Ignore unexplained external silence as a tuning target, but not internal overwrites. Add lease-based serialization only if contention recurs despite ownership guidance.
+
+Q5. Interim cap and duplicates?
+
+Keep 800. Add: “Aim for ≤600 characters; lead with the verified result and essential proof. If an available Fact already states this observation, cite it; publish again only for materially new evidence.”
+
+Do not add semantic dedupe. Six corrected submissions are friction, not yet grounds to change the evidence contract.
+
+Q6. Queues, long Steps, latency?
+
+Leave concurrency, headroom, and timeout unchanged for now. Unstarted leftovers are not equivalent to wasted execution; long autonomous chains produced the fastest solve.
+
+Measure actual obsolete worker-seconds and critical-path blocking. For Decide, separate input size, generation duration, dispatch delay, and commit delay. Compacting negatives will help only if negatives materially drive context size.
+
+Q7. Gates and rollback?
+
+For the next 3–5 runs, watch:
+- Zero ordinary planner cancellations of protected workers; record skipped abandonments separately.
+- Interim publication → dependent Step creation/start, and delay relative to final outcome.
+- Shared-resource overwrites, late callbacks missed at wrap-up, repeated deliveries.
+- Decide input tokens by section, median/tail latency, and actionable evidence waiting on Decide.
+- Duplicate/rejected milestones, obsolete worker-seconds, and solved/goal-complete times. Separate victim-response delays from internal delays.
+
+Suggested compaction pilot trigger: repeated >120-second Decide cycles across at least two runs, with context measurements showing substantial compactable negatives. Treat this as an operational threshold, not statistical proof.
+
+Keep compaction independently flagged; disable it on missing retrieval, misleading previews, repeated forgotten negatives, or worse decision quality. Revert prompt hygiene independently if it causes ownership stalls. Retain the race guard unless its implementation is faulty. If reactions are timely and waste is small, leave the current architecture alone.
