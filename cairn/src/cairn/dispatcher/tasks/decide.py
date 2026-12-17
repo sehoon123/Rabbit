@@ -209,6 +209,68 @@ def _filter_unsafe_in_flight_abandons(mutations: dict, project) -> dict:
     return filtered
 
 
+def _normalized_step_text(description: object) -> str:
+    # Conservative: only trim surrounding whitespace. Internal whitespace, case
+    # and punctuation are preserved (they can be significant in paths/commands).
+    return str(description or "").strip()
+
+
+def _step_proposal_key(description: object, from_ids: object, goal_id: object) -> tuple:
+    ids = from_ids if isinstance(from_ids, (list, tuple)) else []
+    return (
+        _normalized_step_text(description),
+        tuple(sorted({str(fid) for fid in ids})),
+        goal_id if isinstance(goal_id, str) else None,
+    )
+
+
+def _dedupe_step_proposals(mutations: dict, project) -> dict:
+    """Best-effort pre-commit dedup of proposed steps against open work (and the batch).
+
+    Key = (whitespace-normalized description, sorted from-fact ids, goal_id). No
+    lowercasing or punctuation stripping (paths/commands may be case-sensitive);
+    concluded, abandoned and inactive-goal steps are excluded from comparison.
+    """
+    steps = mutations.get("steps")
+    if not steps:
+        return mutations
+    active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
+    abandoning_ids = {
+        item.get("id")
+        for item in mutations.get("step_updates", [])
+        if isinstance(item, dict) and item.get("action") == "abandon"
+    }
+    seen: set[tuple] = set()
+    for step in project.steps:
+        if step.to is not None or step.abandoned or step.id in abandoning_ids:
+            continue
+        goal_id = getattr(step, "goal_id", None)
+        if goal_id is not None and goal_id not in active_goal_ids:
+            continue
+        seen.add(_step_proposal_key(step.description, getattr(step, "from_", None), goal_id))
+    kept: list[dict] = []
+    dropped = 0
+    for item in steps:
+        key = _step_proposal_key(item.get("description"), item.get("from"), item.get("goal_id"))
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        kept.append(item)
+    if not dropped:
+        return mutations
+    LOG.info(
+        "decide dedup dropped %d/%d duplicate step proposal(s) project=%s",
+        dropped, len(steps), project.project.id,
+    )
+    filtered = dict(mutations)
+    if kept:
+        filtered["steps"] = kept
+    else:
+        filtered.pop("steps", None)
+    return filtered
+
+
 def _invoke(
     manager, project_id, worker, command, timeout, heartbeat_callback, cancellation=None,
 ):
@@ -240,7 +302,8 @@ def _invoke(
 
 
 def run_decide_task(
-    config, client, manager, project, graph, worker, cancellation=None, *, identity: DecisionIdentity,
+    config, client, manager, project, graph, worker, cancellation=None, *,
+    identity: DecisionIdentity, commit_stats: dict | None = None,
 ) -> str:
     release_status = "failed"
     try:
@@ -351,6 +414,7 @@ def run_decide_task(
                 mutations, project, open_steps_empty=not active_open_steps,
             )
             mutations = _filter_unsafe_in_flight_abandons(mutations, project)
+            mutations = _dedupe_step_proposals(mutations, project)
             if mutations and callable(getattr(client, "commit_decide", None)):
                 commit_resp = client.commit_decide(
                     project.project.id, worker.name, mutations, identity=identity,
@@ -359,8 +423,13 @@ def run_decide_task(
                     commit_resp, project.project.id, "commit_decide", goal_id="-",
                 ):
                     return "failed"
+                if commit_stats is not None and isinstance(getattr(commit_resp, "data", None), dict):
+                    created = commit_resp.data.get("created_steps")
+                    if isinstance(created, list):
+                        commit_stats["created_steps"] = len(created)
                 release_status = "succeeded"
                 return "success"
+            created_count = 0
             for index, item in enumerate(mutations.get("steps", [])):
                 response = client.create_step(
                     project.project.id, item["from"], item["description"], worker.name,
@@ -371,6 +440,9 @@ def run_decide_task(
                     index=f"steps[{index}]", goal_id=item.get("goal_id") or "-",
                 ):
                     return "failed"
+                created_count += 1
+            if commit_stats is not None:
+                commit_stats["created_steps"] = created_count
             for index, item in enumerate(mutations.get("step_updates", [])):
                 changes = {"abandoned": True} if item.get("action") == "abandon" else {"priority": item["priority"]}
                 response = client.update_step(project.project.id, item["id"], **changes)

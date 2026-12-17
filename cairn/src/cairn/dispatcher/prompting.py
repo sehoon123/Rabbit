@@ -656,6 +656,7 @@ def build_decision_context(
     *,
     capabilities=(),
     worker_capacity: tuple[int, int] | None = None,
+    proposal_headroom: int | None = None,
     graph_age_seconds: float | None = None,
     recovery_attempts: int = 3,
 ) -> str:
@@ -697,11 +698,18 @@ def build_decision_context(
         step for step in unclaimed if (getattr(step, "failure_count", None) or 0) >= recovery_attempts
     ]
     if worker_capacity is not None:
-        idle_workers, total_workers = worker_capacity
+        free_workers, total_workers = worker_capacity
         stalled_suffix = f", {len(stalled_unclaimed)} stalled" if stalled_unclaimed else ""
+        headroom_clause = (
+            f"; proposal headroom: {proposal_headroom} "
+            f"(propose up to this many distinct Steps; queued Steps wait for free slots)"
+            if proposal_headroom is not None
+            else ""
+        )
         header += (
-            f"# Worker capacity: {idle_workers} of {total_workers} execute workers idle "
-            f"({len(claimed)} in flight, {len(dispatchable_unclaimed)} queued{stalled_suffix})\n"
+            f"# Worker capacity: {free_workers} of {total_workers} execute slots free now "
+            f"({len(claimed)} claimed, {len(dispatchable_unclaimed)} ready queued{stalled_suffix})"
+            f"{headroom_clause}\n"
         )
     if graph_age_seconds is not None and graph_age_seconds >= 900:
         header += (

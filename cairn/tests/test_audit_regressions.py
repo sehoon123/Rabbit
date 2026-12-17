@@ -131,6 +131,37 @@ def test_create_project_persists_hints_and_working_count_excludes_abandoned(api_
     assert summary["working_step_count"] == 0
 
 
+def test_update_step_if_unclaimed_ignores_claimed_step(api_client: TestClient) -> None:
+    detail = _make_project(api_client)
+    pid = detail["project"]["id"]
+    step = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "Scan", "creator": "planner"},
+    ).json()
+    claim = api_client.post(f"/projects/{pid}/steps/{step['id']}/claim", json={"worker": "w1"})
+    assert claim.status_code == 200
+
+    # Conditional abandon is a no-op once a worker has claimed the step.
+    patched = api_client.patch(
+        f"/projects/{pid}/steps/{step['id']}",
+        json={"abandoned": True, "if_unclaimed": True},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["abandoned"] is False
+
+    # An unclaimed step is abandoned normally with the same guard.
+    step2 = api_client.post(
+        f"/projects/{pid}/steps",
+        json={"from": ["origin"], "description": "Scan 2", "creator": "planner"},
+    ).json()
+    patched2 = api_client.patch(
+        f"/projects/{pid}/steps/{step2['id']}",
+        json={"abandoned": True, "if_unclaimed": True},
+    )
+    assert patched2.status_code == 200
+    assert patched2.json()["abandoned"] is True
+
+
 def test_reopen_project_restores_root_goal_and_adds_hint(api_client: TestClient) -> None:
     detail = _make_project(api_client)
     pid = detail["project"]["id"]
@@ -593,12 +624,9 @@ def test_scheduler_isolates_step_retries_per_project_and_cancels_stale_future(mo
     loop.manager = object()
     loop.executor = SimpleNamespace(submit=lambda *args, **kwargs: Future())
     loop.futures = {}
-    loop.last_decided = {}
     loop._step_retry_count = {("proj_a", "s001"): 1}
     loop._step_retry_at = {("proj_a", "s001"): loop_module.time.monotonic() + 60.0}
     loop._retry_cap_warned_steps = set()
-    loop._decide_gate_state = {}
-    loop._decide_gate_suppressed = {}
 
     # Stale in-flight future for proj_b/s001 while server shows worker=None must be cancelled, not duplicated.
     stale_cancel = TaskCancellation()
@@ -1119,12 +1147,9 @@ def test_backoff_step_does_not_block_decide_dispatch(monkeypatch) -> None:
     loop.manager = object()
     loop.executor = SimpleNamespace(submit=lambda *a, **kw: Future())
     loop.futures = {}
-    loop.last_decided = {}
     loop._step_retry_count = {("proj_backoff", "s001"): 1}
     loop._step_retry_at = {("proj_backoff", "s001"): loop_module.time.monotonic() + 60.0}
     loop._retry_cap_warned_steps = set()
-    loop._decide_gate_state = {}
-    loop._decide_gate_suppressed = {}
 
     loop._dispatch()
     assert decide_claims == ["proj_backoff"]
@@ -3510,10 +3535,15 @@ def test_breakthrough_ignores_informational_findings_and_triggers_on_vulnerabili
     proj = SimpleNamespace(
         project=SimpleNamespace(id="proj_bt"),
         facts=[SimpleNamespace(id="origin", description="target", test_result=None)],
-        steps=[SimpleNamespace(
-            id="s001", to=None, abandoned=False, worker=None, priority=1,
-            created_at="2026-01-01T00:00:00Z", failure_count=0, failure_reason=None,
-        )],
+        # Queue at LOW_WATER (3) keeps level-triggered top-up quiet: only the
+        # breakthrough finding can trigger a decide here.
+        steps=[
+            SimpleNamespace(
+                id=f"s00{idx}", to=None, abandoned=False, worker=None, priority=1,
+                created_at="2026-01-01T00:00:00Z", failure_count=0, failure_reason=None,
+            )
+            for idx in range(1, 4)
+        ],
         goals=[SimpleNamespace(id="g001", status="active")],
         hints=[],
         findings=[
@@ -3543,14 +3573,10 @@ def test_breakthrough_ignores_informational_findings_and_triggers_on_vulnerabili
     loop.manager = SimpleNamespace(needs_completed_cleanup=lambda pid: False, needs_stopped_cleanup=lambda pid: False)
     loop.executor = SimpleNamespace(submit=lambda *a, **kw: Future())
     loop.futures = {}
-    loop.last_decided = {}
-    loop._pending_decide_signatures = {}
     loop._last_decided_breakthrough = {}
     loop._pending_decide_breakthrough = {}
     loop._decide_retry_at = {}
     loop._decide_retry_count = {}
-    loop._decide_gate_state = {}
-    loop._decide_gate_suppressed = {}
 
     # Observation-only high finding must NOT trigger breakthrough early Decide when unclaimed step exists.
     loop._dispatch()
@@ -4405,7 +4431,7 @@ def test_prompting_diversity_cap_subbudget_inflight_and_progress_plateau() -> No
     # 3. Decide excludes stalled steps from queued count (reporting stalled separately) and emits
     #    # Progress only after >=6 stagnant facts.
     dec_ctx_active = build_decision_context(proj_div, capabilities=prose_caps, worker_capacity=(2, 4))
-    assert "# Worker capacity: 2 of 4 execute workers idle (1 in flight, 1 queued, 1 stalled)" in dec_ctx_active
+    assert "# Worker capacity: 2 of 4 execute slots free now (1 claimed, 1 ready queued, 1 stalled)" in dec_ctx_active
     assert "# Progress:" not in dec_ctx_active
 
     stagnant_facts = [Fact(id="origin", description="10.0.0.1")] + [

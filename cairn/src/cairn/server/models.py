@@ -191,6 +191,9 @@ class UpdateStepRequest(BaseModel):
     priority: int | None = None
     goal_id: str | None = None
     abandoned: bool | None = None
+    # Conditional abandon guard: when true, ignore the abandon if the step was
+    # claimed since the caller's snapshot (closes the fetch->PATCH claim race).
+    if_unclaimed: bool = False
     # Operator revival: setting this back to 0 restores automatic dispatch for a
     # step the schedule dropped at the retry cap. No configuration, no new state.
     failure_count: int | None = Field(default=None, ge=0)

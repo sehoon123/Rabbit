@@ -70,6 +70,8 @@ class SchedulerClient:
         self.decide_claims = 0
         self.step_claims = 0
         self.scheduler_states: list[dict] = []
+        self.step_updates: list[tuple] = []
+        self.update_step_status = 200
 
     def list_projects(self):
         return [SimpleNamespace(id="project-1", status="active")]
@@ -95,6 +97,10 @@ class SchedulerClient:
         self.scheduler_states.append(state)
         return ApiResult(200)
 
+    def update_step(self, project_id: str, step_id: str, **changes):
+        self.step_updates.append((project_id, step_id, changes))
+        return ApiResult(self.update_step_status)
+
 
 def _project():
     return SimpleNamespace(
@@ -107,6 +113,15 @@ def _project():
         goals=[SimpleNamespace(id="g001", status="active")],
         hints=[],
     )
+
+
+def _add_steps(project, count: int, *, worker=None, start: int = 2):
+    for idx in range(start, start + count):
+        project.steps.append(SimpleNamespace(
+            id=f"s{idx:03d}", to=None, abandoned=False, worker=worker, priority=1,
+            created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+        ))
+    return project
 
 
 def _loop(project, *, task_type: str) -> DispatcherLoop:
@@ -123,8 +138,6 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop.manager = object()
     loop.executor = RecordingExecutor()
     loop.futures = {}
-    loop.last_decided = {}
-    loop._pending_decide_signatures = {}
     loop._decide_retry_at = {}
     loop._decide_retry_count = {}
     loop._decide_waiting = {}
@@ -136,8 +149,11 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop._step_retry_count = {}
     loop._step_retry_at = {}
     loop._retry_cap_warned_steps = set()
-    loop._decide_gate_state = {}
-    loop._decide_gate_suppressed = {}
+    loop._pending_decide_breakthrough = {}
+    loop._pending_decide_requested = {}
+    loop._pending_decide_stats = {}
+    loop._decide_cooldown_until = {}
+    loop._decide_low_yield_streak = {}
     return loop
 
 
@@ -172,7 +188,9 @@ def test_starvation_dispatches_decide_after_unchanged_signature_and_obeys_cooldo
     now = [0.0]
     monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
-    loop = _loop(_project(), task_type="decide")
+    # Queue at LOW_WATER (3) keeps ordinary top-up quiet until starvation kicks in.
+    project = _add_steps(_project(), 2)
+    loop = _loop(project, task_type="decide")
 
     loop._dispatch()
     assert loop.client.decide_claims == 0
@@ -194,7 +212,7 @@ def test_signature_change_restarts_starvation_timer(monkeypatch) -> None:
     now = [0.0]
     monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
-    project = _project()
+    project = _add_steps(_project(), 2)
     loop = _loop(project, task_type="decide")
 
     loop._dispatch()
@@ -214,7 +232,6 @@ def test_inactive_project_clears_starvation_tracking() -> None:
     )
     loop.manager = CleanupManager()
     loop.futures = {}
-    loop.last_decided = {"project-1": ("signature",)}
     loop._last_signature = {"project-1": ("signature",)}
     loop._signature_since = {"project-1": 1.0}
     loop._last_starvation_at = {"project-1": 2.0}
@@ -234,7 +251,6 @@ def test_completed_project_runs_configured_backend_cleanup() -> None:
     )
     loop.manager = CleanupManager(completed=True)
     loop.futures = {}
-    loop.last_decided = {}
 
     loop._dispatch()
 
@@ -269,24 +285,13 @@ def test_failed_step_reclaim_uses_exponential_backoff_with_cap(monkeypatch) -> N
     assert loop.client.step_claims == 1
 
 
-def test_signature_change_dispatches_decide_only_when_no_step_is_claimable(monkeypatch) -> None:
+def test_low_water_top_up_dispatches_decide_with_claimable_step(monkeypatch) -> None:
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
-
-    claimed_project = _project()
-    claimed_project.steps[0].worker = "execute-worker"
-    claimed_loop = _loop(claimed_project, task_type="decide")
-    claimed_loop.config.runtime.max_project_workers = 2
-    claimed_loop.config.workers.append(SimpleNamespace(
-        name="execute-worker-x", enabled=True, task_types=["execute"], max_running=1, priority=1,
-    ))
-    claimed_loop._dispatch()
-
-    assert claimed_loop.client.decide_claims == 1
-
-    unclaimed_loop = _loop(_project(), task_type="decide")
-    unclaimed_loop._dispatch()
-
-    assert unclaimed_loop.client.decide_claims == 0
+    # Level-triggered V1 top-up: queue (1) below LOW_WATER (3) with proposal
+    # headroom fires a refill decide even while an unclaimed step is dispatchable.
+    loop = _loop(_project(), task_type="decide")
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
 
 
 def test_claimable_step_dispatches_while_decide_is_in_flight(monkeypatch) -> None:
@@ -384,7 +389,6 @@ def test_inactive_project_clears_decide_waiting() -> None:
     )
     loop.manager = CleanupManager()
     loop.futures = {}
-    loop.last_decided = {}
     loop._decide_waiting = {
         "project-1": {"since": 1.0, "reason": "no_worker"},
     }
@@ -502,7 +506,6 @@ def test_completed_project_cleanup_is_cached_until_project_reopens() -> None:
     )
     loop.manager = CleanupManager(completed=True)
     loop.futures = {}
-    loop.last_decided = {}
 
     loop._dispatch()
     loop._dispatch()
@@ -525,7 +528,7 @@ def test_completed_project_cleanup_is_cached_until_project_reopens() -> None:
     assert len(loop.manager.calls) == 4
 
 
-def test_decide_does_not_self_trigger_on_newly_created_open_steps(monkeypatch) -> None:
+def test_decide_self_trigger_blocked_by_cooldown(monkeypatch) -> None:
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
     project = SimpleNamespace(
         project=SimpleNamespace(id="project-1"),
@@ -537,13 +540,13 @@ def test_decide_does_not_self_trigger_on_newly_created_open_steps(monkeypatch) -
     )
     loop = _loop(project, task_type="decide")
 
-    # Initial Decide runs because no open steps exist.
+    # Initial Decide runs because no open steps exist (drain; no prior cooldown).
     loop._dispatch()
     assert loop.client.decide_claims == 1
     next(iter(loop.futures)).set_result("success")
     loop._reap()
 
-    # Decide created s001 and a worker immediately claimed it (dispatchable is empty).
+    # Cooldown blocks an immediate refill while a claimed step exists.
     project.steps.append(SimpleNamespace(
         id="s001", to=None, abandoned=False, worker="execute-worker", priority=1,
         created_at="2026-01-01T00:00:01Z", failure_count=None, failure_reason=None,
@@ -551,9 +554,14 @@ def test_decide_does_not_self_trigger_on_newly_created_open_steps(monkeypatch) -
     loop._dispatch()
     assert loop.client.decide_claims == 1
 
-    # Once s001 concludes with a real Fact, Decide triggers once again.
+    # Even when the step concludes and the project drains, cooldown still blocks.
     project.steps[0].to = "f001"
     project.facts.append(SimpleNamespace(id="f001", description="real observation"))
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+    # Once the cooldown expires, the drain re-triggers a decide.
+    loop._decide_cooldown_until.clear()
     loop._dispatch()
     assert loop.client.decide_claims == 2
 
@@ -577,7 +585,7 @@ def test_abandoned_step_cancels_running_execute_task() -> None:
 
 def test_info_finding_and_other_capability_do_not_trigger_early_decide(monkeypatch) -> None:
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
-    project = _project()
+    project = _add_steps(_project(), 2)  # queue at LOW_WATER -> top-up quiet
     project.findings = [SimpleNamespace(id="v001", severity="info")]
     loop = _loop(project, task_type="decide")
     loop.client.list_capabilities = lambda pid: [SimpleNamespace(id="c001", type="other")]
@@ -622,7 +630,7 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
         loop.futures[f"f{idx}"] = RunningTask("proj_a", "execute", f"w{idx}", TaskCancellation(), step_id=f"s00{idx}")
     open_steps = [step(f"s00{idx}", worker=f"w{idx}") for idx in range(1, 6)]
     s = snap(open_steps, dispatchable=[step("s006")], reserved_worker_name="w6")
-    assert (s.proposal_target, s.report_total) == (2, 8)
+    assert (s.proposal_headroom, s.report_total) == (6, 8)
     assert s.occupied == 5 and s.claimed == 5 and s.unmatched_claimed == 0
 
     # Anchor 3 (old test): server-claimed only (post-restart), 7 claimed + 1 queued,
@@ -630,14 +638,14 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
     loop.futures = {}
     open_steps = [step(f"s00{idx}", worker="other") for idx in range(1, 8)]
     s = snap(open_steps, dispatchable=[step("s008")], reserved_worker_name="w1")
-    assert (s.proposal_target, s.report_total) == (0, 8)
+    assert (s.proposal_headroom, s.report_total) == (4, 8)
     assert s.occupied == 7 and s.unmatched_claimed == 7
 
     # Anchor 4 (old test): multi-project contention, global idle tighter than project.
     for idx in range(1, 10):
         loop.futures[f"other{idx}"] = RunningTask("proj_b", "execute", f"w{idx}", TaskCancellation(), step_id=f"t00{idx}")
     s = snap([], reserved_worker_name="w10")
-    assert (s.proposal_target, s.report_total) == (2, 8)
+    assert (s.proposal_headroom, s.report_total) == (12, 8)
 
     # Union correction: running {s1,s2}, claimed {s2,s3} -> occupied 3 (old MAX said 2).
     loop.futures = {
@@ -652,6 +660,7 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
     loop.futures = {}
     s = snap([step("s1", worker="w1")])
     assert s.report_total == 2 and s.free == 2 and s.project_limit == 8
+    assert s.proposal_headroom == 11  # quota 8 + buffer 4 - occupied 1 - queued 0
 
     # Phase 1 lane: running decide is informational only and does not reduce
     # execute admission (occupied excludes decide tasks).
@@ -690,10 +699,12 @@ def test_capacity_snapshot_matches_old_worker_capacity_anchors() -> None:
     }
     s = snap([])
     assert s.report_total == 8 and s.free == 0 and s.occupied == 12
+    assert s.proposal_headroom == 0  # 8 + 4 - 12 - 0 (over-subscribed anchor)
     del loop.futures["x12"]
     loop.futures["d1"] = RunningTask("proj_a", "decide", "decide-1", TaskCancellation())
     s = snap([])
     assert s.running_decide == 1 and s.free == 0 and s.report_total == 8  # 11 executes, quota 8 full
+    assert s.proposal_headroom == 1  # 8 + 4 - 11 - 0
 
 
 def test_execute_dispatch_respects_project_limit_within_one_cycle(monkeypatch) -> None:
@@ -766,7 +777,7 @@ def test_decide_blocked_by_project_slot_reports_no_project_slot(monkeypatch, cap
     assert not any("project dispatch failed" in record.message for record in caplog.records)
 
 
-def test_supply_gate_suppresses_decide_and_keeps_signature_pending(monkeypatch) -> None:
+def test_top_up_suppressed_at_zero_proposal_headroom(monkeypatch) -> None:
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
     project = SimpleNamespace(
         project=SimpleNamespace(id="project-1"),
@@ -776,35 +787,25 @@ def test_supply_gate_suppresses_decide_and_keeps_signature_pending(monkeypatch) 
                 id=f"s00{idx}", to=None, abandoned=False, worker="other-worker", priority=1,
                 created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
             )
-            for idx in range(1, 4)
-        ],
+            for idx in range(1, 5)
+        ] + [SimpleNamespace(
+            id="s005", to=None, abandoned=False, worker=None, priority=1,
+            created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+        )],
         goals=[SimpleNamespace(id="g001", status="active")],
         hints=[],
     )
-    loop = _loop(project, task_type="decide")
+    loop = _loop(project, task_type="decide")  # max_project_workers=1 -> limit + buffer = 5
     loop.config.runtime.max_workers = 6
-    loop.config.runtime.max_project_workers = 4
-    loop.config.workers = [
-        SimpleNamespace(
-            name=f"{t}-worker-{idx}", enabled=True, task_types=[t], max_running=1, priority=idx,
-        )
-        for idx, t in enumerate(["decide"] + ["execute"] * 5)
-    ]
 
-    # Graph signature differs from last_decide -> condition (b) true; capacity 0
-    # (3 claimed + limit 4 leaves 1 free... use 4 claimed to force 0 headroom).
-    project.steps.append(
-        SimpleNamespace(
-            id="s004", to=None, abandoned=False, worker="other-worker", priority=1,
-            created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
-        )
-    )
+    # occupied 4 + ready queue 1 == limit(1) + buffer(4) -> headroom 0 -> no top-up.
     loop._dispatch()
-
     assert loop.client.decide_claims == 0
-    assert loop._decide_gate_state.get("project-1") is True
-    assert loop._decide_gate_suppressed.get("project-1") == 1
-    assert "project-1" not in loop._decide_waiting
+
+    # One claimed step concludes -> occupied 3 + queue 1 -> headroom 1 -> top-up fires.
+    project.steps[0].to = "f001"
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
 
 
 def test_decide_runs_when_execute_quota_is_full(monkeypatch) -> None:
@@ -988,3 +989,139 @@ def test_busy_decide_lane_reports_no_worker(monkeypatch) -> None:
 
     assert loop.client.decide_claims == 0
     assert loop._decide_waiting["project-1"]["reason"] == "no_worker"
+
+
+def test_top_up_waits_on_cooldown_and_breakthrough_bypasses(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    loop = _loop(project, task_type="decide")
+    loop._decide_cooldown_until["project-1"] = 100.0
+
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+    assert loop._decide_waiting["project-1"]["reason"] == "cooldown"
+
+    # Breakthrough bypasses the post-completion cooldown.
+    project.facts.append(SimpleNamespace(id="f002", description="proof", test_result="supported"))
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_low_yield_streak_escalates_and_resets_on_healthy(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    loop = _loop(_project(), task_type="decide")  # low_water = max(3, ceil(1/4)) = 3
+    pid = "project-1"
+
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 4})
+    assert loop._decide_low_yield_streak[pid] == 0
+    assert loop._decide_cooldown_until[pid] == 60.0
+
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 0})
+    assert loop._decide_low_yield_streak[pid] == 1
+    assert loop._decide_cooldown_until[pid] == 120.0
+
+    now[0] = 100.0
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 1})
+    assert loop._decide_low_yield_streak[pid] == 2
+    assert loop._decide_cooldown_until[pid] == 340.0  # 100 + 240
+
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 2})
+    assert loop._decide_low_yield_streak[pid] == 3
+    assert loop._decide_cooldown_until[pid] == 580.0  # 100 + 480
+
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 0})
+    assert loop._decide_low_yield_streak[pid] == 4
+    assert loop._decide_cooldown_until[pid] == 1000.0  # 100 + 900
+
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 0})
+    assert loop._decide_low_yield_streak[pid] == 4  # capped
+    assert loop._decide_cooldown_until[pid] == 1000.0
+
+    # Zero-request completion is not measured: streak unchanged, cooldown re-anchored.
+    loop._record_decide_completion(pid, requested=0, stats={"created_steps": 0})
+    assert loop._decide_low_yield_streak[pid] == 4
+    assert loop._decide_cooldown_until[pid] == 1000.0
+
+    # Healthy (created >= min(low_water 3, requested 5)) resets the streak.
+    loop._record_decide_completion(pid, requested=5, stats={"created_steps": 3})
+    assert loop._decide_low_yield_streak[pid] == 0
+    assert loop._decide_cooldown_until[pid] == 160.0  # 100 + 60
+
+
+def test_reap_records_yield_and_sets_cooldown(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    loop = _loop(_project(), task_type="decide")
+
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    assert loop._pending_decide_requested["project-1"] == 4  # headroom 1+4-0-1
+    loop._pending_decide_stats["project-1"]["created_steps"] = 0
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+
+    assert loop._decide_low_yield_streak["project-1"] == 1
+    assert loop._decide_cooldown_until["project-1"] == 120.0
+
+
+def test_drain_zero_yield_does_not_refire_within_cooldown(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="origin", description="initial fact")],
+        steps=[],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+        findings=[],
+    )
+    loop = _loop(project, task_type="decide")
+
+    loop._dispatch()  # drain -> fires immediately (no prior cooldown)
+    assert loop.client.decide_claims == 1
+    loop._pending_decide_stats["project-1"]["created_steps"] = 0
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+
+    now[0] = 60.0
+    loop._dispatch()  # still within the 120s escalated cooldown
+    assert loop.client.decide_claims == 1
+    assert loop._decide_waiting["project-1"]["reason"] == "cooldown"
+
+    now[0] = 150.0
+    loop._dispatch()  # after cooldown, drain retries
+    assert loop.client.decide_claims == 2
+
+
+def test_revalidation_abandons_unclaimed_step_with_missing_facts(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].from_ = ["f_missing"]
+    loop = _loop(project, task_type="execute")
+
+    loop._dispatch()
+
+    assert project.steps[0].abandoned is True
+    assert loop.client.step_updates == [
+        ("project-1", "s001", {"abandoned": True, "if_unclaimed": True}),
+    ]
+    assert loop.client.step_claims == 0
+
+
+def test_revalidation_patch_failure_still_excludes_step(monkeypatch) -> None:
+    monkeypatch.setattr(loop_module, "build_execute_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].from_ = ["f_missing"]
+    loop = _loop(project, task_type="execute")
+    loop.client.update_step_status = 500
+
+    loop._dispatch()
+
+    assert project.steps[0].abandoned is True
+    assert loop.client.step_claims == 0
+    assert len(loop.client.step_updates) == 1

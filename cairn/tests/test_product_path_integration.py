@@ -246,13 +246,17 @@ def test_stopping_project_cancels_execution_and_releases_step(live_server) -> No
     )
     assert created.status_code == 201
     project_id = created.json()["project"]["id"]
-    step = requests.post(
-        f"{server_url}/projects/{project_id}/steps",
-        json={"from": ["origin"], "description": "Blocking mock task", "creator": "test"},
-        timeout=2,
-    )
-    assert step.status_code == 201
-    step_id = step.json()["id"]
+    # Keep the ready queue at LOW_WATER (3 steps) so no level-triggered top-up
+    # decide fires before the execute dispatch under test.
+    step_ids = []
+    for index in range(3):
+        step = requests.post(
+            f"{server_url}/projects/{project_id}/steps",
+            json={"from": ["origin"], "description": f"Blocking mock task {index}", "creator": "test"},
+            timeout=2,
+        )
+        assert step.status_code == 201
+        step_ids.append(step.json()["id"])
 
     loop = DispatcherLoop(dispatch_path)
     try:
@@ -260,7 +264,8 @@ def test_stopping_project_cancels_execution_and_releases_step(live_server) -> No
         assert len(loop.futures) == 1
         running_task = next(iter(loop.futures.values()))
         assert running_task.task_type == "execute"
-        assert running_task.step_id == step_id
+        step_id = running_task.step_id
+        assert step_id in step_ids
 
         stopped = requests.put(
             f"{server_url}/projects/{project_id}/status",

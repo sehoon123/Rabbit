@@ -135,6 +135,7 @@ class _DecideMutationClient:
 
 def _run_decide_answer(
     monkeypatch, answer: str, client: _DecideMutationClient, driver=None,
+    commit_stats: dict | None = None,
 ) -> str:
     config = SimpleNamespace(
         runtime=SimpleNamespace(prompt_group="mock", execution="local"),
@@ -154,6 +155,7 @@ def _run_decide_answer(
         "graph",
         worker,
         identity=identity,
+        commit_stats=commit_stats,
     )
 
 
@@ -375,3 +377,113 @@ def test_provider_error_text_never_reaches_the_log(monkeypatch, caplog):
     rejected = [r for r in caplog.records if r.message.startswith("decide output rejected")]
     assert len(rejected) == 1
     assert rejected[0].getMessage() == "decide output rejected project=project-1 reason=RuntimeError"
+
+
+def test_dedupe_step_proposals_drops_exact_duplicates() -> None:
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        goals=[SimpleNamespace(id="g001", status="active")],
+        steps=[
+            SimpleNamespace(
+                id="s001", to=None, abandoned=False, goal_id="g001",
+                from_=["origin"], description="Enumerate /admin",
+            ),
+            SimpleNamespace(
+                id="s002", to="f001", abandoned=False, goal_id="g001",
+                from_=["origin"], description="Concluded work",
+            ),
+        ],
+    )
+    mutations = {"steps": [
+        {"from": ["origin"], "description": "  Enumerate /admin  ", "goal_id": "g001"},  # dup of open s001 (outer whitespace only)
+        {"from": ["f002"], "description": "Enumerate /admin", "goal_id": "g001"},  # different from-set
+        {"from": ["origin"], "description": "Concluded work", "goal_id": "g001"},  # concluded -> allowed
+        {"from": ["f002"], "description": "Enumerate /admin", "goal_id": "g001"},  # dup within batch
+    ]}
+    filtered = decide_task._dedupe_step_proposals(mutations, project)
+    assert [s["description"] for s in filtered["steps"]] == [
+        "Enumerate /admin",
+        "Concluded work",
+    ]
+    assert filtered["steps"][0]["from"] == ["f002"]
+
+
+def test_dedupe_step_proposals_preserves_case_and_internal_whitespace() -> None:
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        goals=[SimpleNamespace(id="g001", status="active")],
+        steps=[
+            SimpleNamespace(
+                id="s001", to=None, abandoned=False, goal_id="g001",
+                from_=["origin"], description="Enumerate /Admin",
+            ),
+        ],
+    )
+    mutations = {"steps": [
+        {"from": ["origin"], "description": "enumerate /admin", "goal_id": "g001"},
+        {"from": ["origin"], "description": "Enumerate  /Admin", "goal_id": "g001"},
+    ]}
+    filtered = decide_task._dedupe_step_proposals(mutations, project)
+    assert len(filtered["steps"]) == 2
+
+
+def test_dedupe_step_proposals_ignores_steps_abandoned_in_same_batch() -> None:
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        goals=[SimpleNamespace(id="g001", status="active")],
+        steps=[
+            SimpleNamespace(
+                id="s001", to=None, abandoned=False, goal_id="g001",
+                from_=["origin"], description="Enumerate /admin",
+            ),
+        ],
+    )
+    mutations = {
+        "steps": [
+            {"from": ["origin"], "description": "Enumerate /admin", "goal_id": "g001"},
+        ],
+        "step_updates": [{"id": "s001", "action": "abandon"}],
+    }
+    filtered = decide_task._dedupe_step_proposals(mutations, project)
+    assert len(filtered["steps"]) == 1  # replacement allowed when s001 is abandoned in the same batch
+
+
+def test_run_decide_task_reports_commit_stats_for_legacy_create_path(monkeypatch) -> None:
+    client = _DecideMutationClient()
+    answer = (
+        '{"accepted":true,"data":{"steps":['
+        '{"from":["origin"],"description":"Step one","goal_id":"g001"},'
+        '{"from":["origin"],"description":"Step two","goal_id":"g001"}]}}'
+    )
+    stats: dict = {}
+    outcome = _run_decide_answer(monkeypatch, answer, client, commit_stats=stats)
+    assert outcome == "success"
+    assert stats["created_steps"] == 2
+
+
+def test_run_decide_task_reports_commit_stats_for_commit_path(monkeypatch) -> None:
+    from cairn.dispatcher.protocol.client import ApiResult
+
+    class _CommitClient:
+        def __init__(self) -> None:
+            self.committed: list[dict] = []
+
+        def commit_decide(self, project_id, worker, mutations, identity=None):
+            self.committed.append(mutations)
+            return ApiResult(200, data={"created_steps": ["s002", "s003"], "created_goals": []})
+
+        def release_decide(self, *args, **kwargs):
+            return ApiResult(200)
+
+    client = _CommitClient()
+    answer = (
+        '{"accepted":true,"data":{"steps":['
+        '{"from":["origin"],"description":"Step one","goal_id":"g001"},'
+        '{"from":["origin"],"description":"Step one","goal_id":"g001"}]}}'
+    )
+    stats: dict = {}
+    outcome = _run_decide_answer(monkeypatch, answer, client, commit_stats=stats)
+    assert outcome == "success"
+    # In-batch duplicate was filtered before commit; commit response is authoritative.
+    assert len(client.committed[0]["steps"]) == 1
+    assert stats["created_steps"] == 2

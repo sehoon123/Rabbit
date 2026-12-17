@@ -193,9 +193,14 @@ def test_fact_relevance_uses_only_structural_signals():
 
 
 def test_decision_context_includes_execute_worker_capacity():
-    context = build_decision_context(_project([_fact("origin", "synthetic origin")]), worker_capacity=(2, 4))
+    context = build_decision_context(
+        _project([_fact("origin", "synthetic origin")]),
+        worker_capacity=(2, 4),
+        proposal_headroom=3,
+    )
 
-    assert "# Worker capacity: 2 of 4 execute workers idle" in context
+    assert "# Worker capacity: 2 of 4 execute slots free now" in context
+    assert "proposal headroom: 3" in context
 
 
 def test_execute_prompts_have_no_removed_conclude_phase_or_duplicate_step_sections():
@@ -352,9 +357,6 @@ def _dispatch_for_graph_log(project: ProjectDetail) -> None:
     loop.manager = object()
     loop.executor = _RecordingExecutor()
     loop.futures = {}
-    loop.last_decided = {}
-    loop._decide_gate_state = {}
-    loop._decide_gate_suppressed = {}
     loop._dispatch()
 
 
@@ -570,8 +572,8 @@ def test_graph_growth_cost_is_observable(caplog: pytest.LogCaptureFixture):
     ]
     project_with_ten = _project(ten_facts, "project-ten")
     project_with_twenty = _project(twenty_facts, "project-twenty")
-    ten_size = len(build_decision_context(project_with_ten, worker_capacity=(0, 0)).encode("utf-8"))
-    twenty_size = len(build_decision_context(project_with_twenty, worker_capacity=(0, 0)).encode("utf-8"))
+    ten_size = len(build_decision_context(project_with_ten, worker_capacity=(0, 0), proposal_headroom=5).encode("utf-8"))
+    twenty_size = len(build_decision_context(project_with_twenty, worker_capacity=(0, 0), proposal_headroom=5).encode("utf-8"))
 
     caplog.set_level(logging.INFO, logger="cairn.dispatcher.scheduler.loop")
     _dispatch_for_graph_log(project_with_ten)

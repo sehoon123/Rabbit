@@ -73,6 +73,7 @@ def update_step(project_id: str, step_id: str, body: UpdateStepRequest):
         active_project(conn, project_id)
         row = _step(conn, project_id, step_id)
         fields = body.model_dump(exclude_unset=True)
+        if_unclaimed = bool(fields.pop("if_unclaimed", False))
         if not fields:
             return step_model(conn, row)
         if "priority" in fields and fields["priority"] is None:
@@ -88,6 +89,10 @@ def update_step(project_id: str, step_id: str, body: UpdateStepRequest):
             if goal["status"] != "active":
                 raise HTTPException(409, "Goal is completed")
         if fields.get("abandoned") and row["concluded_at"]:
+            fields.pop("abandoned")
+            if not fields:
+                return step_model(conn, row)
+        if fields.get("abandoned") and if_unclaimed and row["worker"] is not None:
             fields.pop("abandoned")
             if not fields:
                 return step_model(conn, row)
