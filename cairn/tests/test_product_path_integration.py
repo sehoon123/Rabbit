@@ -260,6 +260,8 @@ def test_stopping_project_cancels_execution_and_releases_step(live_server) -> No
 
     loop = DispatcherLoop(dispatch_path)
     try:
+        # Already-baselined evidence state: no restart-review decide on the first tick.
+        loop._seen_fact_ids[project_id] = {"origin"}
         loop._dispatch()
         assert len(loop.futures) == 1
         running_task = next(iter(loop.futures.values()))

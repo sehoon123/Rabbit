@@ -3577,6 +3577,7 @@ def test_breakthrough_ignores_informational_findings_and_triggers_on_vulnerabili
     loop._pending_decide_breakthrough = {}
     loop._decide_retry_at = {}
     loop._decide_retry_count = {}
+    loop._seen_fact_ids = {"proj_bt": {"origin"}}  # already baselined (steady state)
 
     # Observation-only high finding must NOT trigger breakthrough early Decide when unclaimed step exists.
     loop._dispatch()

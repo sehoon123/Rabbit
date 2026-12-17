@@ -124,6 +124,11 @@ def _add_steps(project, count: int, *, worker=None, start: int = 2):
     return project
 
 
+def _prime_seen_facts(loop, project, pid: str = "project-1"):
+    """Simulate an already-baselined project (first-tick baseline already taken)."""
+    loop._seen_fact_ids[pid] = {fact.id for fact in project.facts}
+
+
 def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop = DispatcherLoop.__new__(DispatcherLoop)
     loop.config = SimpleNamespace(
@@ -154,6 +159,11 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop._pending_decide_stats = {}
     loop._decide_cooldown_until = {}
     loop._decide_low_yield_streak = {}
+    loop._pending_decide_rev = {}
+    loop._last_decide_end = {}
+    loop._seen_fact_ids = {}
+    loop._evidence_rev = {}
+    loop._evidence_reviewed_rev = {}
     return loop
 
 
@@ -191,6 +201,7 @@ def test_starvation_dispatches_decide_after_unchanged_signature_and_obeys_cooldo
     # Queue at LOW_WATER (3) keeps ordinary top-up quiet until starvation kicks in.
     project = _add_steps(_project(), 2)
     loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
 
     loop._dispatch()
     assert loop.client.decide_claims == 0
@@ -214,6 +225,7 @@ def test_signature_change_restarts_starvation_timer(monkeypatch) -> None:
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
     project = _add_steps(_project(), 2)
     loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
 
     loop._dispatch()
     now[0] = 300.0
@@ -289,7 +301,9 @@ def test_low_water_top_up_dispatches_decide_with_claimable_step(monkeypatch) -> 
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
     # Level-triggered V1 top-up: queue (1) below LOW_WATER (3) with proposal
     # headroom fires a refill decide even while an unclaimed step is dispatchable.
-    loop = _loop(_project(), task_type="decide")
+    project = _project()
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
     loop._dispatch()
     assert loop.client.decide_claims == 1
 
@@ -464,6 +478,7 @@ def test_breakthrough_triggers_early_decide_even_with_unclaimed_steps(monkeypatc
     project = _project()
     project.facts.append(SimpleNamespace(id="f002", description="RCE confirmed", test_result="supported"))
     loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
 
     loop._dispatch()
     assert loop.client.decide_claims == 1
@@ -588,6 +603,7 @@ def test_info_finding_and_other_capability_do_not_trigger_early_decide(monkeypat
     project = _add_steps(_project(), 2)  # queue at LOW_WATER -> top-up quiet
     project.findings = [SimpleNamespace(id="v001", severity="info")]
     loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
     loop.client.list_capabilities = lambda pid: [SimpleNamespace(id="c001", type="other")]
 
     loop._dispatch()
@@ -796,6 +812,7 @@ def test_top_up_suppressed_at_zero_proposal_headroom(monkeypatch) -> None:
         hints=[],
     )
     loop = _loop(project, task_type="decide")  # max_project_workers=1 -> limit + buffer = 5
+    _prime_seen_facts(loop, project)
     loop.config.runtime.max_workers = 6
 
     # occupied 4 + ready queue 1 == limit(1) + buffer(4) -> headroom 0 -> no top-up.
@@ -997,6 +1014,7 @@ def test_top_up_waits_on_cooldown_and_breakthrough_bypasses(monkeypatch) -> None
     monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
     project = _project()
     loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
     loop._decide_cooldown_until["project-1"] = 100.0
 
     loop._dispatch()
@@ -1040,7 +1058,8 @@ def test_low_yield_streak_escalates_and_resets_on_healthy(monkeypatch) -> None:
     assert loop._decide_low_yield_streak[pid] == 4  # capped
     assert loop._decide_cooldown_until[pid] == 1000.0
 
-    # Zero-request completion is not measured: streak unchanged, cooldown re-anchored.
+    # Zero-request completion is review-only: streak and existing cooldown untouched.
+    now[0] = 200.0
     loop._record_decide_completion(pid, requested=0, stats={"created_steps": 0})
     assert loop._decide_low_yield_streak[pid] == 4
     assert loop._decide_cooldown_until[pid] == 1000.0
@@ -1048,7 +1067,7 @@ def test_low_yield_streak_escalates_and_resets_on_healthy(monkeypatch) -> None:
     # Healthy (created >= min(low_water 3, requested 5)) resets the streak.
     loop._record_decide_completion(pid, requested=5, stats={"created_steps": 3})
     assert loop._decide_low_yield_streak[pid] == 0
-    assert loop._decide_cooldown_until[pid] == 160.0  # 100 + 60
+    assert loop._decide_cooldown_until[pid] == 260.0  # 200 + 60
 
 
 def test_reap_records_yield_and_sets_cooldown(monkeypatch) -> None:
@@ -1125,3 +1144,245 @@ def test_revalidation_patch_failure_still_excludes_step(monkeypatch) -> None:
     assert project.steps[0].abandoned is True
     assert loop.client.step_claims == 0
     assert len(loop.client.step_updates) == 1
+
+
+def test_evidence_review_triggers_with_full_queue(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)  # queue at LOW_WATER (3) -> top-up quiet
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+
+    loop._dispatch()  # baseline fact set observed
+    assert loop.client.decide_claims == 0
+
+    project.facts.append(SimpleNamespace(id="f002", description="new observation", kind="observation"))
+    now[0] = 31.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_evidence_review_floor_and_success_consumption(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._dispatch()  # baseline
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    next(iter(loop.futures)).set_result("success")
+    now[0] = 101.0
+    loop._reap()
+    assert loop._evidence_reviewed_rev["project-1"] == 1
+
+    # Success consumed the snapshot revision: same evidence does not re-fire.
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+    # New evidence: the 30s floor from the last decide completion blocks early review.
+    project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
+    now[0] = 110.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    now[0] = 132.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 2
+
+
+def test_execution_error_fact_does_not_trigger_evidence_review(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._dispatch()  # baseline
+
+    project.facts.append(SimpleNamespace(id="f002", description="boom", kind="execution_error"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+
+    # Real evidence in the same tick as an execution_error still bumps the revision.
+    project.facts.append(SimpleNamespace(id="f003", description="real obs", kind="observation"))
+    now[0] = 130.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_evidence_arriving_during_decide_stays_pending(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._dispatch()  # baseline
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    # Evidence arrives while the decide is in flight: not covered by its snapshot.
+    project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
+    now[0] = 150.0
+    loop._dispatch()  # tick observes f003 -> rev 2, but decide is in flight (no new claim)
+    assert loop.client.decide_claims == 1
+    assert loop._evidence_rev["project-1"] == 2
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+    assert loop._evidence_reviewed_rev["project-1"] == 1  # snapshot rev only, not 2
+
+    now[0] = 200.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 2
+
+
+def test_evidence_review_requires_queued_step(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 4)
+    for step in project.steps:
+        step.worker = "other-worker"  # all claimed -> no dispatchable queued step
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+
+    loop._dispatch()  # baseline; top-up suppressed (occupied 5, headroom 0)
+    assert loop.client.decide_claims == 0
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+
+
+def test_evidence_review_fires_at_zero_proposal_headroom(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 4, worker="other-worker")
+    loop = _loop(project, task_type="decide")  # s001 unclaimed, s002..s005 claimed
+    _prime_seen_facts(loop, project)
+
+    loop._dispatch()  # baseline: occupied 4 + queue 1 = 5 -> headroom 0, no top-up
+    assert loop.client.decide_claims == 0
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    assert loop._pending_decide_requested["project-1"] == 0  # headroom 0 -> review-only
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+    # Review-only completion leaves the yield streak and cooldown untouched.
+    assert "project-1" not in loop._decide_low_yield_streak
+    assert "project-1" not in loop._decide_cooldown_until
+
+
+def test_failed_evidence_review_does_not_consume_review(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._dispatch()  # baseline
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    next(iter(loop.futures)).set_result("failed")
+    loop._reap()
+    assert "project-1" not in loop._evidence_reviewed_rev  # evidence remains unreviewed
+
+    # After the failure backoff and the 30s floor, the same evidence retries.
+    now[0] = 140.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 2
+
+
+def test_restart_with_backlog_forces_initial_review(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)  # queue at LOW_WATER
+    loop = _loop(project, task_type="decide")  # fresh loop: no baseline seen yet
+
+    loop._dispatch()  # first tick: pre-existing dispatchable backlog gets one review
+    assert loop.client.decide_claims == 1
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+    assert loop._evidence_reviewed_rev["project-1"] == 1
+    loop._dispatch()  # consumed: the same baseline does not re-fire
+    assert loop.client.decide_claims == 1
+
+
+def test_restart_without_backlog_reviews_when_work_becomes_dispatchable(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 4)
+    for step in project.steps:
+        step.worker = "other-worker"  # all claimed (e.g. dead predecessor's live lease)
+    loop = _loop(project, task_type="decide")
+
+    loop._dispatch()
+    assert loop.client.decide_claims == 0  # no dispatchable backlog yet
+    assert loop._evidence_rev.get("project-1", 0) == 1  # baseline stays unreviewed
+
+    # Lease expires and a step becomes dispatchable: the unreviewed startup
+    # baseline now triggers exactly one evidence review.
+    project.steps[0].worker = None
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+    assert loop._evidence_reviewed_rev["project-1"] == 1
+    loop._dispatch()
+    assert loop.client.decide_claims == 1  # consumed
+
+    # A second lease-expiry cycle (another claimed step becomes dispatchable)
+    # does NOT re-fire the consumed startup review.
+    project.steps[1].worker = None
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_evidence_review_bypasses_cooldown_but_not_failure_backoff(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _add_steps(_project(), 2)
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    loop._decide_cooldown_until["project-1"] = 10_000.0
+
+    loop._dispatch()  # no new evidence, top-up quiet
+    assert loop.client.decide_claims == 0
+
+    project.facts.append(SimpleNamespace(id="f002", description="obs", kind="observation"))
+    now[0] = 31.0
+    loop._dispatch()  # evidence review bypasses the yield cooldown
+    assert loop.client.decide_claims == 1
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+
+    # New evidence while a failure backoff is active -> blocked by backoff (not bypassed).
+    project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
+    loop._decide_retry_at["project-1"] = 500.0
+    now[0] = 100.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+    assert loop._decide_waiting["project-1"]["reason"] == "backoff"
+
+    now[0] = 501.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 2

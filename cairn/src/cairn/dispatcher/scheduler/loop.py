@@ -33,6 +33,7 @@ DECIDE_READY_BUFFER = 4
 DECIDE_COOLDOWN_BASE_SECS = 60.0
 DECIDE_COOLDOWN_MAX_SECS = 900.0
 DECIDE_COOLDOWN_MAX_STREAK = 4
+EVIDENCE_REVIEW_FLOOR_SECS = 30.0
 
 
 def _decide_low_water(project_limit: int) -> int:
@@ -94,8 +95,13 @@ class DispatcherLoop:
         self._pending_decide_breakthrough: dict[str, tuple] = {}
         self._pending_decide_requested: dict[str, int] = {}
         self._pending_decide_stats: dict[str, dict] = {}
+        self._pending_decide_rev: dict[str, int] = {}
         self._decide_cooldown_until: dict[str, float] = {}
         self._decide_low_yield_streak: dict[str, int] = {}
+        self._last_decide_end: dict[str, float] = {}
+        self._seen_fact_ids: dict[str, set] = {}
+        self._evidence_rev: dict[str, int] = {}
+        self._evidence_reviewed_rev: dict[str, int] = {}
         self._decide_retry_at: dict[str, float] = {}
         self._decide_retry_count: dict[str, int] = {}
         self._decide_waiting: dict[str, dict] = {}
@@ -178,15 +184,25 @@ class DispatcherLoop:
                 breakthrough_sig = pending_breakthroughs.pop(pid, None)
                 requested = getattr(self, "_pending_decide_requested", {}).pop(pid, None)
                 stats = getattr(self, "_pending_decide_stats", {}).pop(pid, None)
+                pending_rev = getattr(self, "_pending_decide_rev", {}).pop(pid, None)
                 pending_starvation = getattr(self, "_pending_starvation_prev", {})
                 had_starvation = pid in pending_starvation
                 prev_starvation = pending_starvation.pop(pid, None)
                 getattr(self, "_decide_dispatched_at", {}).pop(pid, None)
+                last_end = getattr(self, "_last_decide_end", None)
+                if last_end is None:
+                    last_end = self._last_decide_end = {}
+                last_end[pid] = time.monotonic()
                 if result == "success":
                     if breakthrough_sig is not None:
                         if not hasattr(self, "_last_decided_breakthrough"):
                             self._last_decided_breakthrough = {}
                         self._last_decided_breakthrough[pid] = breakthrough_sig
+                    if pending_rev is not None:
+                        reviewed_map = getattr(self, "_evidence_reviewed_rev", None)
+                        if reviewed_map is None:
+                            reviewed_map = self._evidence_reviewed_rev = {}
+                        reviewed_map[pid] = pending_rev
                     self._decide_retry_count.pop(pid, None)
                     self._decide_retry_at.pop(pid, None)
                     self._record_decide_completion(pid, requested, stats)
@@ -240,9 +256,11 @@ class DispatcherLoop:
 
         ``requested`` is the proposal ceiling at dispatch (min(proposal_headroom,
         max_steps)); ``created`` is the post-dedup accepted step count reported by
-        the commit. A zero-request completion is not measured (no streak change);
-        either way the cooldown is re-anchored at completion using the current streak.
+        the commit. A zero-request completion (maintenance/review-only decide) is
+        not measured: it leaves both the streak and any existing cooldown untouched.
         """
+        if not (isinstance(requested, int) and requested > 0):
+            return
         streak_map = getattr(self, "_decide_low_yield_streak", None)
         if streak_map is None:
             streak_map = self._decide_low_yield_streak = {}
@@ -250,7 +268,7 @@ class DispatcherLoop:
         if cooldown_map is None:
             cooldown_map = self._decide_cooldown_until = {}
         created = stats.get("created_steps") if isinstance(stats, dict) else None
-        if isinstance(requested, int) and requested > 0 and isinstance(created, int):
+        if isinstance(created, int):
             low_water = _decide_low_water(self.config.runtime.max_project_workers)
             healthy = created >= min(low_water, requested)
             if healthy:
@@ -416,7 +434,10 @@ class DispatcherLoop:
             "_decide_retry_at", "_decide_retry_count",
             "_last_decided_breakthrough", "_pending_decide_breakthrough",
             "_pending_decide_requested", "_pending_decide_stats",
+            "_pending_decide_rev",
             "_decide_cooldown_until", "_decide_low_yield_streak",
+            "_last_decide_end",
+            "_seen_fact_ids", "_evidence_rev", "_evidence_reviewed_rev",
             "_decide_waiting", "_last_signature",
             "_signature_since", "_last_starvation_at", "_pending_starvation_prev",
             "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
@@ -553,9 +574,34 @@ class DispatcherLoop:
         step_retry_counts = getattr(self, "_step_retry_count", {})
         step_retry_times = getattr(self, "_step_retry_at", {})
         active_goal_ids = {goal.id for goal in project.goals if goal.status == "active"}
+        fact_ids = {fact.id for fact in project.facts}
+        # Evidence revision: bump once per tick when new assessment-evidence facts
+        # arrive (execution_error facts are infrastructure noise, not evidence).
+        seen_fact_ids = getattr(self, "_seen_fact_ids", None)
+        if seen_fact_ids is None:
+            seen_fact_ids = self._seen_fact_ids = {}
+        evidence_rev_map = getattr(self, "_evidence_rev", None)
+        if evidence_rev_map is None:
+            evidence_rev_map = self._evidence_rev = {}
+        seen_facts = seen_fact_ids.get(summary.id)
+        if seen_facts is None:
+            seen_fact_ids[summary.id] = set(fact_ids)
+            # Startup conservatism: pre-existing facts are marked unreviewed (rev 1)
+            # until a successful decide consumes this baseline. Any backlog that is
+            # or becomes dispatchable (including after lease expiry of a dead
+            # predecessor's claims) therefore gets one fresh review.
+            evidence_rev_map[summary.id] = evidence_rev_map.get(summary.id, 0) + 1
+        else:
+            new_evidence = any(
+                fact.id not in seen_facts
+                and getattr(fact, "kind", None) != "execution_error"
+                for fact in project.facts
+            )
+            seen_facts.update(fact_ids)
+            if new_evidence:
+                evidence_rev_map[summary.id] = evidence_rev_map.get(summary.id, 0) + 1
         # Dispatch-time revalidation: an unclaimed step whose cited facts are gone
         # can never run; abandon it (best effort) and exclude it from dispatch this tick.
-        fact_ids = {fact.id for fact in project.facts}
         for step in project.steps:
             if (
                 step.to is None
@@ -649,6 +695,7 @@ class DispatcherLoop:
                 continue
             dispatchable.append(step)
 
+
         signature = (
             tuple((fact.id, fact.description) for fact in project.facts),
             tuple(
@@ -710,7 +757,19 @@ class DispatcherLoop:
             len(dispatchable) < _decide_low_water(snap.project_limit)
             and snap.proposal_headroom > 0
         )
-        bypass_cooldown = breakthrough_pending or starving
+        current_evidence_rev = evidence_rev_map.get(summary.id, 0)
+        reviewed_rev = getattr(self, "_evidence_reviewed_rev", {}).get(summary.id, 0)
+        last_decide_end = getattr(self, "_last_decide_end", {}).get(summary.id)
+        evidence_floor_ok = (
+            last_decide_end is None
+            or now - last_decide_end >= EVIDENCE_REVIEW_FLOOR_SECS
+        )
+        evidence_review = (
+            bool(dispatchable)
+            and current_evidence_rev > reviewed_rev
+            and evidence_floor_ok
+        )
+        bypass_cooldown = breakthrough_pending or starving or evidence_review
         cooldown_until = getattr(self, "_decide_cooldown_until", {})
         cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
         demand = drain or top_up or bypass_cooldown
@@ -744,6 +803,7 @@ class DispatcherLoop:
                         reserved_worker_name=worker.name,
                     )
                     execute_capacity = (reserved_snap.free, reserved_snap.report_total)
+                    snapshot_rev = current_evidence_rev
                     decide_max_steps = getattr(
                         getattr(getattr(self.config, "tasks", None), "decide", None),
                         "max_steps",
@@ -798,6 +858,9 @@ class DispatcherLoop:
                         if not hasattr(self, "_pending_decide_stats"):
                             self._pending_decide_stats = {}
                         self._pending_decide_stats[summary.id] = stats
+                        if not hasattr(self, "_pending_decide_rev"):
+                            self._pending_decide_rev = {}
+                        self._pending_decide_rev[summary.id] = snapshot_rev
                         if not hasattr(self, "_decide_dispatched_state"):
                             self._decide_dispatched_state = {}
                         if not hasattr(self, "_decide_dispatched_at"):
