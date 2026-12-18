@@ -143,7 +143,8 @@ test("project trace, inspector, and campaign chrome use complete bilingual keys"
   assert.match(campaignPanelSource, /\bconfidenceLabel\(t, finding\.confidence\)/);
   assert.match(inspectorSource, /\bfactKindMeta\(t, fact\.kind\)/);
   assert.match(inspectorSource, /\btestResultMeta\(t, fact\.test_result\)/);
-  assert.match(inspectorSource, /<FactEvidenceLinks factIds=\{fact\.source_fact_ids\}/);
+  assert.match(inspectorSource, /<FactEvidenceLinks factIds=\{factInputIds\}/);
+  assert.match(inspectorSource, /<FactEvidenceLinks factIds=\{step\.from \|\| \[\]\}/);
   assert.match(inspectorSource, /const checkedSteps = steps\.filter\(\(step\) => step\.to \|\| step\.concluded_at\)/);
   assert.match(inspectorSource, /const notCheckedGoals = goals\.filter/);
   assert.match(inspectorSource, /const inconclusiveFacts = facts\.filter/);

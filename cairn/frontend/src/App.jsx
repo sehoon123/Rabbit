@@ -3443,6 +3443,7 @@ function ProjectWorkspace({
         </div>
         <Inspector
           detail={detail}
+          graphView={graphView}
           campaign={campaign}
           selected={selected}
           setSelected={setSelected}
@@ -3688,7 +3689,7 @@ export function GraphCanvas({
       }
       activeLayoutRef.current = null;
     }
-    const layoutTargets = cy.elements().not(".secondary-ref-edge");
+    const layoutTargets = cy.elements();
     if (layoutTargets.length === 0) {
       layoutRunningRef.current = false;
       pendingFocusRef.current = null;
@@ -3855,7 +3856,6 @@ export function GraphCanvas({
           }
         });
         cy.edges().forEach((e) => {
-          if (e.hasClass("secondary-ref-edge")) return;
           if (!wantEdges.has(e.id())) {
             e.remove();
             structuralChanged = true;
@@ -3921,6 +3921,7 @@ export function GraphCanvas({
       }
 
       if (structuralChanged) {
+        if (!userMovedViewportRef.current) shouldFitNextLayoutRef.current = true;
         runLayout();
       } else if (shouldFitNextLayoutRef.current && !layoutRunningRef.current) {
         shouldFitNextLayoutRef.current = false;
@@ -4426,21 +4427,15 @@ export function GraphCanvas({
           },
         },
         {
-          selector: "edge.secondary-ref-edge",
+          selector: "node.secondary-ref",
           style: {
-            width: 1.6,
-            "line-color": "#8b5cf6",
-            "line-style": "dashed",
-            "line-dash-pattern": [4, 4],
-            "target-arrow-color": "#8b5cf6",
-            "target-arrow-shape": "triangle",
-            "curve-style": "unbundled-bezier",
-            "control-point-distances": [-34],
-            "control-point-weights": [0.5],
-            "arrow-scale": 0.75,
-            label: "",
-            opacity: 0.85,
-            "z-index": 996,
+            "border-width": 2.5,
+            "border-color": "#8b5cf6",
+            "underlay-color": "#8b5cf6",
+            "underlay-opacity": 0.22,
+            "underlay-padding": 5,
+            opacity: 1,
+            "z-index": 999,
           },
         },
         { selector: ".faded", style: { opacity: 0.16 } },
@@ -4644,13 +4639,12 @@ export function GraphCanvas({
     runLayout();
   }, [runLayout]);
 
-  // Selection spotlight + on-demand secondary parent reference edges + Inspector pan.
+  // Selection spotlight + secondary source highlights + Inspector pan.
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy) return;
     cy.batch(() => {
-      cy.edges(".secondary-ref-edge").remove();
-      cy.elements().removeClass("highlight focus faded selected-fact");
+      cy.elements().removeClass("highlight focus faded selected-fact secondary-ref");
     });
     if (!selected?.id) {
       lastPannedSelectionKeyRef.current = null;
@@ -4662,34 +4656,20 @@ export function GraphCanvas({
     const isCleanTree = resolvedView.mode !== "classic";
     let resolvePanTarget = null;
 
-    const addSecondaryRefs = (refs) => {
+    const addSecondaryNodes = (refs) => {
       let added = cy.collection();
       if (!isCleanTree || !refs?.length) return added;
       for (const ref of refs) {
         const srcEl = cy.getElementById(ref.source);
-        const tgtEl = cy.getElementById(ref.target);
-        if (!srcEl.length || !tgtEl.length) continue;
-        const refId = `ref:${ref.stepId}:${ref.source}:${ref.target}`;
-        if (cy.getElementById(refId).length) continue;
-        const created = cy.add({
-          group: "edges",
-          classes: "secondary-ref-edge highlight",
-          data: {
-            id: refId,
-            source: ref.source,
-            target: ref.target,
-            stepId: ref.stepId,
-            label: ref.label,
-            status: ref.status,
-          },
-        });
-        added = added.add(created).add(srcEl);
+        if (!srcEl.length) continue;
+        srcEl.addClass("secondary-ref");
+        added = added.add(srcEl);
       }
       return added;
     };
 
     if (selected.type === "step") {
-      const stepEdges = cy.edges().filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === selected.id);
+      const stepEdges = cy.edges().filter((edge) => edge.data("stepId") === selected.id);
       const stepNode = cy.getElementById(selected.id);
       if (!stepEdges.length && !stepNode.length) {
         lastPannedSelectionKeyRef.current = null;
@@ -4701,7 +4681,7 @@ export function GraphCanvas({
           .add(stepEdges.sources().predecessors())
           .add(stepNode.predecessors())
           .add(stepEdges.targets().successors())
-          .add(addSecondaryRefs(resolvedView.secondaryParentsByStep.get(selected.id)));
+          .add(addSecondaryNodes(resolvedView.secondaryParentsByStep.get(selected.id)));
       }
       cy.batch(() => {
         stepEdges.addClass("focus");
@@ -4714,7 +4694,7 @@ export function GraphCanvas({
         const node = liveCy.getElementById(stepId);
         if (node.length) return node;
         return liveCy.edges()
-          .filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === stepId)
+          .filter((edge) => edge.data("stepId") === stepId)
           .targets()
           .first();
       };
@@ -4738,7 +4718,7 @@ export function GraphCanvas({
         visible = focusNode
           .add(focusNode.predecessors())
           .add(focusNode.successors())
-          .add(addSecondaryRefs(resolvedView.secondaryParentsByTarget.get(focusId)));
+          .add(addSecondaryNodes(resolvedView.secondaryParentsByTarget.get(focusId)));
       } else {
         const connectedEdges = focusNode.connectedEdges();
         visible = focusNode.add(connectedEdges).add(connectedEdges.connectedNodes());
@@ -4779,7 +4759,7 @@ export function GraphCanvas({
     let matched = cy.collection();
     for (const match of searchMatches || []) {
       if (match.type === "step" && !match.isOpen) {
-        const edges = cy.edges().filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === match.id);
+        const edges = cy.edges().filter((edge) => edge.data("stepId") === match.id);
         matched = matched.add(edges);
         const tgt = cy.getElementById(match.targetNodeId);
         if (tgt.length) matched = matched.add(tgt);
@@ -4793,7 +4773,7 @@ export function GraphCanvas({
     let panEl = null;
     if (activeSearchMatch) {
       if (activeSearchMatch.type === "step" && !activeSearchMatch.isOpen) {
-        const edges = cy.edges().filter((edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === activeSearchMatch.id);
+        const edges = cy.edges().filter((edge) => edge.data("stepId") === activeSearchMatch.id);
         const tgt = cy.getElementById(activeSearchMatch.targetNodeId);
         currentEl = edges.add(tgt);
         panEl = tgt.length ? tgt : edges;
@@ -4825,7 +4805,7 @@ export function GraphCanvas({
               const tgt = liveCy.getElementById(matchSnapshot.targetNodeId);
               if (tgt.length) return tgt;
               return liveCy.edges().filter(
-                (edge) => !edge.hasClass("secondary-ref-edge") && edge.data("stepId") === matchSnapshot.id,
+                (edge) => edge.data("stepId") === matchSnapshot.id,
               );
             }
             return liveCy.getElementById(matchSnapshot.id);
@@ -5024,7 +5004,7 @@ function ExecutionTraceHistory({ projectId, traces, loadError = null, title, onV
   );
 }
 
-function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timeline, onRetryOverview, executionTraces, executionTraceError, onRefresh, onViewWorkerSession, runAction }) {
+function Inspector({ detail, graphView = null, campaign, selected, setSelected, tab, setTab, timeline, onRetryOverview, executionTraces, executionTraceError, onRefresh, onViewWorkerSession, runAction }) {
   const { t, formatDateTime } = useI18n();
   const facts = detail.facts;
   const steps = detail.steps;
@@ -5032,6 +5012,18 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
   const step = selected?.type === "step" ? steps.find((item) => item.id === selected.id) : null;
   const goal = selected?.type === "goal" ? (detail.goals || []).find((item) => item.id === selected.id) : null;
   const finding = selected?.type === "finding" ? (detail.findings || []).find((item) => item.id === selected.id) : null;
+  const factProducer = fact
+    ? steps.find((item) => item.to === fact.id) || (
+      fact.producer_step_id ? steps.find((item) => item.id === fact.producer_step_id) : null
+    )
+    : null;
+  const factInputIds = fact
+    ? [...new Set([
+      ...(fact.source_fact_ids || []),
+      ...(factProducer?.from || []),
+      ...((graphView?.secondaryParentsByTarget?.get(fact.id) || []).map((ref) => ref.source)),
+    ])]
+    : [];
   const factTraces = fact?.producer_execution_id
     ? executionTraces.filter((trace) => trace.execution_id === fact.producer_execution_id)
     : [];
@@ -5154,7 +5146,7 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                   {fact.test_result && <span>{t("inspector.testResult")}: {testResultLabel(t, fact.test_result)}</span>}
                   <div>
                     <span>{t("inspector.sourceEvidence")}:</span>
-                    <FactEvidenceLinks factIds={fact.source_fact_ids} onSelect={setSelected} emptyLabel={t("inspector.none")} />
+                    <FactEvidenceLinks factIds={factInputIds} onSelect={setSelected} emptyLabel={t("inspector.none")} />
                   </div>
                 </div>
                 {fact.producer_execution_id && (
@@ -5224,7 +5216,10 @@ function Inspector({ detail, campaign, selected, setSelected, tab, setTab, timel
                 <p>{step.description}</p>
                 <div className="detail-meta">
                   <span>{t("inspector.status")}: {stepStatusLabel(t, stepStatus)}</span>
-                  <span>{t("intent.inputFacts")}: {(step.from || []).join(", ")}</span>
+                  <div>
+                    <span>{t("intent.inputFacts")}:</span>
+                    <FactEvidenceLinks factIds={step.from || []} onSelect={setSelected} emptyLabel={t("inspector.none")} />
+                  </div>
                   <span>{t("inspector.outputFact")}: {step.to || (step.abandoned || stepStatus === "failed" ? t("inspector.none") : t("inspector.noOutputFact"))}</span>
                   <span>{t("inspector.creator")}: {step.creator}</span>
                   <span>{t("inspector.worker")}: {step.worker || stepStatusLabel(t, "unclaimed")}</span>

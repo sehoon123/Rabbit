@@ -336,3 +336,33 @@ test("completed projects ignore leftover open steps in Active and Signal lenses"
   assert.ok(!signal.visibleNodeIds.has("s006"));
   assert.ok(signal.visibleNodeIds.has("f003"));
 });
+
+test("extra facts with producer_step_id but no step.to attach to their producer step's source", () => {
+  const data = {
+    facts: [
+      { id: "origin", description: "Start", kind: "observation" },
+      { id: "f001", producer_step_id: "s001", description: "Extra mid-step observation", kind: "observation", test_result: "supported" },
+      { id: "f002", producer_step_id: "s001", description: "Main step outcome", kind: "observation", test_result: "supported" },
+    ],
+    goals: [],
+    steps: [
+      { id: "s001", description: "Collect evidence", from: ["origin"], to: "f002" },
+    ],
+    findings: [],
+  };
+  const signal = computeGraphView(data, createTranslator("en"), { mode: "signal" });
+  assert.equal(signal.primaryParentOf.get("f001"), "origin");
+  const signalExtra = signal.elements.find(
+    (el) => el.data?.source === "origin" && el.data?.target === "f001" && el.data?.stepId === "s001",
+  );
+  assert.ok(signalExtra);
+  assert.equal(signalExtra.classes, "clean-edge");
+  assert.equal(signalExtra.data.id, "step:s001:f001:origin");
+  assert.equal(signalExtra.data.status, "concluded");
+  assert.ok(signal.elements.some((el) => el.data?.id === "step:s001:origin" && el.data?.target === "f002"));
+
+  const classic = computeGraphView(data, createTranslator("en"), { mode: "classic" });
+  assert.ok(classic.elements.some(
+    (el) => el.data?.source === "origin" && el.data?.target === "f001" && el.data?.stepId === "s001",
+  ));
+});

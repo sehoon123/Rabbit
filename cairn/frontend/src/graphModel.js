@@ -228,12 +228,39 @@ function buildPrimarySpine(facts, steps) {
     }
   }
 
+  const stepEntryById = new Map(stepEntries.map((entry) => [entry.step.id, entry]));
+  const orphanFactLinks = new Map();
+  for (const fact of facts) {
+    if (!fact?.id || fact.id === "origin" || primaryParentOf.has(fact.id)) continue;
+    const producerStepId = fact.producer_step_id;
+    if (!producerStepId) continue;
+    const producerEntry = stepEntryById.get(producerStepId);
+    if (!producerEntry || producerEntry.target === fact.id) continue;
+    const candidates = [];
+    const targetParent = primaryParentOf.get(producerEntry.target);
+    if (targetParent && targetParent !== fact.id) candidates.push(targetParent);
+    for (const src of producerEntry.sources) {
+      if (src && src !== fact.id) candidates.push(src);
+    }
+    if (factIdSet.has("origin")) candidates.push("origin");
+    const parent = candidates.find((candidate) => !wouldCreateCycle(fact.id, candidate, primaryParentOf));
+    if (!parent) continue;
+    primaryParentOf.set(fact.id, parent);
+    orphanFactLinks.set(fact.id, {
+      source: parent,
+      stepId: producerEntry.step.id,
+      label: producerEntry.step.description,
+      status: producerEntry.meta.edgeStatus,
+    });
+  }
+
   return {
     factIdSet,
     stepEntries,
     primaryParentOf,
     secondaryParentsByTarget,
     secondaryParentsByStep,
+    orphanFactLinks,
   };
 }
 
@@ -443,6 +470,7 @@ export function computeGraphView(detail, t = defaultTranslate, options = {}) {
     primaryParentOf,
     secondaryParentsByTarget,
     secondaryParentsByStep,
+    orphanFactLinks,
   } = buildPrimarySpine(facts, steps);
 
   const hasOrigin = factIdSet.has("origin");
@@ -571,6 +599,18 @@ export function computeGraphView(detail, t = defaultTranslate, options = {}) {
           },
         });
       }
+    }
+    for (const [factId, link] of orphanFactLinks) {
+      edges.push({
+        data: {
+          id: `step:${link.stepId}:${factId}:${link.source}`,
+          source: link.source,
+          target: factId,
+          stepId: link.stepId,
+          label: link.label,
+          status: link.status,
+        },
+      });
     }
     const ids = new Set(nodes.map((node) => node.data.id));
     const validEdges = edges.filter((edge) => ids.has(edge.data.source) && ids.has(edge.data.target));
@@ -708,6 +748,22 @@ export function computeGraphView(detail, t = defaultTranslate, options = {}) {
       });
       visibleStepIds.add(step.id);
     }
+  }
+  for (const [factId, link] of orphanFactLinks) {
+    if (!visibleNodeIds.has(factId) || !visibleNodeIds.has(link.source)) continue;
+    edges.push({
+      classes: "clean-edge",
+      data: {
+        id: `step:${link.stepId}:${factId}:${link.source}`,
+        source: link.source,
+        target: factId,
+        stepId: link.stepId,
+        label: link.label,
+        status: link.status,
+        secondaryCount: 0,
+      },
+    });
+    visibleStepIds.add(link.stepId);
   }
 
   const ids = new Set(nodes.map((node) => node.data.id));
