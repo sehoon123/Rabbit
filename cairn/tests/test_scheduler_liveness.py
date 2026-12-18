@@ -1513,6 +1513,7 @@ def test_dispatch_passes_configured_prompt_group_to_decision_context(monkeypatch
     loop = _loop(_project(), task_type="decide")
     loop._dispatch()
     assert captured[-1]["prompt_group"] == "default"
+    assert isinstance(captured[-1]["compacted_fact_ids"], set)
 
     v2_project = _project()
     loop_v2 = _loop(v2_project, task_type="decide")

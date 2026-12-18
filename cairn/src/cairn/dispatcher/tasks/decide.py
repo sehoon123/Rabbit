@@ -5,7 +5,7 @@ import logging
 import re
 
 from cairn.dispatcher.contracts import parse_json_output, validate_decide_payload
-from cairn.dispatcher.prompting import format_fact_ids, format_open_steps, load_prompt, render_prompt
+from cairn.dispatcher.prompting import _full_fact_ref, format_fact_ids, format_open_steps, load_prompt, render_prompt
 from cairn.dispatcher.protocol.client import DecisionIdentity
 from cairn.dispatcher.runtime.session_export import (
     PENDING_STATE_ACTIVE,
@@ -277,6 +277,21 @@ def _dedupe_step_proposals(mutations: dict, project) -> dict:
     return filtered
 
 
+def _fact_file_commands(project, compacted_fact_ids: set[str] | None) -> dict[str, str]:
+    """Return exact raw Fact descriptions for v2 compacted previews as relative files."""
+    if not compacted_fact_ids:
+        return {}
+    facts_by_id = {fact.id: fact for fact in project.facts}
+    files: dict[str, str] = {}
+    for fact_id in sorted(compacted_fact_ids):
+        ref = _full_fact_ref(fact_id)
+        fact = facts_by_id.get(fact_id)
+        if ref is None or fact is None:
+            raise ValueError("invalid compacted fact reference")
+        files[ref] = fact.description
+    return files
+
+
 def _invoke(
     manager, project_id, container, worker, command, timeout, heartbeat_callback, cancellation=None,
     *, writer_state: dict | None = None,
@@ -285,8 +300,17 @@ def _invoke(
         container = manager.ensure_running(project_id)
     if writer_state is not None:
         writer_state["confirmed"] = True
+    inspect_container_id = getattr(manager, "inspect_container_id", None)
+    if callable(inspect_container_id):
+        # Pin the immutable container id so staging and exec cannot diverge if the
+        # container is replaced between ensure_running() and process start.
+        container = inspect_container_id(container)
     for file_path, file_content in (getattr(command, "files", None) or {}).items():
-        manager.write_text_file(container, file_path, file_content)
+        target_path = (
+            file_path if file_path.startswith("/")
+            else manager.workspace_file_path(container, file_path)
+        )
+        manager.write_text_file(container, target_path, file_content)
     watch_dir = getattr(command, "watch_dir", None)
     stdin_text = getattr(command, "stdin_text", None)
     env = {**dict(worker.env), **(getattr(command, "env", None) or {})}
@@ -328,6 +352,7 @@ def _invoke(
 def run_decide_task(
     config, client, manager, project, graph, worker, cancellation=None, *,
     identity: DecisionIdentity, commit_stats: dict | None = None,
+    compacted_fact_ids: set[str] | None = None,
 ) -> str:
     release_status = "failed"
     container_mode = config.runtime.execution == "container"
@@ -385,6 +410,9 @@ def run_decide_task(
                     project.project.id, identity.execution_id,
                 )
                 return "failed"
+        fact_files = _fact_file_commands(project, compacted_fact_ids)
+        if fact_files:
+            command.files = {**(getattr(command, "files", None) or {}), **fact_files}
         if ledger_enabled:
             container_name = manager.container_name(project.project.id)
             with manager.container_interlock(container_name):

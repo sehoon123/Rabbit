@@ -6,9 +6,11 @@ from cairn.dispatcher.prompting import (
     COMPACT_FACT_MAX_BYTES,
     COMPACT_FACT_PREVIEW_LABEL,
     _compact_fact_description,
+    _full_fact_ref,
+    _truncate_preserving_pointer_bytes,
     build_decision_context,
 )
-from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta
+from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
 
 
 def test_compact_fact_description_keeps_claim_conditions_label_and_pointer() -> None:
@@ -166,4 +168,125 @@ def test_compact_fact_description_does_not_split_quoted_evidence_sentences() -> 
     assert "Not shown: 100 open|filtered udp ports (no-response)'." in compact
     assert COMPACT_FACT_PREVIEW_LABEL in compact
     assert "[Full output: artifact/art_quoted1234567890]" in compact
+
+def test_compact_preview_appends_readable_full_fact_pointer() -> None:
+    desc = _long_fact("f001").description
+    assert "[Full output: artifact/art_" in desc
+    compact = _compact_fact_description(desc, full_fact_ref="fact/f001.txt")
+    assert len(compact.encode("utf-8")) <= COMPACT_FACT_MAX_BYTES
+    assert "[Full Fact: fact/f001.txt]" in compact
+    assert "[Full output: artifact/art_f001f001f001f001f001f001f001f001]" in compact
+    assert COMPACT_FACT_PREVIEW_LABEL in compact
+
+    truncated = _truncate_preserving_pointer_bytes(compact, 190)
+    assert "[Full Fact: fact/f001.txt]" in truncated
+    assert "[Full output: artifact/art_f001f001f001f001f001f001f001f001]" in truncated
+
+
+def test_v2_context_collects_selected_compacted_fact_ids_only() -> None:
+    facts = [
+        Fact(id="origin", description="10.0.0.1", kind="observation"),
+        _long_fact("f001", created="2026-01-01T00:01:00Z"),
+        _long_fact("f002", created="2026-01-01T00:02:00Z"),
+    ]
+    project = _project(facts)
+
+    default_ids: set[str] = set()
+    default_ctx = build_decision_context(project, byte_limit=4000, compacted_fact_ids=default_ids)
+    assert default_ids == set()
+    assert "[Full Fact:" not in default_ctx
+
+    v2_ids: set[str] = set()
+    v2_ctx = build_decision_context(
+        project, byte_limit=4000, prompt_group="v2", compacted_fact_ids=v2_ids,
+    )
+    flattened = " ".join(v2_ctx.split())
+    assert "[Full Fact: fact/f001.txt]" in flattened
+    assert "[Full Fact: fact/f002.txt]" in flattened
+    assert {"f001", "f002"} <= v2_ids
+    assert "origin" not in v2_ids
+
+
+def test_invalid_fact_id_is_not_compacted_or_collected() -> None:
+    assert _full_fact_ref("f001") == "fact/f001.txt"
+    assert _full_fact_ref("origin") == "fact/origin.txt"
+    assert _full_fact_ref("../f001") is None
+    assert _full_fact_ref("f/001") is None
+    assert _full_fact_ref("") is None
+
+    desc = _long_fact("f001").description
+    bad = Fact(id="bad/id", description=desc, kind="observation", created_at="2026-01-01T00:01:00Z")
+    project = _project([Fact(id="origin", description="10.0.0.1", kind="observation"), bad])
+    ids: set[str] = set()
+    ctx = build_decision_context(project, byte_limit=12000, prompt_group="v2", compacted_fact_ids=ids)
+    assert ids == set()
+    assert "bad/id" in ctx
+    assert "[Full Fact:" not in ctx
+    # An unaddressable Fact is left raw rather than advertised as consultable.
+    assert COMPACT_FACT_PREVIEW_LABEL not in ctx
+
+def test_compacted_preview_multibyte_boundary_preserves_full_fact_pointer() -> None:
+    desc = (
+        "핵심 결과: 대상 검증 완료. "
+        + ("가나다라마바사아자차 " * 120)
+        + "조건: 이 결과는 실패하지 않은 경우에만 유효합니다. "
+        + "\n[Full output: artifact/art_" + ("a" * 32) + "]"
+    )
+    compact = _compact_fact_description(desc, full_fact_ref="fact/f001.txt")
+    assert len(compact.encode("utf-8")) <= COMPACT_FACT_MAX_BYTES
+    assert compact.encode("utf-8").decode("utf-8") == compact
+    assert compact.startswith("핵심 결과: 대상 검증 완료.")
+    assert COMPACT_FACT_PREVIEW_LABEL in compact
+    assert "[Full Fact: fact/f001.txt]" in compact
+    assert "[Full output: artifact/art_" in compact
+
+
+def test_compact_fact_description_falls_back_when_pointer_block_does_not_fit() -> None:
+    desc = "Core claim. " + ("Filler sentence. " * 100)
+    compact = _compact_fact_description(desc, max_bytes=40, full_fact_ref="fact/f001.txt")
+    assert compact == desc
+    assert "[Full Fact:" not in compact
+
+    huge_pointer = (
+        "Core claim. " + ("Filler sentence. " * 100)
+        + "\n[Full output: artifact/art_" + ("a" * 900) + "]"
+    )
+    assert _compact_fact_description(huge_pointer, full_fact_ref="fact/f001.txt") == huge_pointer
+    assert "[Full Fact:" not in huge_pointer
+
+
+def test_overflow_branch_preserves_full_fact_pointer_and_collector() -> None:
+    project = _project([
+        Fact(id="origin", description="10.0.0.1", kind="observation"),
+        _long_fact("f001", created="2026-01-01T00:01:00Z"),
+    ])
+    project.steps.append(Step(
+        id="s001",
+        **{"from": ["f001"]},
+        description="Check the referenced long fact",
+        creator="decide-1",
+        created_at="2026-01-01T00:02:00Z",
+    ))
+    collected: set[str] = set()
+    ctx = build_decision_context(
+        project, byte_limit=1200, prompt_group="v2", compacted_fact_ids=collected,
+    )
+    flattened = " ".join(ctx.split())
+    assert len(ctx.encode("utf-8")) <= 1200
+    assert "[Full Fact: fact/f001.txt]" in flattened
+    assert collected == {"f001"}
+
+
+def test_compacted_fact_ids_match_final_context_when_budget_drops_facts() -> None:
+    facts = [Fact(id="origin", description="10.0.0.1", kind="observation")]
+    facts.extend(_long_fact(f"f{i:03d}", created=f"2026-01-01T00:{i:02d}:00Z") for i in range(1, 11))
+    project = _project(facts)
+    collected: set[str] = set()
+    ctx = build_decision_context(
+        project, byte_limit=2500, prompt_group="v2", compacted_fact_ids=collected,
+    )
+    flattened = " ".join(ctx.split())
+    rendered_ids = set(re.findall(r"\[Full Fact: fact/(f[0-9]+)\.txt\]", flattened))
+    assert rendered_ids == collected
+    assert 0 < len(collected) < 10
 

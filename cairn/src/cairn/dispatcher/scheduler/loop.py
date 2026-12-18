@@ -929,6 +929,7 @@ class DispatcherLoop:
                         8,
                     )
                     requested = min(reserved_snap.proposal_headroom, decide_max_steps)
+                    compacted_fact_ids: set[str] = set()
                     graph = build_decision_context(
                         project,
                         capabilities=capabilities,
@@ -937,6 +938,7 @@ class DispatcherLoop:
                         graph_age_seconds=now - signature_times.get(summary.id, now),
                         recovery_attempts=recovery_attempts,
                         prompt_group=getattr(getattr(self.config, "runtime", None), "prompt_group", "default"),
+                        compacted_fact_ids=compacted_fact_ids,
                     )
                     claim = self.client.claim_decide(
                         summary.id, worker.name, "initial" if not project.steps else "graph",
@@ -958,6 +960,7 @@ class DispatcherLoop:
                             future = self.executor.submit(
                                 run_decide_task, self.config, self.client, self.manager, project, graph,
                                 worker, cancellation, identity=identity, commit_stats=stats,
+                                compacted_fact_ids=compacted_fact_ids,
                             )
                         except Exception:
                             self._release_decide_claim(summary.id, worker.name, identity)

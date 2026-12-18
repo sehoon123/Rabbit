@@ -71,9 +71,17 @@ _CTF_RE = re.compile(
     r"(?:\bctf\b|capture\s+the\s+flag|\b(?:user|root|all|final)\s+flags?\b|플래그|깃발)",
     re.IGNORECASE,
 )
-_ARTIFACT_POINTER_RE = re.compile(r"(\n\[Full output: [^\]]+\])\s*$")
+_TRAILING_POINTER_RE = re.compile(r"((?:\n\[(?:Full Fact|Full output): [^\]]+\])+)\s*$")
+_FACT_FILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 COMPACT_FACT_MAX_BYTES = 800
-COMPACT_FACT_PREVIEW_LABEL = "[condensed preview; consult full Fact for details]"
+COMPACT_FACT_PREVIEW_LABEL = "[condensed preview; full Fact available on demand]"
+
+
+def _full_fact_ref(fact_id: str | None) -> str | None:
+    """Return the workspace-relative path used to stage a compacted Fact description."""
+    if not isinstance(fact_id, str) or not _FACT_FILE_ID_RE.fullmatch(fact_id):
+        return None
+    return f"fact/{fact_id}.txt"
 _COMPACT_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _COMPACT_MARKER_RE = re.compile(
     r"\b(?:not|no|none|never|only|unless|except|requires?|required|condition|if|when|"
@@ -452,7 +460,7 @@ def _truncate_preserving_pointer(description: str, limit: int) -> str:
     if len(description) <= limit:
         return description
     marker = "... [truncated]"
-    pointer_match = _ARTIFACT_POINTER_RE.search(description)
+    pointer_match = _TRAILING_POINTER_RE.search(description)
     if pointer_match:
         pointer = pointer_match.group(1)
         body = description[:pointer_match.start()]
@@ -473,7 +481,7 @@ def _truncate_preserving_pointer_bytes(description: str, max_bytes: int) -> str:
     if len(description.encode("utf-8")) <= max_bytes:
         return description
     marker = "... [truncated]"
-    pointer_match = _ARTIFACT_POINTER_RE.search(description)
+    pointer_match = _TRAILING_POINTER_RE.search(description)
     if pointer_match:
         pointer = pointer_match.group(1)
         body = description[:pointer_match.start()]
@@ -532,6 +540,8 @@ def _split_compact_sentences(text: str) -> list[str]:
 def _compact_fact_description(
     description: str,
     max_bytes: int = COMPACT_FACT_MAX_BYTES,
+    *,
+    full_fact_ref: str | None = None,
 ) -> str:
     """Keep an explicitly labeled deterministic preview of a verbose Fact description.
 
@@ -544,14 +554,19 @@ def _compact_fact_description(
     if len(description.encode("utf-8")) <= max_bytes:
         return description
 
-    pointer_match = _ARTIFACT_POINTER_RE.search(description)
+    pointer_match = _TRAILING_POINTER_RE.search(description)
     pointer = pointer_match.group(1).lstrip("\n") if pointer_match else ""
     body = description[:pointer_match.start()] if pointer_match else description
     segments = _split_compact_sentences(body)
     if not segments:
         return description
 
-    suffix = COMPACT_FACT_PREVIEW_LABEL + (f"\n{pointer}" if pointer else "")
+    suffix_lines = [COMPACT_FACT_PREVIEW_LABEL]
+    if full_fact_ref:
+        suffix_lines.append(f"[Full Fact: {full_fact_ref}]")
+    if pointer:
+        suffix_lines.append(pointer)
+    suffix = "\n".join(suffix_lines)
     suffix_bytes = len(("\n" + suffix).encode("utf-8"))
     budget = max_bytes - suffix_bytes
     if budget <= 0 or len(segments[0].encode("utf-8")) > budget:
@@ -863,6 +878,7 @@ def build_decision_context(
     graph_age_seconds: float | None = None,
     recovery_attempts: int = 3,
     prompt_group: str = "default",
+    compacted_fact_ids: set[str] | None = None,
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -870,6 +886,8 @@ def build_decision_context(
     capability ledger. The ledger gets first claim on the budget. Active
     goals, open steps, and facts referenced by those steps are retained.
     Remaining facts are packed by relevance, with newer facts winning score ties.
+    When `compacted_fact_ids` is provided, it receives the IDs of selected Facts
+    whose descriptions were rendered as condensed previews with a full-Fact file.
     """
     if byte_limit <= 0:
         raise ValueError("decision context byte limit must be positive")
@@ -1117,13 +1135,21 @@ def build_decision_context(
         reverse=True,
     )
     rendered_facts = {}
+    compacted_preview_ids: set[str] = set()
     for fact in normal_facts:
         fact_data = fact.model_dump(mode="json", exclude_none=True)
         fact_data.pop("producer_execution_id", None)
-        fact_data["description"] = (
-            _compact_fact_description(fact.description)
-            if compact_facts else fact.description
-        )
+        full_fact_ref = _full_fact_ref(fact.id) if compact_facts else None
+        if compact_facts and full_fact_ref is not None:
+            rendered_description = _compact_fact_description(
+                fact.description,
+                full_fact_ref=full_fact_ref,
+            )
+            if rendered_description != fact.description:
+                compacted_preview_ids.add(fact.id)
+        else:
+            rendered_description = fact.description
+        fact_data["description"] = rendered_description
         rendered_facts[fact.id] = yaml.safe_dump(
             [fact_data],
             allow_unicode=True,
@@ -1152,9 +1178,13 @@ def build_decision_context(
                     continue
                 fact_data = fact.model_dump(mode="json", exclude_none=True)
                 fact_data.pop("producer_execution_id", None)
+                full_fact_ref = _full_fact_ref(fact.id) if compact_facts else None
                 desc = (
-                    _compact_fact_description(fact.description)
-                    if compact_facts else fact.description
+                    _compact_fact_description(
+                        fact.description,
+                        full_fact_ref=full_fact_ref,
+                    )
+                    if compact_facts and full_fact_ref is not None else fact.description
                 )
                 fact_data["description"] = ""
                 overhead_bytes = len(
@@ -1208,6 +1238,12 @@ def build_decision_context(
             selected.append(fact)
             selected_kind_counts = candidate_kind_counts
             selected_facts_size += fact_sizes[fact.id]
+
+    if compacted_fact_ids is not None:
+        compacted_fact_ids.update(
+            fact.id for fact in selected
+            if fact.id in compacted_preview_ids and _full_fact_ref(fact.id) is not None
+        )
 
     rendered = (
         prefix
