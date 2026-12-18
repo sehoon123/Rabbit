@@ -613,8 +613,11 @@ def test_execute_task_pending_write_failure_prevents_writer_launch(tmp_path, mon
 
     monkeypatch.setattr(execute_module, "write_pending", fail_pending)
 
+    released_reasons: list[object] = []
+
     class Client:
         def release_step(self, *a, **kw):
+            released_reasons.append(a[-1])
             return SimpleNamespace(ok=True)
 
     outcome = execute_module.run_execute_task(
@@ -623,6 +626,78 @@ def test_execute_task_pending_write_failure_prevents_writer_launch(tmp_path, mon
     )
     assert outcome == "failed"
     assert manager.build_containers == []
+    assert not (root / "proj_t" / identity.execution_id).exists()
+    # Pre-launch container/ledger failure must release as cancelled (None), not process_error.
+    assert released_reasons == [None]
+
+
+def test_execute_task_ensure_running_failure_releases_without_failure_count(tmp_path, monkeypatch) -> None:
+    from cairn.dispatcher.protocol.client import ExecuteIdentity
+    from cairn.dispatcher.tasks import execute as execute_module
+
+    root = _archive_root(tmp_path, monkeypatch)
+    identity = ExecuteIdentity("exec-ensure-fail", 0, 1, "2099-01-01T00:00:00Z")
+    manager = _TaskManager(root, identity.execution_id, SimpleNamespace(
+        returncode=0, stdout="", stderr="", timed_out=False, cancelled=False,
+    ))
+    project = _task_project()
+
+    def fail_ensure(project_id):
+        raise RuntimeError("pending/dead-letter session export references stopped container")
+
+    monkeypatch.setattr(manager, "ensure_running", fail_ensure)
+    released_reasons: list[object] = []
+
+    class Client:
+        def release_step(self, *a, **kw):
+            released_reasons.append(a[-1])
+            return SimpleNamespace(ok=True)
+
+    outcome = execute_module.run_execute_task(
+        _task_config("container"), Client(), manager, project, "graph", project.steps[0],
+        _pi_worker(), identity=identity,
+    )
+    assert outcome == "failed"
+    assert manager.build_containers == []
+    assert released_reasons == [None]
+
+
+def test_execute_task_process_start_failure_still_releases_process_error(tmp_path, monkeypatch) -> None:
+    from cairn.dispatcher.protocol.client import ExecuteIdentity
+    from cairn.dispatcher.tasks import execute as execute_module
+
+    root = _archive_root(tmp_path, monkeypatch)
+    identity = ExecuteIdentity("exec-start-fail", 0, 1, "2099-01-01T00:00:00Z")
+    manager = _TaskManager(root, identity.execution_id, SimpleNamespace(
+        returncode=0, stdout="", stderr="", timed_out=False, cancelled=False,
+    ))
+    project = _task_project()
+
+    class StartFailProcess(_TaskProcess):
+        def start(self) -> None:
+            raise RuntimeError("exec start failed")
+
+    def fail_start(container, env, argv, **kwargs):
+        manager.build_containers.append(container)
+        return StartFailProcess(SimpleNamespace())
+
+    monkeypatch.setattr(manager, "build_exec_process", fail_start)
+    released_reasons: list[object] = []
+
+    class Client:
+        def release_step(self, *a, **kw):
+            released_reasons.append(a[-1])
+            return SimpleNamespace(ok=True)
+
+    outcome = execute_module.run_execute_task(
+        _task_config("container"), Client(), manager, project, "graph", project.steps[0],
+        _pi_worker(), identity=identity,
+    )
+    assert outcome == "failed"
+    assert released_reasons == ["process_error"]
+    # Writer launch was ambiguous/unconfirmed: pending record is retained active, not exported.
+    pending = session_export.read_pending("proj_t", identity.execution_id, root=root)
+    assert pending is not None and pending["state"] == "active"
     assert not (root / "proj_t" / identity.execution_id).exists()
 
 

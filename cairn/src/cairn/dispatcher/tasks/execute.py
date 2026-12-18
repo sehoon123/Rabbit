@@ -746,23 +746,29 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                     project.project.id, step.id, identity.execution_id,
                 )
                 return "failed"
-        if ledger_enabled:
-            container_name = manager.container_name(project.project.id)
-            with manager.container_interlock(container_name):
-                manager.ensure_running(project.project.id)
-                container_id = manager.inspect_container_id(container_name)
-                write_pending(
-                    project.project.id,
-                    identity.execution_id,
-                    container_name,
-                    container_id,
-                    state=PENDING_STATE_ACTIVE,
-                )
-                pending_written = True
-            container = container_id
-            writer_state["confirmed"] = True
-        else:
-            container = manager.ensure_running(project.project.id)
+        try:
+            if ledger_enabled:
+                container_name = manager.container_name(project.project.id)
+                with manager.container_interlock(container_name):
+                    manager.ensure_running(project.project.id)
+                    container_id = manager.inspect_container_id(container_name)
+                    write_pending(
+                        project.project.id,
+                        identity.execution_id,
+                        container_name,
+                        container_id,
+                        state=PENDING_STATE_ACTIVE,
+                    )
+                    pending_written = True
+                container = container_id
+                writer_state["confirmed"] = True
+            else:
+                container = manager.ensure_running(project.project.id)
+        except Exception:
+            # No Pi writer was launched; do not consume the step's execute retry budget
+            # for a container-startup/infrastructure failure (release as cancelled).
+            failure_reason = None
+            raise
         for file_path, file_content in (getattr(command, "files", None) or {}).items():
             manager.write_text_file(container, file_path, file_content)
 
