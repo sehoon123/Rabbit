@@ -936,6 +936,7 @@ class DispatcherLoop:
                         proposal_headroom=reserved_snap.proposal_headroom,
                         graph_age_seconds=now - signature_times.get(summary.id, now),
                         recovery_attempts=recovery_attempts,
+                        prompt_group=getattr(getattr(self.config, "runtime", None), "prompt_group", "default"),
                     )
                     claim = self.client.claim_decide(
                         summary.id, worker.name, "initial" if not project.steps else "graph",

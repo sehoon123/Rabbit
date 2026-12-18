@@ -1499,3 +1499,29 @@ def test_empty_queue_evidence_review_floor_boundary(monkeypatch) -> None:
     now[0] = 130.0  # exactly 30s: eligible
     loop._dispatch()
     assert loop.client.decide_claims == 1
+
+
+def test_dispatch_passes_configured_prompt_group_to_decision_context(monkeypatch) -> None:
+    captured: list[dict] = []
+
+    def capture(*args, **kwargs):
+        captured.append(kwargs)
+        return "graph"
+
+    monkeypatch.setattr(loop_module, "build_decision_context", capture)
+
+    loop = _loop(_project(), task_type="decide")
+    loop._dispatch()
+    assert captured[-1]["prompt_group"] == "default"
+
+    v2_project = _project()
+    loop_v2 = _loop(v2_project, task_type="decide")
+    loop_v2.config.runtime.prompt_group = "v2"
+    loop_v2._dispatch()
+    assert captured[-1]["prompt_group"] == "v2"
+
+    none_project = _project()
+    loop_none = _loop(none_project, task_type="decide")
+    loop_none.config.runtime.prompt_group = None
+    loop_none._dispatch()
+    assert captured[-1]["prompt_group"] is None

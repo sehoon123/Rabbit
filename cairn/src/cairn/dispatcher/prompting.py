@@ -72,6 +72,16 @@ _CTF_RE = re.compile(
     re.IGNORECASE,
 )
 _ARTIFACT_POINTER_RE = re.compile(r"(\n\[Full output: [^\]]+\])\s*$")
+COMPACT_FACT_MAX_BYTES = 800
+COMPACT_FACT_PREVIEW_LABEL = "[condensed preview; consult full Fact for details]"
+_COMPACT_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_COMPACT_MARKER_RE = re.compile(
+    r"\b(?:not|no|none|never|only|unless|except|requires?|required|condition|if|when|"
+    r"except|until|where|provided|failed|blocked|denied|cannot|can't|without|caveat|"
+    r"however|but|before|after|within|between|limit(?:ed)?|must|supported|"
+    r"not_observed|confirmed|verified|disproved|refuted|result|outcome|observed|found)\b",
+    re.IGNORECASE,
+)
 
 
 def detect_goal_mode(goal_description: str, explicit_mode: str | None = None) -> str:
@@ -476,6 +486,110 @@ def _truncate_preserving_pointer_bytes(description: str, max_bytes: int) -> str:
     return _truncate_utf8(description, max_bytes, marker)
 
 
+def _has_unbalanced_quotes(text: str) -> bool:
+    single_open = False
+    double_open = False
+    quote_predecessors = set(" \t\r\n([{:,-=>")
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and not double_open:
+            if single_open:
+                following = text[i + 1] if i + 1 < len(text) else ""
+                if not (text[i - 1].isalnum() and following.isalnum()):
+                    single_open = False
+            else:
+                previous = text[i - 1] if i else ""
+                if not previous or previous in quote_predecessors:
+                    single_open = True
+        elif ch == "\"" and not single_open:
+            if double_open:
+                double_open = False
+            else:
+                previous = text[i - 1] if i else ""
+                if not previous or previous in quote_predecessors:
+                    double_open = True
+        i += 1
+    return single_open or double_open
+
+
+def _split_compact_sentences(text: str) -> list[str]:
+    """Split prose at sentence boundaries, re-joining splits inside quoted evidence."""
+    raw = [segment.strip() for segment in _COMPACT_SENTENCE_BOUNDARY_RE.split(text) if segment.strip()]
+    segments: list[str] = []
+    pending = ""
+    for segment in raw:
+        pending = f"{pending} {segment}".strip() if pending else segment
+        if not _has_unbalanced_quotes(pending):
+            segments.append(pending)
+            pending = ""
+    return segments
+
+
+def _compact_fact_description(
+    description: str,
+    max_bytes: int = COMPACT_FACT_MAX_BYTES,
+) -> str:
+    """Keep an explicitly labeled deterministic preview of a verbose Fact description.
+
+    When the core cannot fit safely (for example a single sentence or pointer
+    exceeds the cap), return the original description unchanged so callers fall
+    back to the existing rendering/budget path. Raw Facts are never modified.
+    """
+    if not isinstance(description, str) or not description:
+        return description or ""
+    if len(description.encode("utf-8")) <= max_bytes:
+        return description
+
+    pointer_match = _ARTIFACT_POINTER_RE.search(description)
+    pointer = pointer_match.group(1).lstrip("\n") if pointer_match else ""
+    body = description[:pointer_match.start()] if pointer_match else description
+    segments = _split_compact_sentences(body)
+    if not segments:
+        return description
+
+    suffix = COMPACT_FACT_PREVIEW_LABEL + (f"\n{pointer}" if pointer else "")
+    suffix_bytes = len(("\n" + suffix).encode("utf-8"))
+    budget = max_bytes - suffix_bytes
+    if budget <= 0 or len(segments[0].encode("utf-8")) > budget:
+        return description
+
+    chosen: set[int] = {0}
+    seen_segments = {segments[0]}
+    marker_indices: list[int] = []
+    for idx in range(1, len(segments)):
+        segment = segments[idx]
+        if segment in seen_segments:
+            continue
+        if _COMPACT_MARKER_RE.search(segment):
+            marker_indices.append(idx)
+            seen_segments.add(segment)
+    def fits(indices: set[int]) -> bool:
+        return len(" ".join(segments[i] for i in sorted(indices)).encode("utf-8")) <= budget
+
+    for idx in marker_indices:
+        candidate = chosen | {idx}
+        if fits(candidate):
+            chosen = candidate
+    # Fill remaining preview budget with later sentences in original order.
+    for idx in range(1, len(segments)):
+        if idx in chosen or segments[idx] in seen_segments:
+            continue
+        candidate = chosen | {idx}
+        if fits(candidate):
+            chosen = candidate
+            seen_segments.add(segments[idx])
+
+    core = " ".join(segments[i] for i in sorted(chosen)).strip()
+    result = (core + "\n" + suffix) if core else suffix
+    if len(result.encode("utf-8")) > max_bytes:
+        return description
+    return result
+
+
 def is_evidence_bearing(fact) -> bool:
     """Return whether a fact carries structured evidence warranting the extended description cap."""
     if fact.test_result == "supported":
@@ -748,6 +862,7 @@ def build_decision_context(
     proposal_headroom: int | None = None,
     graph_age_seconds: float | None = None,
     recovery_attempts: int = 3,
+    prompt_group: str = "default",
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -759,6 +874,7 @@ def build_decision_context(
     if byte_limit <= 0:
         raise ValueError("decision context byte limit must be positive")
 
+    compact_facts = resolve_prompt_group(prompt_group) == "v2"
     ledger, byte_limit = _ledger_and_body_budget(capabilities, byte_limit)
     if byte_limit <= 0:
         return ledger
@@ -1004,7 +1120,10 @@ def build_decision_context(
     for fact in normal_facts:
         fact_data = fact.model_dump(mode="json", exclude_none=True)
         fact_data.pop("producer_execution_id", None)
-        fact_data["description"] = fact.description
+        fact_data["description"] = (
+            _compact_fact_description(fact.description)
+            if compact_facts else fact.description
+        )
         rendered_facts[fact.id] = yaml.safe_dump(
             [fact_data],
             allow_unicode=True,
@@ -1033,7 +1152,10 @@ def build_decision_context(
                     continue
                 fact_data = fact.model_dump(mode="json", exclude_none=True)
                 fact_data.pop("producer_execution_id", None)
-                desc = fact.description
+                desc = (
+                    _compact_fact_description(fact.description)
+                    if compact_facts else fact.description
+                )
                 fact_data["description"] = ""
                 overhead_bytes = len(
                     yaml.safe_dump([fact_data], allow_unicode=True, sort_keys=False).encode("utf-8")
