@@ -25,10 +25,34 @@ RUN cd /opt && \
 # The dispatcher always launches Pi through `/bin/sh -lc`, so a login shell
 # must resolve both `pi` and the security tools.
 RUN printf '%s\n' \
-    'export PATH=/opt/rabbit/bin:/opt/node22/bin:/root/.local/bin:/root/.cargo/bin:/opt/tools/bin:/opt/tools/sbin:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH' \
+    'export PATH=/opt/rabbit/bin:/opt/node22/bin:/root/.local/bin:/root/.cargo/bin:/opt/tools/bin:/opt/tools/sbin:/root/.asdf/shims:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH' \
     > /etc/profile.d/00-rabbit-worker.sh
 
-ENV PATH=/opt/rabbit/bin:/opt/node22/bin:/root/.local/bin:/root/.cargo/bin:/opt/tools/bin:/opt/tools/sbin:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH
+ENV PATH=/opt/rabbit/bin:/opt/node22/bin:/root/.local/bin:/root/.cargo/bin:/opt/tools/bin:/opt/tools/sbin:/root/.asdf/shims:/opt/tools/john/run:/opt/tools/fzf/bin:/root/.dotnet/tools:$PATH
+
+# Refresh dependency-free tools/data and isolated-tool venv dependencies.
+# Do not run a global apt/pip upgrade here: Exegol tools are a mix of system
+# packages and per-tool venvs, and a blanket upgrade can break their pinned
+# dependencies. Only clean repos (no local Exegol patches) whose cross-tool
+# dependencies are safe are updated; dirty repos and compiled source tools are
+# intentionally left untouched.
+RUN set -eux; \
+    git -C /opt/tools/exploitdb fetch --depth 1 origin main; \
+    git -C /opt/tools/exploitdb reset --hard FETCH_HEAD; \
+    for repo in sqlmap testssl.sh The-Hacker-Recipes \
+        CeWL GitTools WhatWeb FinalRecon OneForAll PassTheCert \
+        blackbird gpp-decrypt photon pyFindUncommonShares pyLAPS \
+        recon-ng targetedKerberoast wifite2 EyeWitness ntlm_theft \
+        sccmhunter metagoofil SCCMSecrets BloodHound-CE.py Certipy xsser; do \
+        git -C "/opt/tools/$repo" fetch --depth 1 origin HEAD; \
+        git -C "/opt/tools/$repo" reset --hard FETCH_HEAD; \
+    done; \
+    /opt/tools/Certipy/venv/bin/pip install --no-cache-dir --no-deps --force-reinstall /opt/tools/Certipy; \
+    /opt/tools/BloodHound-CE.py/venv/bin/pip install --no-cache-dir ldap3-ad-auth; \
+    /opt/tools/BloodHound-CE.py/venv/bin/pip install --no-cache-dir --no-deps --force-reinstall /opt/tools/BloodHound-CE.py; \
+    /opt/tools/metagoofil/venv/bin/pip install --no-cache-dir requests==2.34.2; \
+    /opt/tools/SCCMSecrets/venv/bin/pip install --no-cache-dir requests_kerberos; \
+    /root/.asdf/shims/nuclei -update-templates -silent
 
 # Tool index appended to every Pi system prompt. Pi 0.84.4 supports
 # `--append-system-prompt <file>`, and the wrapper below applies it to every
