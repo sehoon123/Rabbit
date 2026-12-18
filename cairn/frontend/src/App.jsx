@@ -3113,19 +3113,33 @@ function ProjectWorkspace({
   return (
     <>
       <section className="workspace-header">
-        <button className="icon-button" type="button" aria-label={t("workspace.backToProjects")} onClick={() => go("#/projects")}>
-          <ArrowLeft size={20} />
-        </button>
-        <div className="workspace-title">
-          <span>{project.id}</span>
-          <button type="button" onClick={updateTitle}>
-            {project.title}
+        <div className="workspace-identity">
+          <button className="icon-button" type="button" aria-label={t("workspace.backToProjects")} onClick={() => go("#/projects")}>
+            <ArrowLeft size={20} />
           </button>
-          <Badge tone={status.tone}>{status.label}</Badge>
+          <div className="workspace-title">
+            <span className="workspace-project-id">{project.id}</span>
+            <button
+              className="workspace-project-title"
+              type="button"
+              onClick={updateTitle}
+              title={project.title}
+            >
+              {project.title}
+            </button>
+            <Badge tone={status.tone}>{status.label}</Badge>
+          </div>
+        </div>
+        <div className="workspace-actions">
+          <div className="status-pill">
+            <span>{t("workspace.factCount", { count: facts.length })}</span>
+            <span>{t("workspace.stepCount", { count: steps.length })}</span>
+          </div>
           {project.decide?.worker && (
             <button
               className="decide-progress-badge"
               type="button"
+              title={t("workspace.decideInProgressHint")}
               onClick={() => {
                 const activeDecide = executionTraces.find(
                   (item) => item.execution_kind === "decide" && (item.status === "claimed" || item.status === "running"),
@@ -3140,16 +3154,10 @@ function ProjectWorkspace({
                 });
               }}
             >
-              <span aria-hidden="true">🧠</span>
+              <Brain size={14} aria-hidden="true" />
               {t("workspace.decideInProgress")}
             </button>
           )}
-        </div>
-        <div className="workspace-actions">
-          <div className="status-pill">
-            <span>{t("workspace.factCount", { count: facts.length })}</span>
-            <span>{t("workspace.stepCount", { count: steps.length })}</span>
-          </div>
           <button className="ghost-button compact" type="button" onClick={() => exportProject("yaml")}>
             <Download size={16} />
             YAML
@@ -3230,17 +3238,19 @@ function ProjectWorkspace({
         <div className="graph-panel">
           <div className="graph-controls">
           <div className="graph-toolbar">
-            <button className="ghost-button compact" type="button" aria-label={t("workspace.fitGraph")} title={t("workspace.fitGraph")} onClick={() => window.dispatchEvent(new Event("rabbit:fit-graph"))}>
-              <Maximize2 size={16} />
-            </button>
-            <select aria-label={t("workspace.graphLayout")} value={layout} onChange={(event) => setLayout(event.target.value)}>
-              <option value="dagre_tb">Dagre ↓</option>
-              <option value="dagre_lr">Dagre →</option>
-              <option value="klay_tb">Klay ↓</option>
-              <option value="klay_lr">Klay →</option>
-              <option value="elk_tb">ELK ↓</option>
-              <option value="elk_lr">ELK →</option>
-            </select>
+            <div className="graph-toolbar-group">
+              <button className="ghost-button compact" type="button" aria-label={t("workspace.fitGraph")} title={t("workspace.fitGraph")} onClick={() => window.dispatchEvent(new Event("rabbit:fit-graph"))}>
+                <Maximize2 size={16} />
+              </button>
+              <select aria-label={t("workspace.graphLayout")} value={layout} onChange={(event) => setLayout(event.target.value)}>
+                <option value="dagre_tb">Dagre ↓</option>
+                <option value="dagre_lr">Dagre →</option>
+                <option value="klay_tb">Klay ↓</option>
+                <option value="klay_lr">Klay →</option>
+                <option value="elk_tb">ELK ↓</option>
+                <option value="elk_lr">ELK →</option>
+              </select>
+            </div>
             <div className="graph-lens-group" role="group" aria-label={t("graph.viewMode")}>
               <button
                 type="button"
