@@ -103,7 +103,7 @@ def test_ledger_is_the_fixed_first_block_in_decide_and_execute_contexts():
     assert "Sensitive value remains" not in ledger
 
 
-def test_ledger_is_not_counted_against_decision_or_execute_byte_limits():
+def test_ledger_is_counted_against_decision_and_execute_byte_limits():
     project = _project(
         [
             _fact("origin", "https://synthetic.invalid"),
@@ -111,10 +111,11 @@ def test_ledger_is_not_counted_against_decision_or_execute_byte_limits():
         ]
     )
     capabilities = [_capability()]
-    ledger = capability_ledger_block(capabilities) + "\n"
+    ledger = capability_ledger_block(capabilities)
+    ledger_with_separator = len((ledger + "\n").encode("utf-8"))
 
     full_decision = build_decision_context(project, capabilities=capabilities)
-    decision_budget = len(full_decision.encode("utf-8")) - len(ledger.encode("utf-8"))
+    decision_budget = len(full_decision.encode("utf-8")) - ledger_with_separator
     bounded_decision = build_decision_context(
         project, byte_limit=decision_budget, capabilities=capabilities,
     )
@@ -127,11 +128,47 @@ def test_ledger_is_not_counted_against_decision_or_execute_byte_limits():
         capabilities=capabilities,
     )
 
-    assert bounded_decision == full_decision
-    assert len(bounded_decision.encode("utf-8")) > decision_budget
-    assert bounded_execute.startswith("# Acquired Capabilities")
+    assert bounded_decision.startswith(ledger)
+    assert len(bounded_decision.encode("utf-8")) <= decision_budget
+    assert bounded_decision != full_decision
+    assert bounded_execute.startswith(ledger)
     assert "source: f001" in bounded_execute
-    assert len(bounded_execute.encode("utf-8")) <= 32 * 1024 + len(ledger.encode("utf-8"))
+    assert len(bounded_execute.encode("utf-8")) <= graph_budget
+
+
+def test_ledger_and_body_stay_within_tiny_and_multibyte_budgets():
+    project = _project(
+        [
+            _fact("origin", "https://synthetic.invalid"),
+            _fact("f001", "가나다라마바사 " * 120),
+        ]
+    )
+    capabilities = [
+        _capability(scope="数据库" * 30),
+    ]
+    ledger = capability_ledger_block(capabilities)
+    ledger_bytes = len(ledger.encode("utf-8"))
+    budgets = [1, 16, 64, ledger_bytes - 1, ledger_bytes, ledger_bytes + 1]
+
+    for budget in budgets:
+        if budget <= 0:
+            continue
+        decision = build_decision_context(
+            project, byte_limit=budget, capabilities=capabilities,
+        )
+        execute = build_execute_context(
+            project,
+            SimpleNamespace(id="s001", description="Inspect the target"),
+            byte_limit=budget,
+            capabilities=capabilities,
+        )
+        for output in (decision, execute):
+            encoded = output.encode("utf-8")
+            assert len(encoded) <= budget
+            assert encoded.decode("utf-8") == output
+            assert not output.endswith("\n\n")
+            if budget in (ledger_bytes, ledger_bytes + 1):
+                assert output == ledger
 
 
 def test_goal_modes_connect_structured_capabilities_to_access_and_flag_chains():

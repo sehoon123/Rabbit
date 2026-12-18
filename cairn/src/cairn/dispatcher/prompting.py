@@ -404,6 +404,22 @@ def capability_ledger_block(
     return "\n".join(lines)
 
 
+def _ledger_and_body_budget(capabilities, byte_limit: int) -> tuple[str, int]:
+    """Render the prioritized ledger and return the remaining body byte budget."""
+    ledger = capability_ledger_block(
+        capabilities,
+        byte_limit=min(CAPABILITY_LEDGER_BYTE_LIMIT, byte_limit),
+    )
+    if not ledger:
+        return "", byte_limit
+    ledger_bytes = len(ledger.encode("utf-8"))
+    if ledger_bytes >= byte_limit:
+        if ledger_bytes > byte_limit:
+            ledger = _truncate_utf8(ledger, byte_limit)
+        return ledger, 0
+    return ledger, byte_limit - ledger_bytes - 1
+
+
 EXECUTE_CONTEXT_BYTE_LIMIT = 128 * 1024
 MAX_NORMAL_DESCRIPTION = 1500
 MAX_EVIDENCE_DESCRIPTION = 4500
@@ -474,14 +490,17 @@ def build_execute_context(
 ) -> str:
     """Build a minimal, bounded context for a single Execute step.
 
-    The capability ledger is always included and is not counted against
-    the byte limit. Execute receives its goal, direct prerequisite facts,
-    facts from the same bounded checks, and a small recency window.
+    `byte_limit` bounds the entire returned UTF-8 output, including the
+    capability ledger. The ledger gets first claim on the budget. Execute
+    receives its goal, direct prerequisite facts, facts from the same bounded
+    checks, and a small recency window.
     """
     if byte_limit <= 0:
         raise ValueError("execute context byte limit must be positive")
 
-    ledger = capability_ledger_block(capabilities)
+    ledger, byte_limit = _ledger_and_body_budget(capabilities, byte_limit)
+    if byte_limit <= 0:
+        return ledger
     hints = operator_context(project)
     active_goal_description = "\n".join(
         goal.description
@@ -713,7 +732,11 @@ def build_execute_context(
         append_within_budget(f"({len(project.facts)} facts total, showing {shown})")
 
     context = hints + "\n".join(lines)
-    return (ledger + "\n" + context) if ledger else context
+    if len(context.encode("utf-8")) > byte_limit:
+        context = _truncate_utf8(context, byte_limit)
+    if ledger and context:
+        return ledger + "\n" + context
+    return ledger or context
 
 
 def build_decision_context(
@@ -728,13 +751,17 @@ def build_decision_context(
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
-    Active goals, open steps, and facts referenced by those steps are retained.
+    `byte_limit` bounds the entire returned UTF-8 output, including the
+    capability ledger. The ledger gets first claim on the budget. Active
+    goals, open steps, and facts referenced by those steps are retained.
     Remaining facts are packed by relevance, with newer facts winning score ties.
     """
     if byte_limit <= 0:
         raise ValueError("decision context byte limit must be positive")
 
-    ledger = capability_ledger_block(capabilities)
+    ledger, byte_limit = _ledger_and_body_budget(capabilities, byte_limit)
+    if byte_limit <= 0:
+        return ledger
     active_goals = [goal for goal in project.goals if goal.status == "active"]
     active_goal_ids = {goal.id for goal in active_goals}
     open_steps = [
@@ -1065,7 +1092,11 @@ def build_decision_context(
         + "".join(rendered_facts[fact.id] for fact in selected)
         + summary(len(selected), selected_kind_counts)
     )
-    return ledger + ("\n" if ledger else "") + rendered
+    if len(rendered.encode("utf-8")) > byte_limit:
+        rendered = _truncate_utf8(rendered, byte_limit)
+    if ledger and rendered:
+        return ledger + "\n" + rendered
+    return ledger or rendered
 
 
 def _decision_section(title: str, value: Any) -> str:
