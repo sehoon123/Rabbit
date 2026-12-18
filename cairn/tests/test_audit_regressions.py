@@ -382,6 +382,12 @@ def test_registration_flag_and_session_cookie(tmp_path: Path, monkeypatch: pytes
 def test_worker_session_clears_pending_call_on_empty_tool_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from cairn.server import db
+
+    db_path = tmp_path / "worker-empty.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(db_path)
+    monkeypatch.setattr(db, "_db_path", db_path)
     monkeypatch.setattr(web_api, "PI_SESSION_ROOT", tmp_path)
     session_file = tmp_path / "worker-empty" / "sessions" / "s1.jsonl"
     session_file.parent.mkdir(parents=True)

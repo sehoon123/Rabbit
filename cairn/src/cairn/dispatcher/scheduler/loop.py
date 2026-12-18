@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -20,7 +21,12 @@ from cairn.server.models import is_informational_finding_kind
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
 from cairn.dispatcher.runtime.local_backend import LocalBackend
-from cairn.dispatcher.runtime.session_export import retry_pending_exports
+from cairn.dispatcher.runtime.session_export import (
+    LiveSnapshotState,
+    retry_pending_exports,
+    snapshot_active_exports,
+    sweep_live_snapshots,
+)
 from cairn.dispatcher.scheduler.worker_select import choose_worker
 from cairn.dispatcher.tasks.decide import run_decide_task
 from cairn.dispatcher.tasks.execute import run_execute_task
@@ -37,6 +43,38 @@ DECIDE_COOLDOWN_BASE_SECS = 60.0
 DECIDE_COOLDOWN_MAX_SECS = 900.0
 DECIDE_COOLDOWN_MAX_STREAK = 4
 EVIDENCE_REVIEW_FLOOR_SECS = 30.0
+LIVE_SNAPSHOT_POLL_SECONDS = 2.0
+LIVE_SNAPSHOT_SWEEP_MAX_ENTRIES = 8
+LIVE_SNAPSHOT_SWEEP_MAX_SECONDS = 1.0
+LIVE_SNAPSHOT_SHUTDOWN_GRACE_SECONDS = 5.0
+_LIVE_SNAPSHOT_GUARD = threading.Lock()
+_LIVE_SNAPSHOT_THREAD: threading.Thread | None = None
+
+
+def _live_snapshot_worker(loop: "DispatcherLoop", stop_event: threading.Event) -> None:
+    state = LiveSnapshotState()
+    try:
+        while not stop_event.is_set():
+            manager = loop.manager
+            try:
+                snapshot_active_exports(manager, state=state, cancel_event=stop_event)
+            except Exception:
+                LOG.warning("live snapshot pass failed", exc_info=True)
+            try:
+                sweep_live_snapshots(
+                    manager, state=state,
+                    max_entries=LIVE_SNAPSHOT_SWEEP_MAX_ENTRIES,
+                    max_seconds=LIVE_SNAPSHOT_SWEEP_MAX_SECONDS,
+                    cancel_event=stop_event,
+                )
+            except Exception:
+                LOG.warning("live snapshot sweep failed", exc_info=True)
+            stop_event.wait(LIVE_SNAPSHOT_POLL_SECONDS)
+    finally:
+        global _LIVE_SNAPSHOT_THREAD
+        with _LIVE_SNAPSHOT_GUARD:
+            if _LIVE_SNAPSHOT_THREAD is threading.current_thread():
+                _LIVE_SNAPSHOT_THREAD = None
 
 
 def _decide_low_water(project_limit: int) -> int:
@@ -122,19 +160,61 @@ class DispatcherLoop:
         self._retry_cap_warned_steps: set[tuple[str, str]] = set()
         self._cleaned_inactive_projects: dict[str, str] = {}
         self._pending_deleted_cleanups: set[str] = set()
+        self._live_snapshot_stop: threading.Event | None = None
+        self._live_snapshot_thread: threading.Thread | None = None
+
+    def _start_live_snapshot_worker(self) -> None:
+        runtime = getattr(self.config, "runtime", None)
+        if getattr(runtime, "execution", None) != "container":
+            return
+        manager = self.manager
+        if not getattr(manager, "supports_session_ledger", False):
+            return
+        if not (
+            callable(getattr(manager, "container_name", None))
+            and callable(getattr(manager, "container_interlock", None))
+            and callable(getattr(manager, "get_container_by_id", None))
+        ):
+            return
+        global _LIVE_SNAPSHOT_THREAD
+        with _LIVE_SNAPSHOT_GUARD:
+            if _LIVE_SNAPSHOT_THREAD is not None and _LIVE_SNAPSHOT_THREAD.is_alive():
+                LOG.warning("live snapshot worker already active; not starting another")
+                return
+            stop_event = threading.Event()
+            thread = threading.Thread(
+                target=_live_snapshot_worker,
+                args=(self, stop_event),
+                name="cairn-live-snapshot",
+                daemon=True,
+            )
+            self._live_snapshot_stop = stop_event
+            self._live_snapshot_thread = thread
+            _LIVE_SNAPSHOT_THREAD = thread
+            thread.start()
 
     def close(self) -> None:
+        stop_event = getattr(self, "_live_snapshot_stop", None)
+        thread = getattr(self, "_live_snapshot_thread", None)
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=LIVE_SNAPSHOT_SHUTDOWN_GRACE_SECONDS)
         for task in list(self.futures.values()):
             try:
                 task.cancellation.cancel("dispatcher shutdown")
             except Exception:
                 pass
         self.executor.shutdown(wait=True)
-        self.manager.close()
+        if thread is not None and thread.is_alive():
+            LOG.warning("live snapshot worker still active at shutdown; leaving manager open")
+        else:
+            self.manager.close()
         self.client.close()
 
     def run(self, once: bool = False) -> None:
         try:
+            self._start_live_snapshot_worker()
             while True:
                 self._reap()
                 self._sweep_expired_leases()

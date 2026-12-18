@@ -85,7 +85,7 @@ class ContainerManager:
 
     def __init__(self, config: ContainerConfig):
         self._config = config
-        self._client = docker.from_env()
+        self._client = docker.from_env(timeout=60)
         self._ensure_running_locks: dict[str, threading.RLock] = {}
         self._ensure_running_locks_guard = threading.Lock()
         self._container_owners: dict[str, tuple[int, int]] = {}

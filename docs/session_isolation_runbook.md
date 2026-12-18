@@ -80,3 +80,68 @@ with `docker cp` before removing the container.
 
 Execution IDs are freshly minted per claim and never reused; an empty `.complete` export from a
 pre-writer failure therefore cannot suppress a later real export for the same execution ID.
+
+## Live session viewer (container mode)
+
+Workers remain mount-free; live viewer data is a dispatcher-maintained disposable snapshot under
+the existing archive volume:
+
+- `/cairn/sessions/.live/<project_id>/<execution_id>/` — snapshots of active writers while they run.
+- `.live-staging-*` and `.live-old-*` — hidden sibling directories directly under the archive root
+  used for atomic staging/detachment; they are never valid project/execution segments
+  (`is_safe_session_segment` rejects leading dots) and are never served.
+
+Behavior:
+- One daemon snapshot worker runs in the dispatcher container process (not the scheduler thread).
+  It reads active pending-ledger records, resolves the container strictly by recorded immutable
+  container id, extracts the container-local session directory with the existing strict tar
+  validation/caps, and publishes atomically: first publish via no-replace rename; refresh only via
+  Linux `renameat2(RENAME_EXCHANGE)`. If exchange is unavailable, refresh is skipped and the old
+  valid snapshot remains (no two-rename fallback).
+- Snapshot thread/work is bounded per pass (default 2 records/pass, poll ~2s, per-execution minimum
+  refresh 5s, failures backoff 10→60s, missing source retries each poll). Snapshot worker starts
+  only when container mode + `supports_session_ledger` + manager supports container-name/interlock
+  resolution. A process-wide guard prevents a second snapshot worker across dispatcher loop
+  instances.
+- Interlock key is always derived as `manager.container_name(project_id)` before any ledger read;
+  ledger records are re-read/validated under that lock (publication requires matching active record
+  and container id; sweep requires canonical `.complete` independently and fails closed on malformed
+  or mismatched records). Recursive deletion never runs in task/completion/publication paths; the
+  background sweeper detaches under lock and removes detached directories outside the lock with a
+  cooperative per-pass entry/time budget. `.live` targets are detached/swept only when canonical
+  `.complete` is valid; pending absence alone never authorizes deletion. Dead-letter/retryable live
+  snapshots are preserved while canonical complete is absent for operator recovery (manual cleanup
+  of old dead-letter live snapshots is an operator action).
+- Server viewer precedence (all viewer routes + raw download): canonical safety check fail-closed
+  (`unsafe` -> no file, no live/legacy); usable regular canonical JSONL wins (markerless legacy
+  canonical JSONL remains authoritative for pre-isolation archives); valid canonical `.complete`
+  without usable JSONL is authoritative no-file (suppresses live/legacy); only otherwise falls back
+  to fixed `.live/<project>/<execution>`; legacy `worker/sessions` is used only when no DB execution
+  row resolves (DB lookup errors fail closed, not legacy). Resolved executions never fall through to
+  legacy. File opens use `O_NOFOLLOW` + fstat regular-file verification; if `O_NOFOLLOW` is missing
+  or rejected at runtime, viewer fails closed (Linux server deployment required). Resolution retries
+  at most twice on confirmed miss/ENOENT races; canonical precedence is evaluated at observation
+  time (an already-open live stream/FD may finish coherent old-generation data).
+- Raw JSONL download during execution is a finite point-in-time snapshot from the opened fd, not an
+  indefinitely growing tail. Structured UI polling refreshes via the snapshot worker.
+- If an execution becomes terminal while an export is still pending, the viewer shows retained live
+  events with `is_active=false` and stops polling; after a later canonical export completes, a manual
+  refresh/reopen of the viewer is required to fetch canonical. Do not fake `is_active=true`.
+- Free-space admission for live snapshots is best-effort (`2 * MAX_EXPORT_BYTES` reserve); probe
+  failure/ENOSPC/timeouts skip the snapshot and keep the previous snapshot/canonical archive. Live
+  snapshots are disposable and never block canonical export.
+
+Operational limits / tuning:
+- A single blocked Docker `get_archive`/socket read or slow-trickle stream can stall the snapshot
+  worker and sweeper for an indeterminate duration; the 60s HTTP client timeout is an inactivity
+  timeout and the byte caps bound bytes, not elapsed wall-clock time. Task/admission/scheduler paths
+  do not wait synchronously for snapshot pulls or recursive deletion, but shared Docker daemon,
+  archive filesystem, and `container_interlock` contention can still delay other work.
+- On dispatcher shutdown, the worker is signaled and joined for 5s grace; if it is still blocked,
+  the dispatcher skips `manager.close()` (never closes the Docker client under an active request)
+  and the daemon exits with the process. Do not start a second worker while an old one is alive.
+- `CAIRN_PI_SESSION_ROOT` must match between dispatcher and server (compose already sets both);
+  `.live` lives on the existing read-only server mount without adding any mount to worker containers.
+- If canonical export later succeeds, the server reads canonical by precedence; sweep removes
+  leftover live snapshots when canonical `.complete` is valid. Stale `.live-old-*` directories are
+  cleaned by the sweeper; stale `.live-staging-*` older than 1 hour are age-cleaned.

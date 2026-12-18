@@ -9,6 +9,16 @@ from cairn.server.routers import web_api
 FIXTURE = Path(__file__).parent / "fixtures" / "worker_session.jsonl"
 
 
+@pytest.fixture(autouse=True)
+def _configured_empty_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cairn.server import db
+
+    db_path = tmp_path / "autouse-empty.db"
+    monkeypatch.setattr(db, "_db_path", None)
+    db.migrate(db_path)
+    monkeypatch.setattr(db, "_db_path", db_path)
+
+
 def _write_jsonl(path: Path, records: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8")

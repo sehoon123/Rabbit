@@ -49,6 +49,19 @@ STATUS_INVALID = "invalid"
 STATUS_TARGET_CONFLICT = "target_conflict"
 STATUS_FAILED = "failed"
 
+LIVE_DIRNAME = ".live"
+LIVE_STAGING_PREFIX = ".live-staging-"
+LIVE_OLD_PREFIX = ".live-old-"
+LIVE_SNAPSHOT_DEADLINE_SECONDS = 20.0
+LIVE_SNAPSHOT_FREE_RESERVE_BYTES = 2 * MAX_EXPORT_BYTES
+LIVE_STAGING_STALE_SECONDS = 3600
+LIVE_SNAPSHOT_MIN_REFRESH_SECONDS = 5.0
+LIVE_SNAPSHOT_SOURCE_RETRY_SECONDS = 2.0
+LIVE_SNAPSHOT_FAILURE_BACKOFF_SECONDS = 10.0
+LIVE_SNAPSHOT_MAX_BACKOFF_SECONDS = 60.0
+_LIVE_STAGING_RE = re.compile(r"^\.live-staging-[0-9a-f]{32}$")
+_LIVE_OLD_RE = re.compile(r"^\.live-old-[0-9a-f]{32}$")
+
 
 def is_safe_session_segment(value: object) -> bool:
     return (
@@ -355,21 +368,46 @@ class _SourceMissing(Exception):
     pass
 
 
+class _SnapshotCancelled(Exception):
+    pass
+
+
+class _SnapshotDeadlineExceeded(Exception):
+    pass
+
+
 class _CappedReader:
-    def __init__(self, chunks: Any, max_bytes: int):
+    def __init__(
+        self,
+        chunks: Any,
+        max_bytes: int,
+        *,
+        deadline: float | None = None,
+        cancel_event: Any | None = None,
+    ):
         self._iterator = iter(chunks)
         self._buffer = bytearray()
         self._exhausted = False
         self._max_bytes = max_bytes
+        self._deadline = deadline
+        self._cancel_event = cancel_event
         self.total_bytes = 0
+
+    def _check_abort(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise _SnapshotCancelled()
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            raise _SnapshotDeadlineExceeded()
 
     def _fill(self, desired: int) -> None:
         while not self._exhausted and (desired < 0 or len(self._buffer) < desired):
+            self._check_abort()
             try:
                 chunk = next(self._iterator)
             except StopIteration:
                 self._exhausted = True
                 break
+            self._check_abort()
             if not isinstance(chunk, (bytes, bytearray, memoryview)):
                 chunk = bytes(chunk)
             self.total_bytes += len(chunk)
@@ -413,109 +451,154 @@ def _validate_tar_member_name(name: str, execution_id: str) -> tuple[str, ...] |
     return rest or None
 
 
+def _close_archive_stream(chunks: Any, response: Any | None = None) -> None:
+    """Best-effort close of Docker archive iterator and underlying response."""
+    if chunks is None and response is None:
+        return
+    if response is None and chunks is not None:
+        try:
+            response = getattr(chunks, "response", None)
+            if response is None:
+                frame = getattr(chunks, "gi_frame", None)
+                if frame is not None:
+                    response = frame.f_locals.get("response")
+        except Exception:
+            response = None
+    close = getattr(chunks, "close", None) if chunks is not None else None
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+    if response is not None:
+        rclose = getattr(response, "close", None)
+        if callable(rclose):
+            try:
+                rclose()
+            except Exception:
+                pass
+
+
 def _extract_archive_to_staging(
     container: Any,
     source_path: str,
     staging: Path,
     execution_id: str,
+    *,
+    deadline: float | None = None,
+    cancel_event: Any | None = None,
 ) -> None:
+    chunks = None
+    archive_response = None
     try:
-        chunks, _stat = container.get_archive(source_path)
-    except NotFound as exc:
-        raise _SourceMissing() from exc
-    except APIError as exc:
-        status_code = getattr(getattr(exc, "response", None), "status_code", None)
-        if status_code == 404:
-            raise _SourceMissing() from exc
-        raise
-    except DockerException as exc:
-        raise RuntimeError(f"docker archive read failed: {exc}") from exc
-
-    reader = _CappedReader(chunks, MAX_EXPORT_BYTES)
-    staging_resolved = staging.resolve()
-    seen: set[tuple[str, ...]] = set()
-    dirs: set[tuple[str, ...]] = set()
-    files: set[tuple[str, ...]] = set()
-    dir_mtimes: list[tuple[Path, float]] = []
-    member_count = 0
-    try:
-        archive = tarfile.open(fileobj=reader, mode="r|*")
-    except (tarfile.TarError, ValueError) as exc:
-        raise ValueError("invalid session tar archive") from exc
-    with archive:
-        for member in archive:
-            member_count += 1
-            if member_count > MAX_EXPORT_MEMBERS:
-                raise ValueError("session archive exceeds member count cap")
-            relative_parts = _validate_tar_member_name(member.name, execution_id)
-            if relative_parts is None:
-                if not member.isdir():
-                    raise ValueError("tar root component must be a directory")
-                continue
-            if member.size > MAX_EXPORT_MEMBER_BYTES:
-                raise ValueError("tar member exceeds size cap")
-            if not (member.isdir() or member.isfile()):
-                raise ValueError("unsupported tar member type")
-            if relative_parts in seen:
-                raise ValueError("duplicate tar member path")
-            if member.isfile():
-                if any(relative_parts[:idx] in files for idx in range(1, len(relative_parts))):
-                    raise ValueError("tar path conflicts with a file")
-            elif member.isdir() and relative_parts in files:
-                raise ValueError("tar directory conflicts with a file")
-            seen.add(relative_parts)
-
-            destination = staging.joinpath(*relative_parts)
-            try:
-                if not destination.resolve(strict=False).is_relative_to(staging_resolved):
-                    raise ValueError("tar destination escapes staging")
-                if member.isdir():
-                    destination.mkdir(mode=0o755, parents=True, exist_ok=True)
-                    os.chmod(destination, 0o755)
-                    dir_mtimes.append((destination, member.mtime))
-                    dirs.add(relative_parts)
-                    continue
-                destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                files.add(relative_parts)
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    raise ValueError("tar member could not be read")
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                fd = os.open(destination, flags, 0o644)
-                written = 0
-                try:
-                    with os.fdopen(fd, "wb") as out:
-                        while True:
-                            chunk = extracted.read(_COPY_CHUNK)
-                            if not chunk:
-                                break
-                            written += len(chunk)
-                            if written > MAX_EXPORT_MEMBER_BYTES:
-                                raise ValueError("tar member stream exceeds size cap")
-                            out.write(chunk)
-                finally:
-                    if os.name == "posix":
-                        try:
-                            os.chmod(destination, 0o644)
-                        except OSError:
-                            pass
-                if written != member.size:
-                    raise ValueError("tar member size mismatch")
-                try:
-                    os.utime(destination, (member.mtime, member.mtime))
-                except OSError:
-                    pass
-            except (OSError, ValueError):
-                raise
-            except Exception as exc:
-                raise ValueError(f"tar extraction failed: {type(exc).__name__}") from exc
-    for directory, mtime in sorted(dir_mtimes, key=lambda item: len(item[0].parts), reverse=True):
         try:
-            os.utime(directory, (mtime, mtime))
-        except OSError:
-            pass
+            chunks, _stat = container.get_archive(source_path)
+            archive_response = getattr(chunks, "response", None)
+            if archive_response is None:
+                frame = getattr(chunks, "gi_frame", None)
+                if frame is not None:
+                    archive_response = frame.f_locals.get("response")
+        except NotFound as exc:
+            raise _SourceMissing() from exc
+        except APIError as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code == 404:
+                raise _SourceMissing() from exc
+            raise
+        except DockerException as exc:
+            raise RuntimeError(f"docker archive read failed: {exc}") from exc
+
+        reader = _CappedReader(
+            chunks, MAX_EXPORT_BYTES, deadline=deadline, cancel_event=cancel_event,
+        )
+        staging_resolved = staging.resolve()
+        seen: set[tuple[str, ...]] = set()
+        dirs: set[tuple[str, ...]] = set()
+        files: set[tuple[str, ...]] = set()
+        dir_mtimes: list[tuple[Path, float]] = []
+        member_count = 0
+        try:
+            archive = tarfile.open(fileobj=reader, mode="r|*")
+        except (tarfile.TarError, ValueError) as exc:
+            raise ValueError("invalid session tar archive") from exc
+        with archive:
+            for member in archive:
+                reader._check_abort()
+                member_count += 1
+                if member_count > MAX_EXPORT_MEMBERS:
+                    raise ValueError("session archive exceeds member count cap")
+                relative_parts = _validate_tar_member_name(member.name, execution_id)
+                if relative_parts is None:
+                    if not member.isdir():
+                        raise ValueError("tar root component must be a directory")
+                    continue
+                if member.size > MAX_EXPORT_MEMBER_BYTES:
+                    raise ValueError("tar member exceeds size cap")
+                if not (member.isdir() or member.isfile()):
+                    raise ValueError("unsupported tar member type")
+                if relative_parts in seen:
+                    raise ValueError("duplicate tar member path")
+                if member.isfile():
+                    if any(relative_parts[:idx] in files for idx in range(1, len(relative_parts))):
+                        raise ValueError("tar path conflicts with a file")
+                elif member.isdir() and relative_parts in files:
+                    raise ValueError("tar directory conflicts with a file")
+                seen.add(relative_parts)
+
+                destination = staging.joinpath(*relative_parts)
+                try:
+                    if not destination.resolve(strict=False).is_relative_to(staging_resolved):
+                        raise ValueError("tar destination escapes staging")
+                    if member.isdir():
+                        destination.mkdir(mode=0o755, parents=True, exist_ok=True)
+                        os.chmod(destination, 0o755)
+                        dir_mtimes.append((destination, member.mtime))
+                        dirs.add(relative_parts)
+                        continue
+                    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    files.add(relative_parts)
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise ValueError("tar member could not be read")
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = os.open(destination, flags, 0o644)
+                    written = 0
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            while True:
+                                reader._check_abort()
+                                chunk = extracted.read(_COPY_CHUNK)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > MAX_EXPORT_MEMBER_BYTES:
+                                    raise ValueError("tar member stream exceeds size cap")
+                                out.write(chunk)
+                    finally:
+                        if os.name == "posix":
+                            try:
+                                os.chmod(destination, 0o644)
+                            except OSError:
+                                pass
+                    if written != member.size:
+                        raise ValueError("tar member size mismatch")
+                    try:
+                        os.utime(destination, (member.mtime, member.mtime))
+                    except OSError:
+                        pass
+                except (OSError, ValueError, _SnapshotCancelled, _SnapshotDeadlineExceeded):
+                    raise
+                except Exception as exc:
+                    raise ValueError(f"tar extraction failed: {type(exc).__name__}") from exc
+        for directory, mtime in sorted(dir_mtimes, key=lambda item: len(item[0].parts), reverse=True):
+            try:
+                os.utime(directory, (mtime, mtime))
+            except OSError:
+                pass
+    finally:
+        _close_archive_stream(chunks, archive_response)
 
 
 def _write_complete_marker(staging: Path) -> None:
@@ -564,6 +647,647 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
     if result != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), str(dst))
+
+
+def _rename_exchange(src: Path, dst: Path) -> None:
+    """Atomically exchange two directory entries (Linux renameat2 RENAME_EXCHANGE)."""
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.ENOSYS, "renameat2(RENAME_EXCHANGE) unavailable")
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 unavailable")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    at_fdcwd = -100
+    rename_exchange = 2
+    result = renameat2(
+        at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), rename_exchange,
+    )
+    if result != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dst))
+
+
+def canonical_complete_state(
+    project_id: str, execution_id: str, *, root: Path | None = None,
+) -> str:
+    """Classify canonical archive state as complete|incomplete|absent|unsafe."""
+    if not is_safe_session_segment(project_id) or not is_safe_session_segment(execution_id):
+        return "unsafe"
+    archive = root or archive_root()
+    try:
+        root_stat = _lstat(archive)
+    except OSError:
+        return "unsafe"
+    if root_stat is None:
+        return "absent"
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        return "unsafe"
+    current = archive
+    for part in (project_id, execution_id):
+        current = current / part
+        try:
+            entry_stat = _lstat(current)
+        except OSError:
+            return "unsafe"
+        if entry_stat is None:
+            return "absent"
+        if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(entry_stat.st_mode):
+            return "unsafe"
+    marker = current / ".complete"
+    try:
+        marker_stat = _lstat(marker)
+    except OSError:
+        return "unsafe"
+    if marker_stat is None:
+        return "incomplete"
+    if stat.S_ISLNK(marker_stat.st_mode) or not stat.S_ISREG(marker_stat.st_mode):
+        return "unsafe"
+    return "complete"
+
+
+def _ensure_archive_root(archive: Path, *, create: bool) -> bool:
+    try:
+        root_stat = _lstat(archive)
+    except OSError:
+        return False
+    if root_stat is None:
+        if not create:
+            return False
+        try:
+            archive.mkdir(parents=True, exist_ok=True)
+            root_stat = os.lstat(archive)
+        except OSError:
+            return False
+    return stat.S_ISDIR(root_stat.st_mode) and not stat.S_ISLNK(root_stat.st_mode)
+
+
+def _ensure_live_project_dir(archive: Path, project_id: str, *, create: bool) -> Path | None:
+    if not is_safe_session_segment(project_id) or not _ensure_archive_root(archive, create=create):
+        return None
+    current = archive
+    for part in (LIVE_DIRNAME, project_id):
+        current = current / part
+        existing = _lstat(current)
+        if existing is None:
+            if not create:
+                return None
+            os.mkdir(current, 0o755)
+            try:
+                os.chmod(current, 0o755)
+            except OSError:
+                pass
+            continue
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
+            raise ValueError(f"live path component is not a real directory: {current}")
+    return current
+
+
+def _retire_dir_to_old(archive: Path, path: Path) -> Path | None:
+    try:
+        existing = _lstat(path)
+        if existing is None:
+            return None
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
+            raise ValueError(f"disposable path is not a real directory: {path}")
+        old_path = archive / f"{LIVE_OLD_PREFIX}{uuid.uuid4().hex}"
+        os.rename(path, old_path)
+        return old_path
+    except Exception as exc:
+        LOG.warning("live_snapshot retire failed path=%s reason=%s", path, type(exc).__name__)
+        return None
+
+
+def _derive_container_name(manager: Any, project_id: str) -> str | None:
+    factory = getattr(manager, "container_name", None)
+    if not callable(factory):
+        return None
+    try:
+        name = factory(project_id)
+    except Exception:
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+def _detach_live_if_canonical_complete(
+    project_id: str,
+    execution_id: str,
+    *,
+    manager: Any,
+    container_name: str,
+    root: Path | None = None,
+) -> Path | None:
+    """Detach live target to .live-old-* only when canonical .complete exists.
+
+    Caller must hold the exact project container interlock. Never deletes recursively.
+    """
+    archive = root or archive_root()
+    if not is_safe_session_segment(project_id) or not is_safe_session_segment(execution_id):
+        return None
+    derived = _derive_container_name(manager, project_id)
+    if derived is None or derived != container_name:
+        LOG.warning(
+            "live_snapshot detach refused project=%s execution=%s reason=interlock_key_mismatch",
+            project_id, execution_id,
+        )
+        return None
+    try:
+        if canonical_complete_state(project_id, execution_id, root=archive) != "complete":
+            return None
+        project_dir = _ensure_live_project_dir(archive, project_id, create=False)
+        if project_dir is None:
+            return None
+        target = project_dir / execution_id
+        existing = _lstat(target)
+        if existing is None:
+            return None
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
+            LOG.warning(
+                "live_snapshot detach refused project=%s execution=%s reason=target_not_real_dir",
+                project_id, execution_id,
+            )
+            return None
+        old_path = archive / f"{LIVE_OLD_PREFIX}{uuid.uuid4().hex}"
+        os.rename(target, old_path)
+        return old_path
+    except Exception as exc:
+        LOG.warning(
+            "live_snapshot detach failed project=%s execution=%s reason=%s",
+            project_id, execution_id, type(exc).__name__,
+        )
+        return None
+
+
+def _create_live_staging_dir(archive: Path) -> Path:
+    for _ in range(4):
+        staging = archive / f"{LIVE_STAGING_PREFIX}{uuid.uuid4().hex}"
+        try:
+            os.mkdir(staging, 0o700)
+            return staging
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "could not allocate live staging directory")
+
+
+class LiveSnapshotState:
+    def __init__(self) -> None:
+        self.next_attempt: dict[tuple[str, str], float] = {}
+        self.failures: dict[tuple[str, str], int] = {}
+        self.sweep_cursor: str | None = None
+        self.sweep_disposable_iter: Any | None = None
+        self.sweep_live_iter: Any | None = None
+        self.sweep_prefer_live: bool = True
+
+
+def _snapshot_execution(
+    manager: Any,
+    record: dict[str, Any],
+    *,
+    archive: Path,
+    cancel_event: Any | None = None,
+) -> str:
+    project_id = record.get("project_id")
+    execution_id = record.get("execution_id")
+    container_name = record.get("container_name")
+    container_id = record.get("container_id")
+    if not (
+        isinstance(project_id, str)
+        and isinstance(execution_id, str)
+        and isinstance(container_name, str)
+        and isinstance(container_id, str)
+        and is_safe_session_segment(project_id)
+        and is_safe_session_segment(execution_id)
+    ):
+        return "skipped"
+    derived = _derive_container_name(manager, project_id)
+    if derived is None or container_name != derived:
+        LOG.warning(
+            "live_snapshot skipped project=%s execution=%s reason=interlock_key_mismatch",
+            project_id, execution_id,
+        )
+        return "skipped"
+    get_container = getattr(manager, "get_container_by_id", None)
+    if not callable(get_container):
+        return "skipped"
+    deadline = time.monotonic() + LIVE_SNAPSHOT_DEADLINE_SECONDS
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled"
+    try:
+        state = canonical_complete_state(project_id, execution_id, root=archive)
+    except Exception:
+        return "failed"
+    if state in {"complete", "unsafe"}:
+        return "skipped"
+    if not _ensure_archive_root(archive, create=True):
+        return "failed"
+    try:
+        free_bytes = shutil.disk_usage(archive).free
+    except OSError:
+        LOG.warning("live_snapshot skipped project=%s reason=free_space_probe_failed", project_id)
+        return "failed"
+    if free_bytes < LIVE_SNAPSHOT_FREE_RESERVE_BYTES:
+        LOG.warning(
+            "live_snapshot skipped project=%s reason=free_space_low free=%d reserve=%d",
+            project_id, free_bytes, LIVE_SNAPSHOT_FREE_RESERVE_BYTES,
+        )
+        return "failed"
+    try:
+        container = get_container(container_id)
+    except Exception:
+        return "failed"
+    if container is None:
+        return "skipped"
+    if str(getattr(container, "id", "") or "") != container_id:
+        return "skipped"
+    try:
+        source_path = canonical_container_session_dir(project_id, execution_id)
+    except ValueError:
+        return "skipped"
+    try:
+        staging: Path | None = _create_live_staging_dir(archive)
+    except OSError:
+        return "failed"
+    try:
+        try:
+            _extract_archive_to_staging(
+                container, source_path, staging, execution_id,
+                deadline=deadline, cancel_event=cancel_event,
+            )
+        except _SourceMissing:
+            try:
+                os.rmdir(staging)
+                staging = None
+            except OSError:
+                pass
+            return "not_started"
+        except _SnapshotCancelled:
+            return "cancelled"
+        except _SnapshotDeadlineExceeded:
+            LOG.warning(
+                "live_snapshot timeout project=%s execution=%s", project_id, execution_id,
+            )
+            return "failed"
+        except Exception as exc:
+            LOG.warning(
+                "live_snapshot extract failed project=%s execution=%s reason=%s",
+                project_id, execution_id, type(exc).__name__,
+            )
+            return "failed"
+        try:
+            os.chmod(staging, 0o755)
+        except OSError:
+            pass
+        try:
+            with _interlock_for(manager, derived):
+                if cancel_event is not None and cancel_event.is_set():
+                    return "cancelled"
+                if time.monotonic() > deadline:
+                    return "failed"
+                try:
+                    pending = read_pending(project_id, execution_id, root=archive)
+                except Exception:
+                    return "failed"
+                if (
+                    pending is None
+                    or pending.get("project_id") != project_id
+                    or pending.get("execution_id") != execution_id
+                    or pending.get("state") != PENDING_STATE_ACTIVE
+                    or pending.get("container_id") != container_id
+                    or pending.get("container_name") != derived
+                ):
+                    return "skipped"
+                canonical_state = canonical_complete_state(project_id, execution_id, root=archive)
+                if canonical_state not in {"incomplete", "absent"}:
+                    return "skipped"
+                try:
+                    project_dir = _ensure_live_project_dir(archive, project_id, create=True)
+                except ValueError:
+                    return "skipped"
+                if project_dir is None:
+                    return "failed"
+                target = project_dir / execution_id
+                target_stat = _lstat(target)
+                published = False
+                if target_stat is None:
+                    try:
+                        _rename_noreplace(staging, target)
+                    except OSError:
+                        return "skipped"
+                    staging = None
+                    published = True
+                else:
+                    if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISDIR(target_stat.st_mode):
+                        return "skipped"
+                    try:
+                        _rename_exchange(staging, target)
+                    except OSError as exc:
+                        if exc.errno in {
+                            errno.ENOSYS, errno.EINVAL, getattr(errno, "EOPNOTSUPP", 95),
+                            getattr(errno, "ENOTSUP", 95),
+                        }:
+                            LOG.warning(
+                                "live_snapshot refresh skipped project=%s execution=%s reason=exchange_unsupported",
+                                project_id, execution_id,
+                            )
+                            return "failed"
+                        raise
+                    old_path = staging
+                    staging = None
+                    _retire_dir_to_old(archive, old_path)
+                    published = True
+                if canonical_complete_state(project_id, execution_id, root=archive) == "complete":
+                    _detach_live_if_canonical_complete(
+                        project_id, execution_id, manager=manager,
+                        container_name=derived, root=archive,
+                    )
+                return "ok" if published else "skipped"
+        except _SnapshotCancelled:
+            return "cancelled"
+        except _SnapshotDeadlineExceeded:
+            return "failed"
+        except Exception as exc:
+            LOG.warning(
+                "live_snapshot publish failed project=%s execution=%s reason=%s",
+                project_id, execution_id, type(exc).__name__,
+            )
+            return "failed"
+    finally:
+        if staging is not None:
+            _retire_dir_to_old(archive, staging)
+
+
+def snapshot_active_exports(
+    manager: Any,
+    *,
+    root: Path | None = None,
+    state: LiveSnapshotState | None = None,
+    max_records: int = 2,
+    min_interval: float = LIVE_SNAPSHOT_MIN_REFRESH_SECONDS,
+    cancel_event: Any | None = None,
+    now_fn: Any | None = None,
+) -> int:
+    if not (
+        callable(getattr(manager, "get_container_by_id", None))
+        and callable(getattr(manager, "container_name", None))
+        and callable(getattr(manager, "container_interlock", None))
+    ):
+        return 0
+    archive = root or archive_root()
+    state = state or LiveSnapshotState()
+    clock = now_fn or time.monotonic
+    now = clock()
+    try:
+        records = list_records("pending", root=archive)
+    except Exception as exc:
+        LOG.warning("live_snapshot list failed reason=%s", type(exc).__name__)
+        return 0
+    active: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        project_id = record.get("project_id")
+        execution_id = record.get("execution_id")
+        if not (
+            isinstance(project_id, str)
+            and isinstance(execution_id, str)
+            and is_safe_session_segment(project_id)
+            and is_safe_session_segment(execution_id)
+        ):
+            continue
+        if record.get("state") == PENDING_STATE_ACTIVE:
+            active.setdefault((project_id, execution_id), record)
+    active_keys = set(active)
+    for key in list(state.next_attempt):
+        if key not in active_keys:
+            state.next_attempt.pop(key, None)
+            state.failures.pop(key, None)
+    eligible: list[tuple[float, tuple[str, str]]] = []
+    for key in active_keys:
+        due = state.next_attempt.get(key, 0.0)
+        if now >= due:
+            eligible.append((due, key))
+    eligible.sort(key=lambda item: (item[0], item[1]))
+    attempted = 0
+    for _due, key in eligible[:max_records]:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        attempted += 1
+        status = _snapshot_execution(
+            manager, active[key], archive=archive, cancel_event=cancel_event,
+        )
+        after = clock()
+        if status == "ok":
+            state.failures.pop(key, None)
+            state.next_attempt[key] = after + min_interval
+        elif status == "not_started":
+            state.failures.pop(key, None)
+            state.next_attempt[key] = after + LIVE_SNAPSHOT_SOURCE_RETRY_SECONDS
+        elif status in {"cancelled", "skipped"}:
+            state.next_attempt[key] = after + min_interval
+        else:
+            count = min(state.failures.get(key, 0) + 1, 1000)
+            state.failures[key] = count
+            exponent = min(count - 1, 6)
+            backoff = min(
+                LIVE_SNAPSHOT_MAX_BACKOFF_SECONDS,
+                LIVE_SNAPSHOT_FAILURE_BACKOFF_SECONDS * (2 ** exponent),
+            )
+            state.next_attempt[key] = after + backoff
+    return attempted
+
+
+def _iter_disposable_sweep_items(archive: Path):
+    try:
+        with os.scandir(archive) as entries:
+            scanned = 0
+            for entry in entries:
+                name = entry.name
+                scanned += 1
+                if _LIVE_OLD_RE.fullmatch(name) or _LIVE_STAGING_RE.fullmatch(name):
+                    yield "disposable", Path(entry.path), name
+                elif scanned % 32 == 0:
+                    yield "skip", None, ""
+    except OSError:
+        return
+
+
+def _iter_live_sweep_items(live_root: Path):
+    try:
+        with os.scandir(live_root) as project_entries:
+            for project_entry in project_entries:
+                project_id = project_entry.name
+                if not is_safe_session_segment(project_id):
+                    yield "skip", None, ""
+                    continue
+                try:
+                    pst = os.lstat(project_entry.path)
+                except OSError:
+                    yield "skip", None, ""
+                    continue
+                if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                    yield "skip", None, ""
+                    continue
+                yield "skip", None, ""
+                try:
+                    with os.scandir(project_entry.path) as execution_entries:
+                        for execution_entry in execution_entries:
+                            execution_id = execution_entry.name
+                            if not is_safe_session_segment(execution_id):
+                                yield "skip", None, ""
+                                continue
+                            try:
+                                est = os.lstat(execution_entry.path)
+                            except OSError:
+                                yield "skip", None, ""
+                                continue
+                            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+                                yield "skip", None, ""
+                                continue
+                            yield "live", (project_id, execution_id), ""
+                except OSError:
+                    yield "skip", None, ""
+                    continue
+    except OSError:
+        return
+
+
+def sweep_live_snapshots(
+    manager: Any,
+    *,
+    root: Path | None = None,
+    state: LiveSnapshotState | None = None,
+    max_entries: int = 8,
+    max_seconds: float = 1.0,
+    cancel_event: Any | None = None,
+    now_fn: Any | None = None,
+) -> int:
+    if not (
+        callable(getattr(manager, "container_name", None))
+        and callable(getattr(manager, "container_interlock", None))
+    ):
+        return 0
+    archive = root or archive_root()
+    if not _ensure_archive_root(archive, create=False):
+        return 0
+    state = state or LiveSnapshotState()
+    clock = now_fn or time.monotonic
+    started = clock()
+    processed = 0
+    actions = 0
+    live_limit = max(1, (max_entries + 1) // 2)
+    disposable_limit = max(0, max_entries - live_limit)
+    if max_entries <= 1:
+        if state.sweep_prefer_live:
+            live_limit, disposable_limit = 1, 0
+        else:
+            live_limit, disposable_limit = 0, 1
+        state.sweep_prefer_live = not state.sweep_prefer_live
+
+    def budget_left() -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if processed >= max_entries:
+            return False
+        return clock() - started <= max_seconds
+
+    if disposable_limit > 0:
+        if state.sweep_disposable_iter is None:
+            state.sweep_disposable_iter = _iter_disposable_sweep_items(archive)
+        disposable_count = 0
+        while disposable_count < disposable_limit and budget_left():
+            try:
+                kind, path, name = next(state.sweep_disposable_iter)
+            except StopIteration:
+                state.sweep_disposable_iter = None
+                break
+            disposable_count += 1
+            processed += 1
+            if kind != "disposable" or path is None:
+                continue
+            try:
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    continue
+                if name.startswith(LIVE_STAGING_PREFIX) and time.time() - st.st_mtime < LIVE_STAGING_STALE_SECONDS:
+                    continue
+                shutil.rmtree(path)
+                actions += 1
+            except OSError as exc:
+                LOG.warning("live_snapshot sweep disposable failed name=%s reason=%s", name, type(exc).__name__)
+
+    remaining_budget = max(0, max_entries - processed)
+    effective_live_limit = min(live_limit, remaining_budget) if live_limit > 0 else remaining_budget
+    if effective_live_limit > 0 and budget_left():
+        if state.sweep_live_iter is None:
+            live_root = archive / LIVE_DIRNAME
+            try:
+                live_stat = _lstat(live_root)
+            except OSError:
+                live_stat = None
+            if live_stat is None:
+                state.sweep_live_iter = iter(())
+            elif stat.S_ISLNK(live_stat.st_mode) or not stat.S_ISDIR(live_stat.st_mode):
+                LOG.warning("live_snapshot sweep skipped reason=unsafe_live_root")
+                state.sweep_live_iter = iter(())
+            else:
+                state.sweep_live_iter = _iter_live_sweep_items(live_root)
+        live_count = 0
+        while live_count < effective_live_limit and budget_left():
+            try:
+                kind, value, _name = next(state.sweep_live_iter)
+            except StopIteration:
+                state.sweep_live_iter = None
+                break
+            live_count += 1
+            processed += 1
+            if kind != "live" or not isinstance(value, tuple):
+                continue
+            project_id, execution_id = value
+            try:
+                if canonical_complete_state(project_id, execution_id, root=archive) != "complete":
+                    continue
+                derived = _derive_container_name(manager, project_id)
+                if derived is None:
+                    continue
+                detached: Path | None = None
+                with _interlock_for(manager, derived):
+                    try:
+                        pending = read_pending(project_id, execution_id, root=archive)
+                    except Exception as exc:
+                        LOG.warning(
+                            "live_snapshot sweep ledger failed project=%s execution=%s reason=%s",
+                            project_id, execution_id, type(exc).__name__,
+                        )
+                        pending = False  # sentinel: fail closed
+                    if pending is not False:
+                        if pending is not None and (
+                            not isinstance(pending, dict)
+                            or pending.get("project_id") != project_id
+                            or pending.get("execution_id") != execution_id
+                            or pending.get("container_name") != derived
+                        ):
+                            pending = False
+                    if pending is not False:
+                        detached = _detach_live_if_canonical_complete(
+                            project_id, execution_id, manager=manager,
+                            container_name=derived, root=archive,
+                        )
+                if detached is not None:
+                    actions += 1
+                    try:
+                        shutil.rmtree(detached)
+                    except OSError as exc:
+                        LOG.warning(
+                            "live_snapshot sweep delete failed project=%s execution=%s reason=%s",
+                            project_id, execution_id, type(exc).__name__,
+                        )
+            except Exception as exc:
+                LOG.warning(
+                    "live_snapshot sweep entry failed project=%s execution=%s reason=%s",
+                    project_id, execution_id, type(exc).__name__,
+                )
+    return actions
 
 
 def export_execution_sessions(
@@ -756,11 +1480,32 @@ def complete_task_export(
         status = export_execution_sessions(
             manager, project_id, execution_id, container_name, container_id, root=archive,
         )
-        with _interlock_for(manager, container_name):
+        has_deriver = callable(getattr(manager, "container_name", None))
+        derived = _derive_container_name(manager, project_id) if has_deriver else None
+        if has_deriver and derived is None:
+            LOG.warning(
+                "session_export status=failed project=%s execution=%s reason=interlock_key_unavailable",
+                project_id, execution_id,
+            )
+            return
+        lock_key = derived if has_deriver else container_name
+        with _interlock_for(manager, lock_key):
             current = read_pending(project_id, execution_id, root=archive)
             if current is None:
                 return
             if status in {STATUS_OK, STATUS_ALREADY_PUBLISHED}:
+                if (
+                    derived is not None
+                    and derived == container_name
+                    and isinstance(current, dict)
+                    and current.get("project_id") == project_id
+                    and current.get("execution_id") == execution_id
+                    and current.get("container_name") == derived
+                ):
+                    _detach_live_if_canonical_complete(
+                        project_id, execution_id, manager=manager,
+                        container_name=derived, root=archive,
+                    )
                 delete_pending(project_id, execution_id, root=archive)
             elif status in {STATUS_CONTAINER_GONE, STATUS_INVALID, STATUS_TARGET_CONFLICT}:
                 move_to_dead_letter(project_id, execution_id, status, root=archive)
@@ -803,15 +1548,36 @@ def retry_pending_exports(
         ):
             LOG.warning("session_export retry skipped invalid record")
             continue
+        has_deriver = callable(getattr(manager, "container_name", None))
+        derived = _derive_container_name(manager, project_id) if has_deriver else None
+        if has_deriver and derived is None:
+            LOG.warning(
+                "session_export retry skipped project=%s execution=%s reason=interlock_key_unavailable",
+                project_id, execution_id,
+            )
+            continue
         attempted += 1
         status = export_execution_sessions(
             manager, project_id, execution_id, container_name, container_id, root=archive,
         )
-        with _interlock_for(manager, container_name):
+        lock_key = derived if has_deriver else container_name
+        with _interlock_for(manager, lock_key):
             current = read_pending(project_id, execution_id, root=archive)
             if current is None:
                 continue
             if status in {STATUS_OK, STATUS_ALREADY_PUBLISHED}:
+                if (
+                    derived is not None
+                    and derived == container_name
+                    and isinstance(current, dict)
+                    and current.get("project_id") == project_id
+                    and current.get("execution_id") == execution_id
+                    and current.get("container_name") == derived
+                ):
+                    _detach_live_if_canonical_complete(
+                        project_id, execution_id, manager=manager,
+                        container_name=derived, root=archive,
+                    )
                 delete_pending(project_id, execution_id, root=archive)
             elif status in {STATUS_CONTAINER_GONE, STATUS_INVALID, STATUS_TARGET_CONFLICT}:
                 move_to_dead_letter(project_id, execution_id, status, root=archive)

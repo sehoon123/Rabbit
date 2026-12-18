@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import errno
+import io
 import json
 import os
 import re
@@ -15,6 +17,7 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -22,7 +25,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.dispatcher.runtime.session_export import is_safe_session_segment
+from cairn.dispatcher.runtime.session_export import canonical_complete_state, is_safe_session_segment
 from cairn.server import db, librarian, reporting
 from cairn.server.routers.auth import _ensure_users_table, _hash_password, current_user
 from cairn.server.routers.projects import (
@@ -346,6 +349,14 @@ def _is_safe_session_segment(value: object) -> bool:
     return is_safe_session_segment(value)
 
 
+class _SessionFileUnsafe(OSError):
+    pass
+
+
+class _SessionFileMiss(Exception):
+    pass
+
+
 def _resolve_session_dir(relative_parts: tuple[str, ...]) -> tuple[Path, Path] | None:
     if not relative_parts or not all(_is_safe_session_segment(part) for part in relative_parts):
         return None
@@ -369,7 +380,9 @@ def _resolve_session_dir(relative_parts: tuple[str, ...]) -> tuple[Path, Path] |
     return current, session_dir_resolved
 
 
-def _latest_session_file(session_dir: Path, session_dir_resolved: Path) -> Path | None:
+def _latest_session_file(
+    session_dir: Path, session_dir_resolved: Path, *, strict: bool = False,
+) -> Path | None:
     candidates: list[tuple[int, str, Path]] = []
     try:
         with os.scandir(session_dir) as entries:
@@ -387,15 +400,144 @@ def _latest_session_file(session_dir: Path, session_dir_resolved: Path) -> Path 
                     resolved = path.resolve()
                     if not resolved.is_relative_to(session_dir_resolved):
                         continue
-                except OSError:
+                except FileNotFoundError as exc:
+                    if strict:
+                        raise _SessionFileMiss(str(exc)) from exc
+                    continue
+                except OSError as exc:
+                    if strict:
+                        raise _SessionFileUnsafe(str(exc)) from exc
                     continue
                 candidates.append((entry_stat.st_mtime_ns, name, resolved))
-    except OSError:
+    except FileNotFoundError as exc:
+        if strict:
+            raise _SessionFileMiss(str(exc)) from exc
+        return None
+    except OSError as exc:
+        if strict:
+            raise _SessionFileUnsafe(str(exc)) from exc
         return None
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]))
     return candidates[-1][2]
+
+
+def _resolve_live_session_dir(project_id: str, execution_id: str) -> tuple[Path, Path] | None:
+    if not _is_safe_session_segment(project_id) or not _is_safe_session_segment(execution_id):
+        raise _SessionFileUnsafe("unsafe execution identifiers")
+    live_root = _pi_session_root() / ".live"
+    try:
+        root_stat = os.lstat(live_root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _SessionFileUnsafe(str(exc)) from exc
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise _SessionFileUnsafe("live root is not a real directory")
+    try:
+        root_resolved = live_root.resolve()
+    except OSError as exc:
+        raise _SessionFileUnsafe(str(exc)) from exc
+    current = live_root
+    for part in (project_id, execution_id):
+        current = current / part
+        try:
+            entry_stat = os.lstat(current)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise _SessionFileUnsafe(str(exc)) from exc
+        if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(entry_stat.st_mode):
+            raise _SessionFileUnsafe("live path component is not a real directory")
+    try:
+        resolved = current.resolve()
+    except OSError as exc:
+        raise _SessionFileUnsafe(str(exc)) from exc
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise _SessionFileUnsafe("live path escapes live root")
+    return current, resolved
+
+
+def _resolve_execution_session_file(project_id: str, execution_id: str) -> tuple[Path | None, str]:
+    """Return (path, status=file|no_file|miss|unsafe) with canonical precedence."""
+    if not _is_safe_session_segment(project_id) or not _is_safe_session_segment(execution_id):
+        return None, "unsafe"
+    session_root = _pi_session_root()
+    try:
+        canonical_state = canonical_complete_state(project_id, execution_id, root=session_root)
+    except Exception:
+        return None, "unsafe"
+    if canonical_state == "unsafe":
+        return None, "unsafe"
+    canonical_resolved = _resolve_session_dir((project_id, execution_id))
+    if canonical_resolved is not None:
+        try:
+            latest = _latest_session_file(*canonical_resolved, strict=True)
+        except _SessionFileMiss:
+            return None, "miss"
+        except _SessionFileUnsafe:
+            return None, "unsafe"
+        if latest is not None:
+            return latest, "file"
+    if canonical_state == "complete":
+        return None, "no_file"
+    try:
+        live_resolved = _resolve_live_session_dir(project_id, execution_id)
+    except _SessionFileUnsafe:
+        return None, "unsafe"
+    if live_resolved is not None:
+        try:
+            latest_live = _latest_session_file(*live_resolved, strict=True)
+        except _SessionFileMiss:
+            return None, "miss"
+        except _SessionFileUnsafe:
+            return None, "unsafe"
+        if latest_live is not None:
+            return latest_live, "file"
+    return None, "miss"
+
+
+def _open_session_file_raw(path: Path):
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise _SessionFileUnsafe("O_NOFOLLOW unavailable")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EINVAL, getattr(errno, "EOPNOTSUPP", 95)}:
+            raise _SessionFileUnsafe(str(exc)) from exc
+        raise
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise _SessionFileUnsafe("session file is not a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _open_execution_session_stream(project_id: str, execution_id: str):
+    for attempt in range(2):
+        path, status = _resolve_execution_session_file(project_id, execution_id)
+        if status in {"unsafe", "no_file"}:
+            return None, None
+        if path is None:
+            if attempt == 0:
+                continue
+            return None, None
+        try:
+            return path, _open_session_file_raw(path)
+        except _SessionFileUnsafe:
+            return None, None
+        except FileNotFoundError:
+            if attempt == 0:
+                continue
+            return None, None
+        except OSError:
+            return None, None
+    return None, None
 
 
 def _execution_session_response_without_file(execution: dict) -> dict:
@@ -472,6 +614,7 @@ def _parse_pi_session_file(
     limit: int = 60,
     max_limit: int = 200,
     execution_meta: dict | None = None,
+    opened_stream: Any | None = None,
 ) -> dict:
     events: list[dict] = []
     pending_calls: dict[str, dict] = {}
@@ -491,8 +634,16 @@ def _parse_pi_session_file(
     last_record_timestamp = None
 
     try:
-        with latest.open(encoding="utf-8", errors="replace") as session_file:
-            lines = session_file.readlines()
+        if opened_stream is not None:
+            stat_info = os.fstat(opened_stream.fileno())
+            raw_bytes = opened_stream.read()
+        else:
+            with _open_session_file_raw(latest) as raw:
+                stat_info = os.fstat(raw.fileno())
+                raw_bytes = raw.read()
+        lines = io.StringIO(
+            raw_bytes.decode("utf-8", errors="replace"), newline=None,
+        ).readlines()
         for line_number, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
@@ -674,7 +825,6 @@ def _parse_pi_session_file(
                     if role == "assistant":
                         latest_assistant_text = event
 
-        stat_info = latest.stat()
         file_mtime = datetime.fromtimestamp(stat_info.st_mtime, timezone.utc)
         session_bytes = stat_info.st_size
     except OSError as exc:
@@ -790,6 +940,25 @@ def _parse_pi_session_file(
     return result
 
 
+def _parse_execution_session_for(
+    execution: dict, *, worker_name: str, limit: int, max_limit: int,
+) -> dict:
+    project_id = str(execution.get("project_id") or "")
+    execution_id = str(execution.get("id") or "")
+    path, stream = _open_execution_session_stream(project_id, execution_id)
+    if path is None or stream is None:
+        return _execution_session_response_without_file(execution)
+    with stream:
+        return _parse_pi_session_file(
+            path,
+            worker_name=worker_name,
+            limit=limit,
+            max_limit=max_limit,
+            execution_meta=execution,
+            opened_stream=stream,
+        )
+
+
 def _lookup_execution_row(project_id: str, execution_id: str) -> dict:
     with db.get_conn() as conn:
         row = conn.execute(
@@ -830,11 +999,14 @@ def _lookup_latest_worker_execution(
             "AND (lease_expires_at IS NULL OR lease_expires_at > ?) THEN 0 ELSE 1 END, "
             "COALESCE(started_at, created_at) DESC, rowid DESC LIMIT 1"
         )
-        with db.get_conn() as conn:
-            row = conn.execute(query, [*params, now]).fetchone()
+        try:
+            with db.get_conn() as conn:
+                row = conn.execute(query, [*params, now]).fetchone()
+        except Exception as exc:
+            raise RuntimeError(f"execution lookup failed: {type(exc).__name__}") from exc
         return dict(row) if row is not None else None
-    except Exception:
-        return None
+    except RuntimeError:
+        raise
 
 
 def _stream_file_chunks(stream, chunk_size: int = 65536):
@@ -852,18 +1024,11 @@ def _stream_file_chunks(stream, chunk_size: int = 65536):
 def execution_session(project_id: str, execution_id: str, limit: int = 500):
     """Return structured verbatim Pi session events for a specific Decide or Execute run."""
     execution = _lookup_execution_row(project_id, execution_id)
-    resolved = _resolve_session_dir((project_id, execution_id))
-    if resolved is None:
-        return _execution_session_response_without_file(execution)
-    latest = _latest_session_file(*resolved)
-    if latest is None:
-        return _execution_session_response_without_file(execution)
-    return _parse_pi_session_file(
-        latest,
+    return _parse_execution_session_for(
+        execution,
         worker_name=str(execution["worker"]),
         limit=limit,
         max_limit=2000,
-        execution_meta=execution,
     )
 
 
@@ -871,16 +1036,9 @@ def execution_session(project_id: str, execution_id: str, limit: int = 500):
 def execution_session_jsonl(project_id: str, execution_id: str, download: bool = False):
     """Stream the raw verbatim Pi JSONL file for a specific Decide or Execute run."""
     _lookup_execution_row(project_id, execution_id)
-    resolved = _resolve_session_dir((project_id, execution_id))
-    if resolved is None:
+    _path, stream = _open_execution_session_stream(project_id, execution_id)
+    if stream is None:
         raise HTTPException(404, "Session file not found")
-    latest = _latest_session_file(*resolved)
-    if latest is None:
-        raise HTTPException(404, "Session file not found")
-    try:
-        stream = latest.open("rb")
-    except OSError as exc:
-        raise HTTPException(404, "Session file not found") from exc
     headers = {
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
@@ -888,11 +1046,15 @@ def execution_session_jsonl(project_id: str, execution_id: str, download: bool =
     if download:
         filename = f"{project_id}-{execution_id}.jsonl"
         headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-    return StreamingResponse(
-        _stream_file_chunks(stream),
-        media_type="application/x-ndjson; charset=utf-8",
-        headers=headers,
-    )
+    try:
+        return StreamingResponse(
+            _stream_file_chunks(stream),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers=headers,
+        )
+    except Exception:
+        stream.close()
+        raise
 
 
 @router.get("/workers")
@@ -913,53 +1075,37 @@ def worker_session(
         return {"events": [], "error": "no session directory"}
 
     scoped = bool(project_id or step_id or kind)
-    execution = _lookup_latest_worker_execution(
-        worker_name,
-        project_id=project_id,
-        step_id=step_id,
-        kind=kind,
-    )
+    try:
+        execution = _lookup_latest_worker_execution(
+            worker_name,
+            project_id=project_id,
+            step_id=step_id,
+            kind=kind,
+        )
+    except Exception:
+        return {
+            "events": [],
+            "error": "session lookup failed",
+            "has_session_file": False,
+            "is_active": False,
+        }
     if execution is not None:
-        resolved_exec = _resolve_session_dir((str(execution["project_id"]), str(execution["id"])))
-        if resolved_exec is not None:
-            latest_exec = _latest_session_file(*resolved_exec)
-            if latest_exec is not None:
-                return _parse_pi_session_file(
-                    latest_exec,
-                    worker_name=worker_name,
-                    limit=limit,
-                    max_limit=2000,
-                    execution_meta=execution,
-                )
-        if scoped:
-            return _execution_session_response_without_file(execution)
-    elif scoped:
+        return _parse_execution_session_for(
+            execution,
+            worker_name=worker_name,
+            limit=limit,
+            max_limit=2000,
+        )
+    if scoped:
         return {"events": [], "error": "no session directory", "is_active": False}
 
     resolved_legacy = _resolve_session_dir((worker_name, "sessions"))
     if resolved_legacy is None:
-        if execution is not None:
-            return _execution_session_response_without_file(execution)
         return {"events": [], "error": "no session directory"}
 
     latest = _latest_session_file(*resolved_legacy)
     if latest is None:
-        if execution is not None:
-            return _execution_session_response_without_file(execution)
         return {"events": [], "error": "no sessions"}
-
-    if execution is not None and execution.get("status") in _ACTIVE_EXECUTION_STATUSES:
-        exec_started = _iso_datetime(execution.get("started_at") or execution.get("created_at"))
-        try:
-            legacy_mtime = datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
-        except OSError:
-            legacy_mtime = None
-        if (
-            exec_started is not None
-            and legacy_mtime is not None
-            and (exec_started - legacy_mtime).total_seconds() > 2.0
-        ):
-            return _execution_session_response_without_file(execution)
 
     return _parse_pi_session_file(
         latest,
