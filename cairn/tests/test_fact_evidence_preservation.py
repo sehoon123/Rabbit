@@ -8,7 +8,7 @@ from cairn.dispatcher.prompting import (
     build_execute_context,
 )
 from cairn.dispatcher.tasks.decide import _fact_file_commands
-from cairn.server.models import Fact, Goal, ProjectDetail, ProjectMeta, Step
+from cairn.server.models import Capability, Fact, Finding, Goal, ProjectDetail, ProjectMeta, Step
 
 
 def _fact(
@@ -254,10 +254,8 @@ def test_v2_prompts_describe_attempts_as_history_not_facts() -> None:
     assert "Negative Fact" not in execute
     assert "requires `test`" not in execute
 
-def test_attempt_linked_findings_are_omitted_from_decide_and_execute() -> None:
-    from cairn.server.models import Finding
-
-    attempt = _fact("f002", created_at=_time(2), test_result="not_observed", description="Attempt prose.")
+def test_confirmed_attempt_linked_findings_are_visible_with_provenance_only() -> None:
+    attempt = _fact("f002", created_at=_time(2), test_result="not_observed", description="Attempt prose must stay hidden.")
     project = _project(
         [_fact("f001", created_at=_time(1), test_result="supported", description="Verified fact.")],
         attempts=[attempt],
@@ -265,24 +263,94 @@ def test_attempt_linked_findings_are_omitted_from_decide_and_execute() -> None:
     project.findings = [
         Finding(
             id="v001", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
-            severity="high", title="Attempt-derived finding", description="Attempt-derived prose.",
+            severity="high", title="Confirmed attempt finding", description="Confirmed attempt finding prose.",
             verification="confirmed", created_at=_time(3),
+        ),
+        Finding(
+            id="v003", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="Annotated attempt finding", description="Annotated attempt finding prose.",
+            verification="confirmed (sibling cross-check, re-verified)", created_at=_time(4),
+        ),
+        Finding(
+            id="v004", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="By-annotated attempt finding", description="By-annotated attempt finding prose.",
+            verification="confirmed by independent replay", created_at=_time(5),
+        ),
+        Finding(
+            id="v005", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="Partial attempt finding", description="Partial attempt finding prose.",
+            verification="partial", created_at=_time(6),
+        ),
+        Finding(
+            id="v006", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="Unverified attempt finding", description="Unverified attempt finding prose.",
+            verification="unverified", created_at=_time(7),
+        ),
+        Finding(
+            id="v007", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="Lookalike attempt finding", description="Lookalike attempt finding prose.",
+            verification="confirmed_pending", created_at=_time(8),
+        ),
+        Finding(
+            id="v008", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="Verified lookalike attempt finding", description="Verified lookalike prose.",
+            verification="verified_false", created_at=_time(9),
+        ),
+        Finding(
+            id="v009", project_id="proj_evidence", fact_id="f002", kind="security_vulnerability",
+            severity="medium", title="Partially verified attempt finding", description="Partially verified prose.",
+            verification="partially verified", created_at=_time(10),
         ),
         Finding(
             id="v002", project_id="proj_evidence", fact_id="f001", kind="security_vulnerability",
             severity="high", title="Verified finding", description="Verified finding prose.",
-            verification="confirmed", created_at=_time(4),
+            verification="confirmed", created_at=_time(11),
         ),
     ]
-    decision_ctx = build_decision_context(project, byte_limit=100_000, prompt_group="v2")
-    assert "Verified finding" in decision_ctx
-    assert "Attempt-derived finding" not in decision_ctx
-    assert "Attempt-derived prose." not in decision_ctx
+    capabilities = [
+        Capability(
+            id="c001", project_id="proj_evidence", type="session", value_ref="f002",
+            scope="10.0.0.1:web", source_fact_id="f002", acquired_at=_time(12),
+        )
+    ]
+    decision_ctx = build_decision_context(
+        project, byte_limit=100_000, prompt_group="v2", capabilities=capabilities,
+    )
+    assert "Confirmed attempt finding" in decision_ctx
+    assert "Confirmed attempt finding prose." in decision_ctx
+    assert "(provenance: attempt f002, uncitable)" in decision_ctx
+    assert "Annotated attempt finding" in decision_ctx
+    assert "By-annotated attempt finding" in decision_ctx
+    assert "(fact=f001)" in decision_ctx
+    assert "Attempt prose must stay hidden." not in decision_ctx
+    assert "(fact=f002)" not in decision_ctx
+    for hidden in (
+        "Partial attempt finding",
+        "Unverified attempt finding",
+        "Lookalike attempt finding",
+        "Verified lookalike attempt finding",
+        "Partially verified attempt finding",
+    ):
+        assert hidden not in decision_ctx
+    assert "[session] source: f002" in decision_ctx
 
     step = Step(
         id="s001", from_=["f001"], description="Use verified fact",
-        creator="planner", created_at=_time(5),
+        creator="planner", created_at=_time(13),
     )
-    execute_ctx = build_execute_context(project, step)
+    execute_ctx = build_execute_context(project, step, capabilities=capabilities)
+    assert "Confirmed attempt finding" in execute_ctx
+    assert "Annotated attempt finding" in execute_ctx
+    assert "By-annotated attempt finding" in execute_ctx
+    assert "(provenance: attempt f002, uncitable)" in execute_ctx
     assert "Verified finding" in execute_ctx
-    assert "Attempt-derived finding" not in execute_ctx
+    assert "Attempt prose must stay hidden." not in execute_ctx
+    for hidden in (
+        "Partial attempt finding",
+        "Unverified attempt finding",
+        "Lookalike attempt finding",
+        "Verified lookalike attempt finding",
+        "Partially verified attempt finding",
+    ):
+        assert hidden not in execute_ctx
+    assert "[session] source: f002" in execute_ctx

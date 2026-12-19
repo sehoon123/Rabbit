@@ -251,6 +251,24 @@ def _is_informational_finding(finding) -> bool:
     return is_informational_finding_kind(getattr(finding, "kind", None))
 
 
+_CONFIRMED_VERIFICATION_RE = re.compile(r"^(?:confirmed|verified)(?=$|[\s(,;:])")
+
+
+def _finding_visible_for_planning(finding, attempt_ids: set[str]) -> bool:
+    fact_id = getattr(finding, "fact_id", None)
+    if not isinstance(fact_id, str) or fact_id not in attempt_ids:
+        return True
+    verification = str(getattr(finding, "verification", "") or "").strip().lower()
+    return bool(verification) and _CONFIRMED_VERIFICATION_RE.match(verification) is not None
+
+
+def _attempt_finding_provenance(finding, attempt_ids: set[str]) -> str:
+    fact_id = getattr(finding, "fact_id", None)
+    if isinstance(fact_id, str) and fact_id in attempt_ids:
+        return f" (provenance: attempt {fact_id}, uncitable)"
+    return ""
+
+
 def _finding_sort_key(item: tuple[int, Any]) -> tuple[int, int, int]:
     idx, finding = item
     sev = str(getattr(finding, "severity", "info") or "info").strip().lower()
@@ -709,7 +727,7 @@ def build_execute_context(
 
     project_findings = [
         f for f in (getattr(project, "findings", None) or [])
-        if getattr(f, "fact_id", None) not in attempt_ids
+        if _finding_visible_for_planning(f, attempt_ids)
     ]
     actionable_findings = [f for f in project_findings if not _is_informational_finding(f)]
     diverse_findings = _rank_diverse_findings(actionable_findings, limit=15, newest_reserve=3)
@@ -725,6 +743,7 @@ def build_execute_context(
         seen_rep_groups: set[tuple[str, str]] = set()
         for idx, (finding, group_key, group_total) in enumerate(diverse_findings):
             loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
+            provenance = _attempt_finding_provenance(finding, attempt_ids)
             f_desc = _truncate_preserving_pointer_bytes(
                 getattr(finding, "description", "") or "",
                 400,
@@ -733,7 +752,7 @@ def build_execute_context(
             # formatting after truncation never exceeds findings_slice_limit.
             is_first_rep = group_key not in seen_rep_groups
             worst_sim = f" (+{group_total - 1} similar)" if (is_first_rep and group_total > 1) else ""
-            probe_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}{worst_sim}: {f_desc}"
+            probe_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}{provenance}{worst_sim}: {f_desc}"
             f_size = len(probe_line.encode("utf-8")) + 1
             remaining = len(actionable_findings) - idx - 1
             reserve = omitted_reserve if remaining > 0 else 0
@@ -751,7 +770,8 @@ def build_execute_context(
                     annotated_groups.add(group_key)
                     omitted_similar = max(0, group_total - fitted_counts[group_key])
                 sim = f" (+{omitted_similar} similar)" if omitted_similar > 0 else ""
-                f_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}{sim}: {f_desc}"
+                provenance = _attempt_finding_provenance(finding, attempt_ids)
+                f_line = f"- [{getattr(finding, 'severity', 'info')}] {finding.title}{loc}{provenance}{sim}: {f_desc}"
                 append_within_budget(f_line, findings_slice_limit)
             if len(fitted) < len(actionable_findings):
                 append_within_budget(
@@ -986,7 +1006,7 @@ def build_decision_context(
     actionable_findings_all = [
         f for f in (getattr(project, "findings", None) or ())
         if not _is_informational_finding(f)
-        and getattr(f, "fact_id", None) not in attempt_ids
+        and _finding_visible_for_planning(f, attempt_ids)
     ]
     breakthrough_fact_ids = set(capability_fact_ids)
     for cap in (capabilities or ()):
@@ -1114,11 +1134,12 @@ def build_decision_context(
                 sev = getattr(finding, "severity", "info") or "info"
                 loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
                 finding_fact_id = getattr(finding, "fact_id", None)
-                fact_ref = (
-                    f" (fact={finding_fact_id})"
-                    if isinstance(finding_fact_id, str) and finding_fact_id in known_fact_ids
-                    else ""
-                )
+                if isinstance(finding_fact_id, str) and finding_fact_id in known_fact_ids:
+                    fact_ref = f" (fact={finding_fact_id})"
+                elif isinstance(finding_fact_id, str) and finding_fact_id in attempt_ids:
+                    fact_ref = f" (provenance: attempt {finding_fact_id}, uncitable)"
+                else:
+                    fact_ref = ""
                 ver = f" — {finding.verification}" if finding.verification else ""
                 line_prefix = f"- [{sev}] {finding.title}{loc}{ver}{fact_ref}: "
                 already_skipped = idx - shown_findings

@@ -196,10 +196,24 @@ def test_v2_execute_requires_version_verification_and_advisory_lookup() -> None:
     assert "Check live advisories (vendor/distro preferred) for that exact version" in execute
     assert "record the source and affected/fixed range" in execute
     assert "Treat Step examples as nonbinding" in execute
-    assert "mark missing version/patch/lookup or invalid/ambiguous probes as inconclusive" in execute
+    assert "mark missing version/patch/lookup as inconclusive" in execute
     default = load_prompt("default", "execute.md")
     assert "Versioned targets" not in default
     assert "Before version-specific probes or CVE claims" not in default
+
+
+def test_v2_execute_clarifies_hypothesis_outcome_and_probe_validity() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    execute = load_prompt("v2", "execute.md")
+    assert "Use `test_result` to label the Step's stated hypothesis" in execute
+    assert "never adjust it to preserve incidental findings or capabilities" in execute
+    assert "Record independently verified incidental findings and usable capabilities in `findings`/`acquired` regardless of that outcome" in execute
+    assert "A negative conclusion requires a valid, isolated probe whose control produced the expected observable signal; invalid or ambiguous probes are inconclusive" in execute
+    assert "invalid/ambiguous probes as inconclusive" not in execute
+    default = load_prompt("default", "execute.md")
+    assert "label the Step's stated hypothesis" not in default
+    assert "whose control produced the expected observable signal" not in default
 
 
 def test_v2_decide_forbids_negative_enumeration_as_step_success() -> None:
@@ -219,6 +233,31 @@ def test_v2_decide_treats_step_scope_as_provisional_before_negatives() -> None:
     assert "before relying on a negative or declaring exhaustion, consider plausible decision-relevant omissions" in decide
     assert "investigate them within budget or explicitly defer them, and mark unexamined scope unknown" in decide
     assert "Treat proposed scope as provisional" not in load_prompt("default", "decide.md")
+
+
+def test_confirmed_attempt_linked_finding_does_not_make_attempt_citable(client: TestClient) -> None:
+    project_id = _create_project(client)
+    _insert_fact(client, project_id, "f_attempt", kind="negative_result", test_result="not_observed")
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO findings(id,project_id,fact_id,kind,severity,title,description,verification,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("v001", project_id, "f_attempt", "security_vulnerability", "low", "Incidental visible finding",
+             "Confirmed incidental finding linked to an attempt.", "confirmed", utcnow()),
+        )
+    detail = client.get(f"/projects/{project_id}").json()
+    assert [item["id"] for item in detail["facts"]] == ["origin"]
+    assert "f_attempt" in {item["id"] for item in detail["attempts"]}
+    assert detail["findings"][0]["id"] == "v001"
+
+    rejected_step = client.post(f"/projects/{project_id}/steps", json={
+        "from": ["f_attempt"], "description": "Cite visible finding's attempt source", "creator": "planner",
+    })
+    assert rejected_step.status_code == 404
+    rejected_goal = client.post(f"/projects/{project_id}/goals/g001/complete", json={
+        "from": ["f_attempt"], "description": "Close goal on visible finding's source", "worker": "planner",
+    })
+    assert rejected_goal.status_code == 404
 
 
 def test_v2_prompts_trim_incident_examples_and_duplicate_negative_wording() -> None:
