@@ -174,3 +174,15 @@ def test_authoritative_facts_remain_citable_evidence(client: TestClient) -> None
         "from": ["f_supported"], "description": "Verified evidence completes the goal", "worker": "planner",
     })
     assert completed.status_code == 200
+
+
+def test_v2_decide_requires_positive_witness_for_coverage() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide = load_prompt("v2", "decide.md")
+    assert "Negative observations are citable evidence, never coverage" in decide
+    assert "a completed Step means execution ended, not coverage" in decide
+    assert "Only a positive witness of the claimed behavior on the exact named surface grants coverage for that surface" in decide
+    assert "unproven surfaces remain unknown or explicitly deferred without automatic retry" in decide
+    assert "confirms its Step tested the core question" not in decide
+    assert "Negative observations are citable evidence" not in load_prompt("default", "decide.md")
