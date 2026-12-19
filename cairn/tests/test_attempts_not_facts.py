@@ -186,3 +186,17 @@ def test_v2_decide_requires_positive_witness_for_coverage() -> None:
     assert "unproven surfaces remain unknown or explicitly deferred without automatic retry" in decide
     assert "confirms its Step tested the core question" not in decide
     assert "Negative observations are citable evidence" not in load_prompt("default", "decide.md")
+
+
+def test_v2_execute_requires_version_verification_and_advisory_lookup() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    execute = load_prompt("v2", "execute.md")
+    assert "Before version-specific probes or CVE claims, verify the target's component, version/build, patch status, and environment" in execute
+    assert "Check live advisories (vendor/distro preferred) for that exact version" in execute
+    assert "record the source and affected/fixed range" in execute
+    assert "Treat Step examples as nonbinding" in execute
+    assert "mark missing version/patch/lookup or invalid/ambiguous probes as inconclusive" in execute
+    default = load_prompt("default", "execute.md")
+    assert "Versioned targets" not in default
+    assert "Before version-specific probes or CVE claims" not in default
