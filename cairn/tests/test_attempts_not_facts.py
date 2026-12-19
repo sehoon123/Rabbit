@@ -180,12 +180,12 @@ def test_v2_decide_requires_positive_witness_for_coverage() -> None:
     from cairn.dispatcher.prompting import load_prompt
 
     decide = load_prompt("v2", "decide.md")
-    assert "Negative observations are citable evidence, never coverage" in decide
+    assert "Supported negative observations are citable Facts, never coverage" in decide
     assert "a completed Step means execution ended, not coverage" in decide
     assert "Only a positive witness of the claimed behavior on the exact named surface grants coverage for that surface" in decide
     assert "unproven surfaces remain unknown or explicitly deferred without automatic retry" in decide
     assert "confirms its Step tested the core question" not in decide
-    assert "Negative observations are citable evidence" not in load_prompt("default", "decide.md")
+    assert "Supported negative observations are citable Facts" not in load_prompt("default", "decide.md")
 
 
 def test_v2_execute_requires_version_verification_and_advisory_lookup() -> None:
@@ -219,3 +219,29 @@ def test_v2_decide_treats_step_scope_as_provisional_before_negatives() -> None:
     assert "before relying on a negative or declaring exhaustion, consider plausible decision-relevant omissions" in decide
     assert "investigate them within budget or explicitly defer them, and mark unexamined scope unknown" in decide
     assert "Treat proposed scope as provisional" not in load_prompt("default", "decide.md")
+
+
+def test_v2_prompts_trim_incident_examples_and_duplicate_negative_wording() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide = load_prompt("v2", "decide.md")
+    execute = load_prompt("v2", "execute.md")
+    both = decide + execute
+    for forbidden in (
+        "single-slot exploit server",
+        "STORE+DELIVER",
+        "delivered or attempted delivery to a victim",
+        "authoritative access log/callback source",
+    ):
+        assert forbidden not in both
+    assert "boundary-scoped" not in both
+    assert "Write autonomous, testable Steps" in decide
+    assert "Versioned-component intel" not in decide
+    assert "Check live advisories (vendor/distro preferred) for that exact version" in execute
+    assert "Serialize writers on a shared mutable resource: one owning Step at a time" in decide
+    assert "one Step owns it throughout its write-and-use sequence" in execute
+    assert "Past attempts (`-> attempt` in `Recent Completed / Abandoned Steps`) are history, not evidence" in decide
+    assert "`not_observed`/`inconclusive`/`execution_error` attempts are history, not Facts" in decide
+    assert "any goal-completion claim citing an interim Fact must also cite a non-interim Step outcome Fact supporting that claim" in decide
+    assert "Before reporting absence, re-check the current authoritative evidence source and allow for delayed effects" in execute
+    assert "never mask or redact" in execute
