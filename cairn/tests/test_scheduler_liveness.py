@@ -1526,3 +1526,310 @@ def test_dispatch_passes_configured_prompt_group_to_decision_context(monkeypatch
     loop_none.config.runtime.prompt_group = None
     loop_none._dispatch()
     assert captured[-1]["prompt_group"] is None
+
+
+def _v2_loop(project, *, monkeypatch=None):
+    captured: list[dict] = []
+
+    def capture(*args, **kwargs):
+        captured.append(kwargs)
+        return "graph"
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(loop_module, "build_decision_context", capture)
+    loop = _loop(project, task_type="decide")
+    loop.config.runtime.prompt_group = "v2"
+    return loop, captured
+
+
+def _negative_fact(index: int):
+    return SimpleNamespace(
+        id=f"n{index:03d}",
+        description=f"Negative fact {index}",
+        kind="negative_result",
+        test_result="not_observed",
+        interim=False,
+        created_at="2026-01-01T00:00:00Z",
+    )
+
+
+def _supported_fact(index: int):
+    return SimpleNamespace(
+        id=f"p{index:03d}",
+        description=f"Supported fact {index}",
+        kind="observation",
+        test_result="supported",
+        interim=False,
+        created_at="2026-01-01T00:00:00Z",
+    )
+
+
+def _advance_decide(loop, result: str = "success") -> None:
+    future = next(iter(loop.futures))
+    future.set_result(result)
+    loop._reap()
+    loop._decide_retry_at.clear()
+    loop._decide_cooldown_until.clear()
+
+
+def _allow_review_cooldown(loop, pid: str = "project-1") -> None:
+    last_at = getattr(loop, "_strategic_review_last_at", None)
+    if last_at is not None and pid in last_at:
+        last_at[pid] -= loop_module.STRATEGIC_REVIEW_COOLDOWN_SECS
+
+
+def test_strategic_review_thresholds_and_unique_snapshot_counts() -> None:
+    facts = [_negative_fact(i) for i in range(1, 9)]
+    steps = [SimpleNamespace(id=f"s{i:03d}", to=f"f{i:03d}", abandoned=False) for i in range(1, 41)]
+    project = SimpleNamespace(project=SimpleNamespace(id="project-1"), facts=facts, steps=steps)
+    snapshot = loop_module._strategic_review_snapshot(project)
+    assert snapshot == {"negative": 8, "fact": 8, "step": 40}
+
+    baseline = {"negative": 0, "fact": 0, "step": 0}
+    assert loop_module._strategic_review_due(baseline, snapshot)
+    # One below each threshold is quiet.
+    assert not loop_module._strategic_review_due(
+        {"negative": 1, "fact": snapshot["fact"], "step": snapshot["step"]}, snapshot,
+    )
+    assert not loop_module._strategic_review_due(
+        {"negative": snapshot["negative"], "fact": 0, "step": snapshot["step"]}, snapshot,
+    )
+    assert not loop_module._strategic_review_due(
+        {"negative": snapshot["negative"], "fact": snapshot["fact"], "step": 1}, snapshot,
+    )
+    seven = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[_negative_fact(i) for i in range(1, 8)],
+        steps=[],
+    )
+    assert not loop_module._strategic_review_due(
+        {"negative": 0, "fact": 0, "step": 0},
+        loop_module._strategic_review_snapshot(seven),
+    )
+    # Duplicate/ad hoc fields, interim/error/origin facts, and un-concluded steps are ignored.
+    noisy = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[
+            SimpleNamespace(id="origin", kind="observation", test_result=None, interim=False),
+            _negative_fact(1),
+            _negative_fact(1),
+            SimpleNamespace(id="err", kind="execution_error", test_result="execution_error", interim=False),
+            SimpleNamespace(id="tmp", kind="observation", test_result="supported", interim=True),
+        ],
+        steps=[
+            SimpleNamespace(id="s1", to="f1", abandoned=False),
+            SimpleNamespace(id="s1", to="f1", abandoned=False),
+            SimpleNamespace(id="s2", to=None, abandoned=False),
+            SimpleNamespace(id="s3", to="f3", abandoned=True),
+        ],
+    )
+    assert loop_module._strategic_review_snapshot(noisy) == {"negative": 1, "fact": 1, "step": 1}
+    total_50 = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[_supported_fact(i) for i in range(1, 51)],
+        steps=[],
+    )
+    total_49 = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[_supported_fact(i) for i in range(1, 50)],
+        steps=[],
+    )
+    assert loop_module._strategic_review_due(
+        {"negative": 0, "fact": 0, "step": 0},
+        loop_module._strategic_review_snapshot(total_50),
+    )
+    assert not loop_module._strategic_review_due(
+        {"negative": 0, "fact": 0, "step": 0},
+        loop_module._strategic_review_snapshot(total_49),
+    )
+    step_project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[],
+        steps=[SimpleNamespace(id=f"s{i:03d}", to=f"f{i:03d}", abandoned=False) for i in range(1, 41)],
+    )
+    step_39 = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[],
+        steps=[SimpleNamespace(id=f"s{i:03d}", to=f"f{i:03d}", abandoned=False) for i in range(1, 40)],
+    )
+    assert loop_module._strategic_review_due(
+        {"negative": 0, "fact": 0, "step": 0},
+        loop_module._strategic_review_snapshot(step_project),
+    )
+    assert not loop_module._strategic_review_due(
+        {"negative": 0, "fact": 0, "step": 0},
+        loop_module._strategic_review_snapshot(step_39),
+    )
+
+
+def test_strategic_review_baseline_and_threshold_dispatch(monkeypatch) -> None:
+    project = _project()
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False  # first sight seeds baseline
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+
+
+def test_strategic_review_success_advances_snapshot_and_retains_new_evidence(monkeypatch) -> None:
+    project = _project()
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()  # seed baseline at 8 negatives
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(9, 17))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True  # 8 new negatives trigger review
+    # More evidence arrives while the review is in flight.
+    project.facts.extend(_negative_fact(i) for i in range(17, 25))
+    _advance_decide(loop)
+    _allow_review_cooldown(loop)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+    _advance_decide(loop)
+    _allow_review_cooldown(loop)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False  # no new evidence after consumed snapshot
+
+
+def test_strategic_review_failure_consumes_snapshot_after_three_attempts(monkeypatch) -> None:
+    project = _project()
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()  # seed baseline
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    for attempt in range(3):
+        _allow_review_cooldown(loop)
+        loop._dispatch()
+        assert captured[-1]["strategic_review"] is True
+        _advance_decide(loop, result="failed")
+    _allow_review_cooldown(loop)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(9, 17))
+    _allow_review_cooldown(loop)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+
+
+def test_strategic_review_claim_failure_does_not_seed_or_consume_checkpoint(monkeypatch) -> None:
+    project = _project()
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(9, 17))
+    monkeypatch.setattr(loop.client, "claim_decide", lambda *a, **k: ApiResult(500))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+    assert "strategic_review" not in getattr(loop, "_strategic_review_pending", {})
+    monkeypatch.setattr(loop.client, "claim_decide", SchedulerClient(project).claim_decide)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+
+def test_strategic_review_is_not_injected_for_non_v2_prompt_group(monkeypatch) -> None:
+    project = _project()
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop.config.runtime.prompt_group = "default"
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+
+
+
+def test_strategic_review_cooldown_delays_immediate_re_review(monkeypatch) -> None:
+    project = _project()
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(9, 17))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False  # still inside 10-minute cooldown
+    _advance_decide(loop)
+    _allow_review_cooldown(loop)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+
+
+def test_strategic_review_submit_failure_releases_claim_without_consuming(monkeypatch) -> None:
+    project = _project()
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    released: list[tuple] = []
+    monkeypatch.setattr(
+        loop.client, "release_decide",
+        lambda *args, **kwargs: released.append((args, kwargs)),
+        raising=False,
+    )
+
+    original_submit = loop.executor.submit
+
+    def fail_submit(*args, **kwargs):
+        raise RuntimeError("submit failed")
+
+    monkeypatch.setattr(loop.executor, "submit", fail_submit)
+    loop._dispatch()
+    assert released, "claim must be released after executor.submit raises"
+    assert not loop.futures
+    assert "project-1" not in getattr(loop, "_strategic_review_pending", {})
+    assert "project-1" not in getattr(loop, "_strategic_review_attempts", {})
+    assert "project-1" not in getattr(loop, "_strategic_review_last_at", {})
+    assert loop._strategic_review_baseline["project-1"] == {"negative": 0, "fact": 1, "step": 0}
+
+    monkeypatch.setattr(loop.executor, "submit", original_submit)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+    assert loop.futures
+
+
+def test_strategic_review_cancelled_completion_counts_as_one_failed_attempt(monkeypatch) -> None:
+    project = _project()
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+    future = next(iter(loop.futures))
+    task = loop.futures[future]
+    task.cancellation.cancel("test cancel")
+    assert future.cancel() is True
+    loop._reap()
+    assert "project-1" not in getattr(loop, "_strategic_review_pending", {})
+    assert getattr(loop, "_strategic_review_attempts", {}) == {"project-1": 1}
+    assert loop._strategic_review_baseline["project-1"] == {"negative": 0, "fact": 1, "step": 0}
+    assert not loop.futures
+
+
+def test_strategic_review_waits_for_ordinary_decode_demand(monkeypatch) -> None:
+    project = _add_steps(_project(), 2)  # 3 open steps => top_up is quiet
+    loop, captured = _v2_loop(project, monkeypatch=monkeypatch)
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is False
+    _advance_decide(loop)
+    project.facts.extend(_negative_fact(i) for i in range(1, 9))
+    loop._dispatch()
+    assert loop.client.decide_claims == 1  # review does not force a Decide
+    assert len(loop.futures) == 0
+    # Ordinary demand appears later (evidence-review floor elapses) without new evidence.
+    loop._last_decide_end["project-1"] -= loop_module.EVIDENCE_REVIEW_FLOOR_SECS + 1
+    loop._dispatch()
+    assert captured[-1]["strategic_review"] is True
+    assert loop.client.decide_claims == 2

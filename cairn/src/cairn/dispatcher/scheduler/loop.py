@@ -16,6 +16,7 @@ from cairn.dispatcher.protocol.client import CairnClient, DecisionIdentity, Exec
 from cairn.dispatcher.prompting import (
     build_decision_context,
     build_execute_context,
+    resolve_prompt_group,
 )
 from cairn.server.models import is_informational_finding_kind
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -43,12 +44,73 @@ DECIDE_COOLDOWN_BASE_SECS = 60.0
 DECIDE_COOLDOWN_MAX_SECS = 900.0
 DECIDE_COOLDOWN_MAX_STREAK = 4
 EVIDENCE_REVIEW_FLOOR_SECS = 30.0
+STRATEGIC_REVIEW_NEGATIVE_FACTS = 8
+STRATEGIC_REVIEW_TOTAL_FACTS = 50
+STRATEGIC_REVIEW_CONCLUDED_STEPS = 40
+STRATEGIC_REVIEW_MAX_ATTEMPTS = 3
+STRATEGIC_REVIEW_COOLDOWN_SECS = 600.0
 LIVE_SNAPSHOT_POLL_SECONDS = 2.0
 LIVE_SNAPSHOT_SWEEP_MAX_ENTRIES = 8
 LIVE_SNAPSHOT_SWEEP_MAX_SECONDS = 1.0
 LIVE_SNAPSHOT_SHUTDOWN_GRACE_SECONDS = 5.0
 _LIVE_SNAPSHOT_GUARD = threading.Lock()
 _LIVE_SNAPSHOT_THREAD: threading.Thread | None = None
+
+
+def _strategic_review_snapshot(project) -> dict[str, int]:
+    facts = {
+        fact.id: fact
+        for fact in (getattr(project, "facts", None) or [])
+        if getattr(fact, "id", None) != "origin"
+        and not getattr(fact, "interim", False)
+        and getattr(fact, "kind", None) != "execution_error"
+    }
+    negative = sum(
+        1 for fact in facts.values()
+        if getattr(fact, "test_result", None) in {"not_observed", "inconclusive"}
+    )
+    concluded_steps = {
+        getattr(step, "id", None)
+        for step in (getattr(project, "steps", None) or [])
+        if getattr(step, "id", None)
+        and (getattr(step, "to", None) is not None or getattr(step, "to_fact_id", None) is not None)
+        and not getattr(step, "abandoned", False)
+    }
+    return {"negative": negative, "fact": len(facts), "step": len(concluded_steps)}
+
+
+def _strategic_review_failure(loop, project_id: str, snapshot: dict[str, int]) -> None:
+    attempts_map = getattr(loop, "_strategic_review_attempts", None)
+    if attempts_map is None:
+        attempts_map = loop._strategic_review_attempts = {}
+    attempts = attempts_map.get(project_id, 0) + 1
+    if attempts >= STRATEGIC_REVIEW_MAX_ATTEMPTS:
+        baseline_map = getattr(loop, "_strategic_review_baseline", None)
+        if baseline_map is None:
+            baseline_map = loop._strategic_review_baseline = {}
+        baseline_map[project_id] = snapshot
+        attempts_map.pop(project_id, None)
+        LOG.warning(
+            "strategic review attempts exhausted project=%s attempts=%d; flagged snapshot consumed",
+            project_id, attempts,
+        )
+    else:
+        attempts_map[project_id] = attempts
+        LOG.warning(
+            "strategic review failed project=%s attempt=%d/%d; will retry at next eligible Decide",
+            project_id, attempts, STRATEGIC_REVIEW_MAX_ATTEMPTS,
+        )
+
+
+def _strategic_review_due(baseline: dict[str, int], snapshot: dict[str, int]) -> bool:
+    return any(
+        max(0, snapshot.get(key, 0) - baseline.get(key, 0)) >= threshold
+        for key, threshold in (
+            ("negative", STRATEGIC_REVIEW_NEGATIVE_FACTS),
+            ("fact", STRATEGIC_REVIEW_TOTAL_FACTS),
+            ("step", STRATEGIC_REVIEW_CONCLUDED_STEPS),
+        )
+    )
 
 
 def _live_snapshot_worker(loop: "DispatcherLoop", stop_event: threading.Event) -> None:
@@ -143,6 +205,10 @@ class DispatcherLoop:
         self._seen_fact_ids: dict[str, set] = {}
         self._evidence_rev: dict[str, int] = {}
         self._evidence_reviewed_rev: dict[str, int] = {}
+        self._strategic_review_baseline: dict[str, dict[str, int]] = {}
+        self._strategic_review_pending: dict[str, dict[str, int]] = {}
+        self._strategic_review_attempts: dict[str, int] = {}
+        self._strategic_review_last_at: dict[str, float] = {}
         self._decide_retry_at: dict[str, float] = {}
         self._decide_retry_count: dict[str, int] = {}
         self._decide_waiting: dict[str, dict] = {}
@@ -268,6 +334,7 @@ class DispatcherLoop:
                 requested = getattr(self, "_pending_decide_requested", {}).pop(pid, None)
                 stats = getattr(self, "_pending_decide_stats", {}).pop(pid, None)
                 pending_rev = getattr(self, "_pending_decide_rev", {}).pop(pid, None)
+                pending_review = getattr(self, "_strategic_review_pending", {}).pop(pid, None)
                 pending_starvation = getattr(self, "_pending_starvation_prev", {})
                 had_starvation = pid in pending_starvation
                 prev_starvation = pending_starvation.pop(pid, None)
@@ -277,6 +344,12 @@ class DispatcherLoop:
                     last_end = self._last_decide_end = {}
                 last_end[pid] = time.monotonic()
                 if result == "success":
+                    if pending_review is not None:
+                        baseline_map = getattr(self, "_strategic_review_baseline", None)
+                        if baseline_map is None:
+                            baseline_map = self._strategic_review_baseline = {}
+                        baseline_map[pid] = pending_review
+                        getattr(self, "_strategic_review_attempts", {}).pop(pid, None)
                     if breakthrough_sig is not None:
                         if not hasattr(self, "_last_decided_breakthrough"):
                             self._last_decided_breakthrough = {}
@@ -295,6 +368,8 @@ class DispatcherLoop:
                         pid, requested, created_steps,
                     )
                 elif task.cancellation.is_cancelled:
+                    if pending_review is not None:
+                        _strategic_review_failure(self, pid, pending_review)
                     if had_starvation:
                         starvation_map = getattr(self, "_last_starvation_at", None)
                         if starvation_map is not None:
@@ -310,6 +385,8 @@ class DispatcherLoop:
                                 starvation_map.pop(pid, None)
                             else:
                                 starvation_map[pid] = prev_starvation
+                    if pending_review is not None:
+                        _strategic_review_failure(self, pid, pending_review)
                     count = self._decide_retry_count.get(pid, 0) + 1
                     self._decide_retry_count[pid] = count
                     backoff = min(3 * (2 ** count), 60)
@@ -526,6 +603,8 @@ class DispatcherLoop:
             "_decide_cooldown_until", "_decide_low_yield_streak",
             "_last_decide_end",
             "_seen_fact_ids", "_evidence_rev", "_evidence_reviewed_rev",
+            "_strategic_review_baseline", "_strategic_review_pending",
+            "_strategic_review_attempts", "_strategic_review_last_at",
             "_decide_waiting", "_last_signature",
             "_signature_since", "_last_starvation_at", "_pending_starvation_prev",
             "_decide_dispatched_state", "_decide_dispatched_at", "_decide_backlog",
@@ -654,6 +733,12 @@ class DispatcherLoop:
         )
         decide_in_flight = any(task.task_type == "decide" for task in project_tasks)
         project = self.client.get_project(summary.id)
+        strategic_baseline = getattr(self, "_strategic_review_baseline", None)
+        if strategic_baseline is None:
+            strategic_baseline = self._strategic_review_baseline = {}
+        strategic_snapshot = _strategic_review_snapshot(project)
+        if summary.id not in strategic_baseline:
+            strategic_baseline[summary.id] = strategic_snapshot
         dispatched_state = getattr(self, "_decide_dispatched_state", None)
         if dispatched_state is None:
             dispatched_state = self._decide_dispatched_state = {}
@@ -929,6 +1014,25 @@ class DispatcherLoop:
                         8,
                     )
                     requested = min(reserved_snap.proposal_headroom, decide_max_steps)
+                    prompt_group = getattr(getattr(self.config, "runtime", None), "prompt_group", "default")
+                    strategic_review_due = False
+                    if resolve_prompt_group(prompt_group) == "v2":
+                        attempts = getattr(self, "_strategic_review_attempts", {}).get(summary.id, 0)
+                        last_review_at = getattr(self, "_strategic_review_last_at", {}).get(summary.id)
+                        review_cooldown_ok = (
+                            last_review_at is None
+                            or now - last_review_at >= STRATEGIC_REVIEW_COOLDOWN_SECS
+                        )
+                        strategic_review_due = (
+                            review_cooldown_ok
+                            and attempts < STRATEGIC_REVIEW_MAX_ATTEMPTS
+                            and _strategic_review_due(
+                                strategic_baseline.get(summary.id, strategic_snapshot),
+                                strategic_snapshot,
+                            )
+                        )
+                        if strategic_review_due:
+                            reasons.append("strategic_review")
                     compacted_fact_ids: set[str] = set()
                     graph = build_decision_context(
                         project,
@@ -937,8 +1041,9 @@ class DispatcherLoop:
                         proposal_headroom=reserved_snap.proposal_headroom,
                         graph_age_seconds=now - signature_times.get(summary.id, now),
                         recovery_attempts=recovery_attempts,
-                        prompt_group=getattr(getattr(self.config, "runtime", None), "prompt_group", "default"),
+                        prompt_group=prompt_group,
                         compacted_fact_ids=compacted_fact_ids,
+                        strategic_review=strategic_review_due,
                     )
                     claim = self.client.claim_decide(
                         summary.id, worker.name, "initial" if not project.steps else "graph",
@@ -963,8 +1068,18 @@ class DispatcherLoop:
                                 compacted_fact_ids=compacted_fact_ids,
                             )
                         except Exception:
+                            getattr(self, "_strategic_review_pending", {}).pop(summary.id, None)
                             self._release_decide_claim(summary.id, worker.name, identity)
                             raise
+                        if strategic_review_due:
+                            pending_reviews = getattr(self, "_strategic_review_pending", None)
+                            if pending_reviews is None:
+                                pending_reviews = self._strategic_review_pending = {}
+                            pending_reviews[summary.id] = strategic_snapshot
+                            last_review_at_map = getattr(self, "_strategic_review_last_at", None)
+                            if last_review_at_map is None:
+                                last_review_at_map = self._strategic_review_last_at = {}
+                            last_review_at_map[summary.id] = now
                         decide_task = RunningTask(
                             summary.id, "decide", worker.name, cancellation,
                         )

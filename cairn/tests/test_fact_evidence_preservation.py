@@ -501,3 +501,26 @@ def test_reference_saturation_is_capped_deterministically() -> None:
     assert len(set(key_ids)) == 176
     assert len(ledger_ids | set(key_ids)) == 200
     assert all(fid.startswith("r") for fid in key_ids)
+
+
+def test_strategic_review_directive_is_v2_only_and_uses_existing_ledger() -> None:
+    project = _project([
+        _fact("f001", created_at=_time(1), description="Negative evidence."),
+        _fact("f002", created_at=_time(2), test_result=None, description="Foundational evidence."),
+    ])
+    normal = build_decision_context(project, byte_limit=20_000, prompt_group="v2")
+    review = build_decision_context(
+        project, byte_limit=20_000, prompt_group="v2", strategic_review=True,
+    )
+    assert "# Strategic Evidence Review (checkpoint)" in review
+    assert "# Negative / Uncertain Tests" in review
+    assert review.index("# Strategic Evidence Review") < review.index("# Negative / Uncertain Tests")
+    assert len(review.encode("utf-8")) <= 20_000
+    assert "# Strategic Evidence Review" not in normal
+    for group in ("default", "elite", "mock"):
+        baseline = build_decision_context(project, byte_limit=20_000, prompt_group=group)
+        with_flag = build_decision_context(
+            project, byte_limit=20_000, prompt_group=group, strategic_review=True,
+        )
+        assert with_flag == baseline
+        assert "# Strategic Evidence Review" not in with_flag

@@ -1106,6 +1106,7 @@ def build_decision_context(
     recovery_attempts: int = 3,
     prompt_group: str = "default",
     compacted_fact_ids: set[str] | None = None,
+    strategic_review: bool = False,
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -1327,6 +1328,18 @@ def build_decision_context(
                     finding_lines.append(f"- ... (+{omitted_total} additional findings omitted)")
                 findings_section = "\n".join(finding_lines) + "\n"
     interim_section = _interim_milestone_section(interim_facts, project.steps, referenced_fact_ids)
+    if compact_facts and strategic_review:
+        header += (
+            "# Strategic Evidence Review (checkpoint)\n"
+            "Audit the Negative / Uncertain Tests ledger (if present) and pinned foundational facts for conclusions "
+            "whose probe, control, tested path, conditions, or supporting assumptions are missing, weak, "
+            "stale, or contradicted by newer evidence. Use shown [Full Fact: ...] pointers when the excerpt "
+            "is insufficient or before challenging a prior probe; do not read every pointer. If reconsidering "
+            "a conclusion, cite the relevant Fact IDs in `from` and state what differs (new condition, method, "
+            "or why the prior probe was invalid), preferring one discriminating Step over broad re-testing. "
+            "Never repeat a weak probe unchanged. If no sound change is warranted, return the normal no-op or "
+            "ordinary decision.\n"
+        )
     key_facts_heading = "# Key Facts (by relevance, budget-limited)\n"
     base_prefix = (
         header + operator_context(project) + project_section + goals_section + steps_section + findings_section
