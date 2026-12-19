@@ -200,3 +200,12 @@ def test_v2_execute_requires_version_verification_and_advisory_lookup() -> None:
     default = load_prompt("default", "execute.md")
     assert "Versioned targets" not in default
     assert "Before version-specific probes or CVE claims" not in default
+
+
+def test_v2_decide_forbids_negative_enumeration_as_step_success() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide = load_prompt("v2", "decide.md")
+    assert "Define success as goal-relevant evidence or a bounded, valid negative that changes a named next decision" in decide
+    assert "exhaustive per-payload negative enumeration is not a success criterion" in decide
+    assert "exhaustive per-payload negative enumeration is not a success criterion" not in load_prompt("default", "decide.md")
