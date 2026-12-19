@@ -209,3 +209,13 @@ def test_v2_decide_forbids_negative_enumeration_as_step_success() -> None:
     assert "Define success as goal-relevant evidence or a bounded, valid negative that changes a named next decision" in decide
     assert "exhaustive per-payload negative enumeration is not a success criterion" in decide
     assert "exhaustive per-payload negative enumeration is not a success criterion" not in load_prompt("default", "decide.md")
+
+
+def test_v2_decide_treats_step_scope_as_provisional_before_negatives() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide = load_prompt("v2", "decide.md")
+    assert "Treat proposed scope as provisional" in decide
+    assert "before relying on a negative or declaring exhaustion, consider plausible decision-relevant omissions" in decide
+    assert "investigate them within budget or explicitly defer them, and mark unexamined scope unknown" in decide
+    assert "Treat proposed scope as provisional" not in load_prompt("default", "decide.md")
