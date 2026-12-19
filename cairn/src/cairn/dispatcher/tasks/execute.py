@@ -507,6 +507,7 @@ def _parse_or_recover_execute_answer(
         "tokens, outputs, findings, and acquired capabilities verbatim, never masked): "
         '{"accepted": true, "data": {"description": "...", '
         '"test_result": "supported|not_observed|inconclusive|execution_error", '
+        '"test": {"key": "...", "question": "...", "method": "...", "condition_fact_ids": ["f001"]}, '
         '"findings": [{"kind": "...", "title": "...", "severity": "...", "location": "...", '
         '"description": "...", "verification": "...", "verification_detail": "..."}], '
         '"acquired": [{"type": "...", "scope": "..."}]}}'
@@ -954,12 +955,6 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                 if kind == "rejected":
                     failure_reason = None
                     return "rejected"
-                fact_kind = "observation"
-                if data.get("test_result") == "not_observed":
-                    fact_kind = "negative_result"
-                elif data.get("test_result") == "execution_error":
-                    fact_kind = "execution_error"
-
                 known_fact_ids = {fact.id for fact in getattr(project, "facts", [])}
                 test_result = data.get("test_result")
                 test_data = data.get("test") if isinstance(data.get("test"), dict) else None
@@ -971,12 +966,34 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         if known_fact_ids
                         else list(raw_condition_ids)
                     )
-                    test = {
-                        "key": test_data.get("key"),
-                        "question": test_data.get("question"),
-                        "method": test_data.get("method"),
-                        "condition_fact_ids": condition_ids,
-                    }
+                    if test_result == "not_observed" and not condition_ids:
+                        LOG.warning(
+                            "execute negative result has no resolvable condition facts after snapshot filter; "
+                            "downgraded to inconclusive project=%s step=%s",
+                            project.project.id, step.id,
+                        )
+                        test_result = "inconclusive"
+                        test = None
+                    else:
+                        test = {
+                            "key": test_data.get("key"),
+                            "question": test_data.get("question"),
+                            "method": test_data.get("method"),
+                            "condition_fact_ids": condition_ids,
+                        }
+                elif test_result == "not_observed":
+                    LOG.warning(
+                        "execute negative result missing test metadata after validation; "
+                        "downgraded to inconclusive project=%s step=%s",
+                        project.project.id, step.id,
+                    )
+                    test_result = "inconclusive"
+
+                fact_kind = "observation"
+                if test_result == "not_observed":
+                    fact_kind = "negative_result"
+                elif test_result == "execution_error":
+                    fact_kind = "execution_error"
                 source_fact_ids = test.get("condition_fact_ids", []) if test else []
 
                 description, description_artifact_id = _store_long_description(

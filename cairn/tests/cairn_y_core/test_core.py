@@ -316,11 +316,21 @@ def test_contracts_accept_simple_decide_and_execute():
     assert validate_execute_payload({
         "description": "not observed in scope",
         "test_result": "not_observed",
-        "test": {"key": "bounded-check", "question": "Was it present?", "condition_fact_ids": ["origin"]},
+        "test": {
+            "key": "bounded-check",
+            "question": "Was it present?",
+            "method": "Send the bounded check with a known-good baseline.",
+            "condition_fact_ids": ["origin"],
+        },
     }) == ("fact", {
         "description": "not observed in scope",
         "test_result": "not_observed",
-        "test": {"key": "bounded-check", "question": "Was it present?", "condition_fact_ids": ["origin"]},
+        "test": {
+            "key": "bounded-check",
+            "question": "Was it present?",
+            "method": "Send the bounded check with a known-good baseline.",
+            "condition_fact_ids": ["origin"],
+        },
     })
 
 
@@ -544,7 +554,7 @@ def test_execute_start_failure_releases_step_and_allows_reclaim(client, monkeypa
     assert reclaimed.json()["worker"] == "worker-2"
 
 
-def _run_execute_response(client, monkeypatch, payload):
+def _run_execute_response(client, monkeypatch, payload, *, project_facts=()):
     project_id = project(client)
     step = client.post(f"/projects/{project_id}/steps", json={
         "from": ["origin"], "description": "collect evidence", "creator": "planner"
@@ -562,7 +572,10 @@ def _run_execute_response(client, monkeypatch, payload):
         ),
         _ServerExecuteClient(client),
         _SuccessfulManager(payload),
-        SimpleNamespace(project=SimpleNamespace(id=project_id)),
+        SimpleNamespace(
+            project=SimpleNamespace(id=project_id),
+            facts=[SimpleNamespace(id=fact_id) for fact_id in project_facts],
+        ),
         "facts: []\n",
         SimpleNamespace(id=step["id"], description=step["description"]),
         SimpleNamespace(type="mock", env={}, name="worker-1"),
@@ -629,6 +642,68 @@ def test_execute_preserves_test_result_kind_and_metadata(client, monkeypatch):
     assert fact["test_key"] == "header-check"
     assert fact["test_question"] == "Was the expected header present?"
     assert fact["test_method"] == "Inspect the response headers."
+    assert fact["test_condition_fact_ids"] == ["origin"]
+    assert client.get(f"/projects/{project_id}").status_code == 200
+
+
+def test_execute_downgrades_incomplete_not_observed_without_losing_observation(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "Observed literal output on the tested surface; no control was recorded.",
+        "test_result": "not_observed",
+    })
+
+    assert fact["kind"] == "observation"
+    assert fact["test_result"] == "inconclusive"
+    assert fact["description"] == "Observed literal output on the tested surface; no control was recorded."
+    assert fact["test_key"] is None
+    assert fact["test_question"] is None
+    assert fact["test_method"] is None
+    assert fact["test_condition_fact_ids"] is None
+    assert client.get(f"/projects/{project_id}").status_code == 200
+
+
+def test_execute_downgrades_not_observed_when_condition_ids_filter_to_empty(client, monkeypatch, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING, logger=execute_task.__name__):
+        project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+            "description": "Observed the tested surface; the only cited condition fact is unavailable.",
+            "test_result": "not_observed",
+            "test": {
+                "key": "bounded-check",
+                "question": "Was the behavior present?",
+                "method": "Send the probe with the known-good baseline.",
+                "condition_fact_ids": ["f999_hallucinated"],
+            },
+        }, project_facts=("origin",))
+
+    assert fact["kind"] == "observation"
+    assert fact["test_result"] == "inconclusive"
+    assert fact["test_key"] is None
+    assert fact["test_question"] is None
+    assert fact["test_method"] is None
+    assert fact["test_condition_fact_ids"] is None
+    assert fact["description"] == "Observed the tested surface; the only cited condition fact is unavailable."
+    assert "execute negative result has no resolvable condition facts" in caplog.text
+    assert client.get(f"/projects/{project_id}").status_code == 200
+
+
+def test_execute_keeps_not_observed_when_one_condition_id_survives_snapshot_filter(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "Observed the tested surface; one cited condition fact is in the snapshot.",
+        "test_result": "not_observed",
+        "test": {
+            "key": "bounded-check",
+            "question": "Was the behavior present?",
+            "method": "Send the probe with the known-good baseline.",
+            "condition_fact_ids": ["origin", "f999_hallucinated"],
+        },
+    }, project_facts=("origin",))
+
+    assert fact["kind"] == "negative_result"
+    assert fact["test_result"] == "not_observed"
+    assert fact["test_key"] == "bounded-check"
+    assert fact["test_question"] == "Was the behavior present?"
+    assert fact["test_method"] == "Send the probe with the known-good baseline."
     assert fact["test_condition_fact_ids"] == ["origin"]
     assert client.get(f"/projects/{project_id}").status_code == 200
 

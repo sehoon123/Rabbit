@@ -711,6 +711,7 @@ def test_execute_filters_unknown_condition_ids_and_handles_driver_runtime_error(
                 "test": {
                     "key": "sqli",
                     "question": "SQLi?",
+                    "method": "Bounded SQL probe with origin condition baseline.",
                     "condition_fact_ids": ["origin", "f999_hallucinated"],
                 },
             },
