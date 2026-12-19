@@ -583,7 +583,10 @@ def _run_execute_response(client, monkeypatch, payload, *, project_facts=()):
     )
     assert outcome == "success"
     detail = client.get(f"/projects/{project_id}")
-    fact = next(item for item in detail.json()["facts"] if item["id"] != "origin")
+    payload = detail.json()
+    fact = next((item for item in payload["facts"] if item["id"] != "origin"), None)
+    if fact is None:
+        fact = next(item for item in payload.get("attempts", []) if item["id"] != "origin")
     return project_id, fact, detail.text
 
 
@@ -624,7 +627,7 @@ def test_execute_never_masks_fact_credentials(client, monkeypatch):
     assert client.get(f"/projects/{project_id}").status_code == 200
 
 
-def test_execute_preserves_test_result_kind_and_metadata(client, monkeypatch):
+def test_execute_preserves_test_result_kind_and_metadata_as_attempt(client, monkeypatch):
     project_id, fact, _ = _run_execute_response(client, monkeypatch, {
         "description": "The expected header was not observed.",
         "test_result": "not_observed",
@@ -643,51 +646,48 @@ def test_execute_preserves_test_result_kind_and_metadata(client, monkeypatch):
     assert fact["test_question"] == "Was the expected header present?"
     assert fact["test_method"] == "Inspect the response headers."
     assert fact["test_condition_fact_ids"] == ["origin"]
-    assert client.get(f"/projects/{project_id}").status_code == 200
+    detail = client.get(f"/projects/{project_id}").json()
+    assert fact["id"] not in {item["id"] for item in detail["facts"]}
+    assert fact["id"] in {item["id"] for item in detail["attempts"]}
 
 
-def test_execute_downgrades_incomplete_not_observed_without_losing_observation(client, monkeypatch):
+def test_execute_keeps_bare_attempt_as_history_not_evidence(client, monkeypatch):
     project_id, fact, _ = _run_execute_response(client, monkeypatch, {
         "description": "Observed literal output on the tested surface; no control was recorded.",
         "test_result": "not_observed",
     })
 
-    assert fact["kind"] == "observation"
-    assert fact["test_result"] == "inconclusive"
+    assert fact["kind"] == "negative_result"
+    assert fact["test_result"] == "not_observed"
     assert fact["description"] == "Observed literal output on the tested surface; no control was recorded."
-    assert fact["test_key"] is None
-    assert fact["test_question"] is None
-    assert fact["test_method"] is None
-    assert fact["test_condition_fact_ids"] is None
-    assert client.get(f"/projects/{project_id}").status_code == 200
+    detail = client.get(f"/projects/{project_id}").json()
+    assert fact["id"] not in {item["id"] for item in detail["facts"]}
+    assert fact["id"] in {item["id"] for item in detail["attempts"]}
 
 
-def test_execute_downgrades_not_observed_when_condition_ids_filter_to_empty(client, monkeypatch, caplog):
-    import logging
-    with caplog.at_level(logging.WARNING, logger=execute_task.__name__):
-        project_id, fact, _ = _run_execute_response(client, monkeypatch, {
-            "description": "Observed the tested surface; the only cited condition fact is unavailable.",
-            "test_result": "not_observed",
-            "test": {
-                "key": "bounded-check",
-                "question": "Was the behavior present?",
-                "method": "Send the probe with the known-good baseline.",
-                "condition_fact_ids": ["f999_hallucinated"],
-            },
-        }, project_facts=("origin",))
+def test_execute_attempt_condition_ids_are_snapshot_filtered(client, monkeypatch):
+    project_id, fact, _ = _run_execute_response(client, monkeypatch, {
+        "description": "Observed the tested surface; the only cited condition fact is unavailable.",
+        "test_result": "not_observed",
+        "test": {
+            "key": "bounded-check",
+            "question": "Was the behavior present?",
+            "method": "Send the probe with the known-good baseline.",
+            "condition_fact_ids": ["f999_hallucinated"],
+        },
+    }, project_facts=("origin",))
 
-    assert fact["kind"] == "observation"
-    assert fact["test_result"] == "inconclusive"
-    assert fact["test_key"] is None
-    assert fact["test_question"] is None
-    assert fact["test_method"] is None
-    assert fact["test_condition_fact_ids"] is None
-    assert fact["description"] == "Observed the tested surface; the only cited condition fact is unavailable."
-    assert "execute negative result has no resolvable condition facts" in caplog.text
-    assert client.get(f"/projects/{project_id}").status_code == 200
+    assert fact["kind"] == "negative_result"
+    assert fact["test_result"] == "not_observed"
+    assert fact["test_key"] == "bounded-check"
+    assert fact["test_condition_fact_ids"] == []
+    assert fact["source_fact_ids"] == []
+    detail = client.get(f"/projects/{project_id}").json()
+    assert fact["id"] not in {item["id"] for item in detail["facts"]}
+    assert fact["id"] in {item["id"] for item in detail["attempts"]}
 
 
-def test_execute_keeps_not_observed_when_one_condition_id_survives_snapshot_filter(client, monkeypatch):
+def test_execute_attempt_keeps_surviving_condition_id(client, monkeypatch):
     project_id, fact, _ = _run_execute_response(client, monkeypatch, {
         "description": "Observed the tested surface; one cited condition fact is in the snapshot.",
         "test_result": "not_observed",
@@ -705,7 +705,9 @@ def test_execute_keeps_not_observed_when_one_condition_id_survives_snapshot_filt
     assert fact["test_question"] == "Was the behavior present?"
     assert fact["test_method"] == "Send the probe with the known-good baseline."
     assert fact["test_condition_fact_ids"] == ["origin"]
-    assert client.get(f"/projects/{project_id}").status_code == 200
+    detail = client.get(f"/projects/{project_id}").json()
+    assert fact["id"] not in {item["id"] for item in detail["facts"]}
+    assert fact["id"] in {item["id"] for item in detail["attempts"]}
 
 
 def test_execute_creates_structured_finding(client, monkeypatch):

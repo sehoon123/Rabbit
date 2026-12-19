@@ -258,7 +258,7 @@ def test_default_prompts_put_static_prefix_before_dynamic_context():
     )
 
 
-def test_partial_verification_stays_inconclusive_in_api(client: TestClient):
+def test_partial_verification_stays_inconclusive_attempt_in_api(client: TestClient):
     project_id = _create_project(client)
     with db.get_conn() as conn:
         conn.execute(
@@ -269,7 +269,9 @@ def test_partial_verification_stays_inconclusive_in_api(client: TestClient):
 
     response = client.get(f"/projects/{project_id}")
     assert response.status_code == 200
-    fact = next(item for item in response.json()["facts"] if item["id"] == "f001")
+    payload = response.json()
+    assert not [item for item in payload["facts"] if item["id"] == "f001"]
+    fact = next(item for item in payload["attempts"] if item["id"] == "f001")
     assert fact["test_result"] == "inconclusive"
     assert fact["test_result"] not in {"supported", "not_observed"}
 
@@ -532,7 +534,8 @@ def test_execute_context_uses_longer_description_limit_for_evidence_bearing_fact
     assert rendered_descriptions["f001"] == supported_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
     assert rendered_descriptions["f002"] == artifact_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
     assert rendered_descriptions["f003"] == normal_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
-    assert rendered_descriptions["f004"] == negative_description[:MAX_EVIDENCE_DESCRIPTION - len(marker)] + marker
+    assert "f004" not in rendered_descriptions
+    assert negative_description not in context
     assert rendered_descriptions["f005"] == keyword_only_description[:MAX_NORMAL_DESCRIPTION - len(marker)] + marker
 
 

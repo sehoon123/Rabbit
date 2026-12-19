@@ -3167,7 +3167,7 @@ def test_context_budgeting_utf8_compaction_and_execute_priority_order() -> None:
         project=ProjectMeta(id="proj_ko", title="Scale", status="active", created_at="2026-01-01T00:00:00Z"),
         facts=[
             Fact(id="origin", description="10.0.0.1"),
-            Fact(id="f100", description=ko_referenced_a, kind="negative_result"),
+            Fact(id="f100", description=ko_referenced_a, kind="observation"),
             Fact(id="f101", description=ko_referenced_b, kind="observation"),
         ],
         steps=[
@@ -4721,123 +4721,71 @@ def test_pi_thinking_level_passed_across_modes_and_validated(tmp_path: Path) -> 
             getattr(PiDriver(local=False), method)(bad_role_worker, "prompt", None, project_id="proj_test", execution_id="exec_test")
 
 
-def test_decision_context_stability_header_and_recent_execution_error_visibility() -> None:
-    from cairn.dispatcher.prompting import build_decision_context, fact_relevance_score
+def test_decision_context_stability_header_and_recent_attempt_history() -> None:
+    from cairn.dispatcher.prompting import build_decision_context
 
-    # 1) Healthy project with one ancient execution_error: NO # Stability header, old error still penalized.
-    healthy_facts = [
-        Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
-        Fact(id="f_old_err", description="Old transient tool error", kind="execution_error", created_at="2026-01-01T00:01:00Z"),
+    project_meta = ProjectMeta(id="proj_stability", title="Stability", status="active", created_at="2026-01-01T00:00:00Z")
+    goal = Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")
+    # Healthy: a single ancient execution_error outside the recent-attempt window.
+    healthy_attempts = [
+        Fact(id="f_old_err", description="Old transient tool error", kind="execution_error", test_result="execution_error", created_at="2026-01-01T00:01:00Z"),
         *[
-            Fact(
-                id=f"f_ok_{i:02d}",
-                description=f"Healthy observation {i}",
-                kind="observation" if i == 1 else "negative_result",
-                test_result="supported" if i == 1 else "not_observed",
-                created_at=f"2026-01-01T00:{i + 2:02d}:00Z",
-            )
-            for i in range(1, 10)
+            Fact(id=f"f_ok_{i:02d}", description=f"Verified observation {i}", kind="observation", test_result="supported", created_at=f"2026-01-01T00:{i + 2:02d}:00Z")
+            for i in range(1, 7)
         ],
     ]
     healthy_proj = ProjectDetail(
-        project=ProjectMeta(id="proj_healthy", title="Healthy", status="active", created_at="2026-01-01T00:00:00Z"),
-        facts=healthy_facts,
+        project=project_meta,
+        facts=[Fact(id="origin", description="target"), *healthy_attempts[-6:]],
+        attempts=[healthy_attempts[0]],
         steps=[],
-        goals=[Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")],
+        goals=[goal],
         hints=[],
     )
+    # Put all attempts in attempts; only supported facts remain in facts.
+    healthy_proj.facts = [Fact(id="origin", description="target"), *healthy_attempts[1:]]
     healthy_ctx = build_decision_context(healthy_proj)
     assert "# Stability:" not in healthy_ctx
-    assert fact_relevance_score(healthy_facts[1], [], healthy_proj.goals, set(), set(), set()) == -30
 
-    # 2) Recent execution_error cluster + failing open steps + inconclusive cluster:
-    #    # Stability header appears AND newest <=3 recent errors outrank stale observations,
-    #    while an ancient error outside the recent window remains penalized below stale observations.
-    degraded_facts = [
-        Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
-        Fact(id="f_ancient_err", description="Ancient tool error", kind="execution_error", created_at="2026-01-01T00:00:30Z"),
-        Fact(id="f_stale_obs", description="Stale neutral note", kind="observation", created_at="2026-01-01T00:01:00Z"),
+    # Degraded: recent attempt window has 2 execution_error and 4 inconclusive attempts.
+    attempts = [
         *[
-            Fact(
-                id=f"f_mid_{i}",
-                description=f"Middle probe {i}",
-                kind="observation",
-                created_at=f"2026-01-01T00:{2 + i:02d}:00Z",
-            )
-            for i in range(1, 6)
-        ],
-        *[
-            Fact(
-                id=f"f_inc_{i}",
-                description=f"Inconclusive target probe {i}",
-                kind="observation",
-                test_result="inconclusive",
-                created_at=f"2026-01-01T00:{10 + i:02d}:00Z",
-            )
+            Fact(id=f"f_inc_{i}", description=f"Inconclusive target probe {i}", kind="observation", test_result="inconclusive", created_at=f"2026-01-01T00:{10 + i:02d}:00Z")
             for i in range(1, 5)
         ],
-        Fact(id="f_err_1", description="Timeout waiting for service A", kind="execution_error", created_at="2026-01-01T00:20:00Z"),
-        Fact(id="f_err_2", description="Connection reset on service A", kind="execution_error", created_at="2026-01-01T00:21:00Z"),
+        Fact(id="f_err_1", description="Timeout waiting for service A", kind="execution_error", test_result="execution_error", created_at="2026-01-01T00:20:00Z"),
+        Fact(id="f_err_2", description="Connection reset on service A", kind="execution_error", test_result="execution_error", created_at="2026-01-01T00:21:00Z"),
     ]
     failing_steps = [
-        Step(
-            id="s_fail_1", from_=["origin"], description="Probe A", creator="planner",
-            created_at="2026-01-01T00:10:00Z", failure_count=1, failure_reason="timeout",
-        ),
-        Step(
-            id="s_fail_2", from_=["origin"], description="Probe B", creator="planner",
-            created_at="2026-01-01T00:11:00Z", failure_count=2, failure_reason="no_progress_kill",
-        ),
+        Step(id="s_fail_1", from_=["origin"], description="Probe A", creator="planner", created_at="2026-01-01T00:10:00Z", failure_count=1, failure_reason="timeout"),
+        Step(id="s_fail_2", from_=["origin"], description="Probe B", creator="planner", created_at="2026-01-01T00:11:00Z", failure_count=2, failure_reason="no_progress_kill"),
     ]
     degraded_proj = ProjectDetail(
         project=ProjectMeta(id="proj_degraded", title="Degraded", status="active", created_at="2026-01-01T00:00:00Z"),
-        facts=degraded_facts,
+        facts=[
+            Fact(id="origin", description="target"),
+            Fact(id="f_verified", description="Verified finding remains authoritative", kind="observation", test_result="supported", created_at="2026-01-01T00:00:30Z"),
+        ],
+        attempts=attempts,
         steps=failing_steps,
-        goals=[Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")],
+        goals=[goal],
         hints=[],
     )
     degraded_ctx = build_decision_context(degraded_proj)
     assert "# Stability:" in degraded_ctx
-    assert "2 execution_error in last 6 facts" in degraded_ctx
-    assert "4/6 recent facts inconclusive" in degraded_ctx
+    assert "2 execution_error in last 6 attempts" in degraded_ctx
+    assert "4/6 recent attempts inconclusive" in degraded_ctx
     assert "2 open steps with failures" in degraded_ctx
-    # Recent errors outrank stale neutral observations, while ancient errors stay penalized below them.
-    assert degraded_ctx.index("f_err_2") < degraded_ctx.index("f_stale_obs")
-    assert degraded_ctx.index("f_err_1") < degraded_ctx.index("f_stale_obs")
-    assert degraded_ctx.index("f_stale_obs") < degraded_ctx.index("f_ancient_err")
-
-    # 3) Verify <=3 cap on recent_error_fact_ids: with 4 execution_errors inside the recent 8-fact
-    #    window, only the 3 newest get +15 above f_stale_obs; the 4th falls back to -30 below it.
-    four_err_facts = [
-        Fact(id="origin", description="target", created_at="2026-01-01T00:00:00Z"),
-        Fact(id="f_stale_obs", description="Stale neutral note", kind="observation", created_at="2026-01-01T00:01:00Z"),
-        *[
-            Fact(
-                id=f"f_fill_{i}",
-                description=f"Filler obs {i}",
-                kind="observation",
-                created_at=f"2026-01-01T00:{2 + i:02d}:00Z",
-            )
-            for i in range(1, 9)
-        ],
-        Fact(id="f_e1_oldest_recent", description="Err 1", kind="execution_error", created_at="2026-01-01T00:20:00Z"),
-        Fact(id="f_e2", description="Err 2", kind="execution_error", created_at="2026-01-01T00:21:00Z"),
-        Fact(id="f_e3", description="Err 3", kind="execution_error", created_at="2026-01-01T00:22:00Z"),
-        Fact(id="f_e4_newest", description="Err 4", kind="execution_error", created_at="2026-01-01T00:23:00Z"),
-    ]
-    four_err_proj = ProjectDetail(
-        project=ProjectMeta(id="proj_4err", title="4Err", status="active", created_at="2026-01-01T00:00:00Z"),
-        facts=four_err_facts,
-        steps=[],
-        goals=[Goal(id="g001", description="Audit target", created_at="2026-01-01T00:00:00Z")],
-        hints=[],
-    )
-    four_err_ctx = build_decision_context(four_err_proj)
-    assert four_err_ctx.index("f_e4_newest") < four_err_ctx.index("f_stale_obs")
-    assert four_err_ctx.index("f_e3") < four_err_ctx.index("f_stale_obs")
-    assert four_err_ctx.index("f_e2") < four_err_ctx.index("f_stale_obs")
-    assert four_err_ctx.index("f_stale_obs") < four_err_ctx.index("f_e1_oldest_recent")
-
+    assert "Timeout waiting for service A" not in degraded_ctx
+    assert "Connection reset on service A" not in degraded_ctx
+    assert "Inconclusive target probe" not in degraded_ctx
+    assert "Verified finding remains authoritative" in degraded_ctx
+    # Attempts are not evidence and are not rendered as Key Facts or Full Fact pointers.
+    key_block = degraded_ctx.split("# Key Facts", 1)[1]
+    assert "f_verified" in key_block
+    assert "f_err_1" not in key_block
+    assert "f_err_2" not in key_block
+    assert "Full Fact: fact/f_err" not in degraded_ctx
 
 def test_default_prompts_and_agents_preserve_target_availability_without_overfit() -> None:
     from cairn.dispatcher.prompting import load_prompt

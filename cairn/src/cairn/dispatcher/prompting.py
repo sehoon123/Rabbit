@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from cairn.server.models import is_informational_finding_kind
+from cairn.server.models import is_attempt_fact, is_informational_finding_kind
 
 
 PROMPT_GROUP_ALIASES: dict[str, str] = {
@@ -41,9 +41,6 @@ EXECUTE_FINDINGS_MAX_BYTES = 12 * 1024
 _INTERIM_MILESTONE_MAX_ITEMS = 8
 _INTERIM_MILESTONE_DESC_MAX_CHARS = 800
 _INTERIM_MILESTONE_BYTE_BUDGET = 10 * 1024
-_DECISION_TEST_LEDGER_WINDOW = 12
-_DECISION_TEST_LEDGER_MAX_BYTES = 8 * 1024
-_DECISION_TEST_LEDGER_ROW_MAX_BYTES = 300
 _DECISION_FOUNDATIONAL_FACT_LIMIT = 8
 EXECUTE_UNREF_CAP_FACT_MAX_BYTES = 20 * 1024
 EXECUTE_UNREF_CAP_FACT_MAX_COUNT = 8
@@ -212,227 +209,6 @@ def _interim_milestone_section(
     return "\n".join(lines) + "\n"
 
 
-
-def _ledger_inline(value: Any) -> str:
-    return (
-        " ".join(str(value).split())
-        .replace('"', "'")
-        .replace("[", "(")
-        .replace("]", ")")
-    )
-
-
-def _ledger_text(value: Any, max_bytes: int) -> str:
-    if value is None:
-        return ""
-    text = _ledger_inline(value)
-    if not text:
-        return ""
-    return _truncate_utf8(text, max_bytes, "... [truncated]")
-
-
-def _ledger_conditions(value: Any, max_bytes: int) -> str:
-    if not isinstance(value, list):
-        return ""
-    ids = [
-        cleaned
-        for item in value
-        if isinstance(item, str) and (cleaned := _ledger_inline(item))
-    ]
-    if not ids:
-        return ""
-    rendered: list[str] = []
-    for index, condition_id in enumerate(ids):
-        sep = ", " if rendered else ""
-        addition = sep + condition_id
-        remaining = len(ids) - index
-        suffix = "" if remaining == 1 else f", ... +{remaining - 1} omitted"
-        candidate = "[" + "".join(rendered) + addition + "]"
-        if len(candidate.encode("utf-8")) + len(suffix.encode("utf-8")) <= max_bytes:
-            rendered.append(addition)
-            continue
-        if rendered:
-            fitted = "[" + "".join(rendered) + f", ... +{remaining} omitted]"
-            if len(fitted.encode("utf-8")) <= max_bytes:
-                return fitted
-        return f"[... +{remaining} omitted]"
-    return "[" + "".join(rendered) + "]"
-
-
-def _negative_test_row(fact) -> str:
-    fid = str(getattr(fact, "id", "") or "")
-    test_result = _ledger_text(getattr(fact, "test_result", None) or "-", 16) or "-"
-    fid_display = _ledger_text(fid, 64) or "-"
-    prefix = f"- {fid_display} [{test_result}]"
-    pointer = ""
-    ref = _full_fact_ref(fid)
-    if ref is not None:
-        pointer = f" [Full Fact: {ref}]"
-    key = getattr(fact, "test_key", None)
-    question = getattr(fact, "test_question", None)
-    method = getattr(fact, "test_method", None)
-    raw_conditions = getattr(fact, "test_condition_fact_ids", None)
-    condition_ids = (
-        [item.strip() for item in raw_conditions if isinstance(item, str) and item.strip()]
-        if isinstance(raw_conditions, list)
-        else []
-    )
-    missing: list[str] = []
-    if not isinstance(key, str) or not key.strip():
-        missing.append("key")
-    if not isinstance(question, str) or not question.strip():
-        missing.append("question")
-    if not isinstance(method, str) or not method.strip():
-        missing.append("method")
-    if not condition_ids:
-        missing.append("conditions")
-    pieces: list[str] = []
-    if missing:
-        pieces.append("missing=" + ",".join(missing))
-    if isinstance(key, str) and key.strip():
-        pieces.append("key=" + _ledger_text(key.strip(), 20))
-    if isinstance(question, str) and question.strip():
-        pieces.append('q="' + _ledger_text(question.strip(), 35) + '"')
-    if isinstance(method, str) and method.strip():
-        pieces.append('method="' + _ledger_text(method.strip(), 55) + '"')
-    conditions = _ledger_conditions(condition_ids, 35)
-    if conditions:
-        pieces.append("conditions=" + conditions)
-    excerpt = _ledger_text(getattr(fact, "description", "") or "", 40)
-    if excerpt:
-        pieces.append('excerpt="' + excerpt + '"')
-
-    def assemble(parts: list[str]) -> str:
-        if not parts:
-            return prefix + pointer
-        return f"{prefix} {' '.join(parts)}{pointer}"
-
-    row = assemble(pieces)
-    if len(row.encode("utf-8")) <= _DECISION_TEST_LEDGER_ROW_MAX_BYTES:
-        return row
-    # Preserve identity and pointer; trim optional display fields if a huge ID overflows.
-    omitted_note = "[fields omitted]"
-    if pieces and pieces[-1].startswith('excerpt="'):
-        pieces = pieces[:-1]
-        row = assemble(pieces + [omitted_note])
-        if len(row.encode("utf-8")) <= _DECISION_TEST_LEDGER_ROW_MAX_BYTES:
-            return row
-    for stop in (4, 3, 2, 1):
-        candidate = assemble(pieces[:stop] + [omitted_note])
-        if len(candidate.encode("utf-8")) <= _DECISION_TEST_LEDGER_ROW_MAX_BYTES:
-            return candidate
-    fallback = assemble([omitted_note])
-    if len(fallback.encode("utf-8")) <= _DECISION_TEST_LEDGER_ROW_MAX_BYTES:
-        return fallback
-    return _truncate_utf8(
-        prefix,
-        max(1, _DECISION_TEST_LEDGER_ROW_MAX_BYTES - len(pointer.encode("utf-8"))),
-        "...",
-    ) + pointer
-
-
-def _render_negative_test_ledger(
-    normal_facts: list, max_bytes: int | None = None,
-) -> tuple[str, set[str]]:
-    ledger_limit = _DECISION_TEST_LEDGER_MAX_BYTES if max_bytes is None else max_bytes
-    dedup: dict[str, tuple[int, Any]] = {}
-    for index, fact in enumerate(normal_facts):
-        if getattr(fact, "id", None) == "origin":
-            continue
-        if getattr(fact, "test_result", None) not in {"not_observed", "inconclusive"}:
-            continue
-        if getattr(fact, "interim", False):
-            continue
-        dedup.setdefault(fact.id, (index, fact))
-    eligible = sorted(
-        dedup.values(),
-        key=lambda item: (getattr(item[1], "created_at", None) or "", item[0]),
-    )
-    if not eligible:
-        return "", set()
-    total = len(eligible)
-    oldest = eligible[:_DECISION_TEST_LEDGER_WINDOW]
-    selected_ids = {fact.id for _, fact in oldest}
-    selected_keys = {
-        fact.test_key.strip()
-        for _, fact in oldest
-        if isinstance(getattr(fact, "test_key", None), str) and fact.test_key.strip()
-    }
-    newest: list[tuple[int, Any]] = []
-    for item in reversed(eligible):
-        fact = item[1]
-        if fact.id in selected_ids:
-            continue
-        key = getattr(fact, "test_key", None)
-        key = key.strip() if isinstance(key, str) and key.strip() else None
-        if key is not None and key in selected_keys:
-            continue
-        newest.append(item)
-        selected_ids.add(fact.id)
-        if key is not None:
-            selected_keys.add(key)
-        if len(newest) >= _DECISION_TEST_LEDGER_WINDOW:
-            break
-    sample = sorted(
-        oldest + newest,
-        key=lambda item: (getattr(item[1], "created_at", None) or "", item[0]),
-    )
-    scope = (
-        "# Negative / Uncertain Tests (bounded sample: oldest 12 + newest 12; "
-        "not_observed retires only tested conditions; inconclusive rules out nothing)\n"
-        "Missing metadata is shown per field, cannot be verified from metadata, "
-        "and does not change recorded test_result.\n"
-    )
-    sample_count = len(sample)
-    outside_count = total - sample_count
-
-    def footer(shown: int) -> str:
-        omitted_sample = sample_count - shown
-        return (
-            f"_Bounded sample: showing {shown} of {total} negative/uncertain tests; "
-            f"{outside_count} outside oldest/newest sample"
-            + (f"; {omitted_sample} sampled rows omitted by byte cap" if omitted_sample else "")
-            + "._"
-        )
-
-    row_budget = ledger_limit - len(scope.encode("utf-8")) - 300
-    if row_budget <= 0:
-        return "", set()
-    left = 0
-    right = sample_count - 1
-    admission_order: list[int] = []
-    while left <= right:
-        admission_order.append(left)
-        left += 1
-        if left <= right:
-            admission_order.append(right)
-            right -= 1
-    admitted: dict[int, str] = {}
-    used = 0
-    for idx in admission_order:
-        row = _negative_test_row(sample[idx][1])
-        row_bytes = len((row + "\n").encode("utf-8"))
-        if used + row_bytes > row_budget:
-            continue
-        admitted[idx] = row
-        used += row_bytes
-    if not admitted:
-        return "", set()
-    indices = sorted(admitted)
-    while indices:
-        rendered_rows = [admitted[idx] for idx in indices]
-        section = (
-            scope
-            + "\n".join(rendered_rows)
-            + "\n"
-            + footer(len(rendered_rows))
-            + "\n"
-        )
-        if len(section.encode("utf-8")) <= ledger_limit:
-            fact_ids = {sample[idx][1].id for idx in indices}
-            return section, fact_ids
-        indices.pop()
-    return "", set()
 
 
 def fact_relevance_score(
@@ -857,6 +633,15 @@ def build_execute_context(
     ledger, byte_limit = _ledger_and_body_budget(capabilities, byte_limit)
     if byte_limit <= 0:
         return ledger
+    # Only authoritative evidence enters Execute context. Attempts remain Step history.
+    evidence_facts = [fact for fact in project.facts if not is_attempt_fact(fact)]
+    attempt_ids = {
+        fact.id for fact in [
+            *(getattr(project, "attempts", None) or []),
+            *[fact for fact in project.facts if is_attempt_fact(fact)],
+        ]
+        if getattr(fact, "id", None)
+    }
     hints = operator_context(project)
     active_goal_description = "\n".join(
         goal.description
@@ -880,7 +665,7 @@ def build_execute_context(
     lines.append(f"\n# Current Step: {getattr(step, 'id', 'unknown')}")
     lines.append(f"Description: {getattr(step, 'description', '')}")
 
-    origin_text = next((fact.description for fact in project.facts if fact.id == "origin"), "")
+    origin_text = next((fact.description for fact in evidence_facts if fact.id == "origin"), "")
     max_origin_bytes = max(256, byte_limit // 4)
     if len(origin_text.encode("utf-8")) > max_origin_bytes:
         origin_text = _truncate_utf8(origin_text, max_origin_bytes)
@@ -922,7 +707,10 @@ def build_execute_context(
             for s_line in step_lines:
                 append_within_budget(s_line, open_steps_slice_limit)
 
-    project_findings = getattr(project, "findings", None) or []
+    project_findings = [
+        f for f in (getattr(project, "findings", None) or [])
+        if getattr(f, "fact_id", None) not in attempt_ids
+    ]
     actionable_findings = [f for f in project_findings if not _is_informational_finding(f)]
     diverse_findings = _rank_diverse_findings(actionable_findings, limit=15, newest_reserve=3)
     if diverse_findings:
@@ -972,7 +760,7 @@ def build_execute_context(
                 )
 
     from_ids = set(getattr(step, "from_", None) or [])
-    direct_facts = [fact for fact in project.facts if fact.id in from_ids]
+    direct_facts = [fact for fact in evidence_facts if fact.id in from_ids]
     related_facts = list(direct_facts)
     related_fact_ids = {fact.id for fact in related_facts}
 
@@ -983,7 +771,7 @@ def build_execute_context(
     }
     first_hop_facts = [
         fact
-        for fact in project.facts
+        for fact in evidence_facts
         if fact.id in condition_ids and fact.id not in related_fact_ids
     ]
     for fact in first_hop_facts:
@@ -995,20 +783,20 @@ def build_execute_context(
         for fact in first_hop_facts
         for condition_id in (fact.test_condition_fact_ids or [])
     }
-    for fact in project.facts:
+    for fact in evidence_facts:
         if fact.id in second_hop_ids and fact.id not in related_fact_ids:
             related_facts.append(fact)
             related_fact_ids.add(fact.id)
 
     related_keys = {fact.test_key for fact in direct_facts if fact.test_key}
     if related_keys:
-        for fact in project.facts:
+        for fact in evidence_facts:
             if fact.test_key in related_keys and fact.id not in related_fact_ids:
                 related_facts.append(fact)
                 related_fact_ids.add(fact.id)
 
     recent_facts = sorted(
-        project.facts,
+        evidence_facts,
         key=lambda fact: fact.created_at or "",
         reverse=True,
     )[:10]
@@ -1020,7 +808,7 @@ def build_execute_context(
     # Pull in deduplicated actionable capability Facts newest-first under a bounded sub-budget
     # AFTER direct/hop/recent facts so stale or prose-scoped capability histories never bloat Execute.
     # 'other' capabilities remain visible in the # Acquired Capabilities ledger without auto-inlining.
-    fact_by_id = {fact.id: fact for fact in project.facts}
+    fact_by_id = {fact.id: fact for fact in evidence_facts}
     known_fact_ids = set(fact_by_id)
     deduped_caps = _dedup_capabilities(capabilities)
     actionable_cap_fact_ids: set[str] = set()
@@ -1048,7 +836,7 @@ def build_execute_context(
     for fact in related_facts:
         description_limit = (
             MAX_EVIDENCE_DESCRIPTION
-            if (is_evidence_bearing(fact) or fact.kind == "negative_result" or fact.id in actionable_cap_fact_ids)
+            if (is_evidence_bearing(fact) or fact.id in actionable_cap_fact_ids)
             else MAX_NORMAL_DESCRIPTION
         )
         description = _truncate_preserving_pointer(
@@ -1085,7 +873,7 @@ def build_execute_context(
             shown += 1
 
     if shown < total_relevant:
-        append_within_budget(f"({len(project.facts)} facts total, showing {shown})")
+        append_within_budget(f"({len(evidence_facts)} facts total, showing {shown})")
 
     context = hints + "\n".join(lines)
     if len(context.encode("utf-8")) > byte_limit:
@@ -1106,7 +894,6 @@ def build_decision_context(
     recovery_attempts: int = 3,
     prompt_group: str = "default",
     compacted_fact_ids: set[str] | None = None,
-    strategic_review: bool = False,
 ) -> str:
     """Build a bounded, relevance-ranked context for the Decide prompt.
 
@@ -1115,8 +902,9 @@ def build_decision_context(
     goals, open steps, and facts referenced by those steps are retained.
     Remaining facts are packed by relevance, with newer facts winning score ties.
     When `compacted_fact_ids` is provided, it receives the IDs of every Fact
-    whose `[Full Fact: ...]` pointer is actually rendered in the final context
-    (compacted selected Facts and rendered negative/uncertain ledger Facts).
+    whose `[Full Fact: ...]` pointer is actually rendered in the final context.
+    Execution attempts are never Facts; only Step history and aggregate stability
+    signals expose them.
     """
     if byte_limit <= 0:
         raise ValueError("decision context byte limit must be positive")
@@ -1125,6 +913,18 @@ def build_decision_context(
     ledger, byte_limit = _ledger_and_body_budget(capabilities, byte_limit)
     if byte_limit <= 0:
         return ledger
+    all_facts = list(getattr(project, "facts", None) or [])
+    evidence_facts = [fact for fact in all_facts if not is_attempt_fact(fact)]
+    attempt_by_id: dict[str, Any] = {}
+    for fact in [
+        *(getattr(project, "attempts", None) or []),
+        *[fact for fact in all_facts if is_attempt_fact(fact)],
+    ]:
+        fact_id = getattr(fact, "id", None)
+        if fact_id and fact_id not in attempt_by_id:
+            attempt_by_id[fact_id] = fact
+    attempt_facts = list(attempt_by_id.values())
+    attempt_ids = set(attempt_by_id)
     active_goals = [goal for goal in project.goals if goal.status == "active"]
     active_goal_ids = {goal.id for goal in active_goals}
     open_steps = [
@@ -1172,9 +972,9 @@ def build_decision_context(
             f"# Liveness: no graph changes (new Facts, Step outcomes) in the last "
             f"{int(graph_age_seconds)}s\n"
         )
-    known_fact_ids = {fact.id for fact in project.facts}
-    interim_facts = [fact for fact in project.facts if getattr(fact, "interim", False)]
-    normal_facts = [fact for fact in project.facts if not getattr(fact, "interim", False)]
+    known_fact_ids = {fact.id for fact in evidence_facts}
+    interim_facts = [fact for fact in evidence_facts if getattr(fact, "interim", False)]
+    normal_facts = [fact for fact in evidence_facts if not getattr(fact, "interim", False)]
     deduped_caps = _dedup_capabilities(capabilities)
     capability_fact_ids = {
         ref
@@ -1184,7 +984,9 @@ def build_decision_context(
         if ref is not None
     }
     actionable_findings_all = [
-        f for f in (getattr(project, "findings", None) or ()) if not _is_informational_finding(f)
+        f for f in (getattr(project, "findings", None) or ())
+        if not _is_informational_finding(f)
+        and getattr(f, "fact_id", None) not in attempt_ids
     ]
     breakthrough_fact_ids = set(capability_fact_ids)
     for cap in (capabilities or ()):
@@ -1204,7 +1006,6 @@ def build_decision_context(
         ((idx, fact) for idx, fact in enumerate(normal_facts) if fact.id != "origin"),
         key=lambda item: (item[1].created_at or "", item[0]),
     )
-    ledger_fact_ids: set[str] = set()
     foundational_facts: list = []
     stagnant_streak = 0
     for _, fact in reversed(non_origin_facts):
@@ -1216,20 +1017,27 @@ def build_decision_context(
             f"# Progress: 0 new actionable findings or capabilities in the last "
             f"{stagnant_streak} facts\n"
         )
-    recent_stability_window = non_origin_facts[-_STABILITY_RECENT_FACT_WINDOW:]
-    recent_exec_errors = sum(1 for _, f in recent_stability_window if f.kind == "execution_error")
+    recent_stability_window = sorted(
+        attempt_facts,
+        key=lambda fact: (getattr(fact, "created_at", None) or "", getattr(fact, "id", "") or ""),
+    )[-_STABILITY_RECENT_FACT_WINDOW:]
+    recent_exec_errors = sum(
+        1 for f in recent_stability_window
+        if getattr(f, "kind", None) == "execution_error"
+        or getattr(f, "test_result", None) == "execution_error"
+    )
     recent_inconclusive = sum(
-        1 for _, f in recent_stability_window if getattr(f, "test_result", None) == "inconclusive"
+        1 for f in recent_stability_window if getattr(f, "test_result", None) == "inconclusive"
     )
     failing_open_steps = [s for s in open_steps if (getattr(s, "failure_count", None) or 0) >= 1]
     stability_bits: list[str] = []
     if recent_exec_errors >= 2:
         stability_bits.append(
-            f"{recent_exec_errors} execution_error in last {len(recent_stability_window)} facts"
+            f"{recent_exec_errors} execution_error in last {len(recent_stability_window)} attempts"
         )
     if recent_inconclusive >= 4:
         stability_bits.append(
-            f"{recent_inconclusive}/{len(recent_stability_window)} recent facts inconclusive"
+            f"{recent_inconclusive}/{len(recent_stability_window)} recent attempts inconclusive"
         )
     if len(failing_open_steps) >= 2:
         reasons = Counter((getattr(s, "failure_reason", None) or "failed") for s in failing_open_steps)
@@ -1248,7 +1056,7 @@ def build_decision_context(
             "Push confirmed chains deep first, then systematically cover remaining attack surface before concluding.\n"
         )
 
-    origin = next((fact.description for fact in project.facts if fact.id == "origin"), "")
+    origin = next((fact.description for fact in evidence_facts if fact.id == "origin"), "")
     project_section = _decision_section(
         "Project",
         {
@@ -1285,7 +1093,10 @@ def build_decision_context(
         )[-10:]
         closed_lines = ["# Recent Completed / Abandoned Steps"]
         for s in recent_closed:
-            status_tag = f"-> {s.to}" if s.to else "abandoned"
+            if s.to:
+                status_tag = "-> attempt" if s.to in attempt_ids else f"-> {s.to}"
+            else:
+                status_tag = "abandoned"
             closed_lines.append(f"- {s.id} ({status_tag}): {s.description[:160]}")
         step_sections.append("\n".join(closed_lines) + "\n")
     steps_section = "\n".join(step_sections)
@@ -1302,7 +1113,12 @@ def build_decision_context(
             for idx, (finding, _, _) in enumerate(diverse_decide_findings):
                 sev = getattr(finding, "severity", "info") or "info"
                 loc = f" @ {finding.location}" if getattr(finding, "location", None) else ""
-                fact_ref = f" (fact={finding.fact_id})" if getattr(finding, "fact_id", None) else ""
+                finding_fact_id = getattr(finding, "fact_id", None)
+                fact_ref = (
+                    f" (fact={finding_fact_id})"
+                    if isinstance(finding_fact_id, str) and finding_fact_id in known_fact_ids
+                    else ""
+                )
                 ver = f" — {finding.verification}" if finding.verification else ""
                 line_prefix = f"- [{sev}] {finding.title}{loc}{ver}{fact_ref}: "
                 already_skipped = idx - shown_findings
@@ -1328,40 +1144,17 @@ def build_decision_context(
                     finding_lines.append(f"- ... (+{omitted_total} additional findings omitted)")
                 findings_section = "\n".join(finding_lines) + "\n"
     interim_section = _interim_milestone_section(interim_facts, project.steps, referenced_fact_ids)
-    if compact_facts and strategic_review:
-        header += (
-            "# Strategic Evidence Review (checkpoint)\n"
-            "Audit the Negative / Uncertain Tests ledger (if present) and pinned foundational facts for conclusions "
-            "whose probe, control, tested path, conditions, or supporting assumptions are missing, weak, "
-            "stale, or contradicted by newer evidence. Use shown [Full Fact: ...] pointers when the excerpt "
-            "is insufficient or before challenging a prior probe; do not read every pointer. If reconsidering "
-            "a conclusion, cite the relevant Fact IDs in `from` and state what differs (new condition, method, "
-            "or why the prior probe was invalid), preferring one discriminating Step over broad re-testing. "
-            "Never repeat a weak probe unchanged. If no sound change is warranted, return the normal no-op or "
-            "ordinary decision.\n"
-        )
     key_facts_heading = "# Key Facts (by relevance, budget-limited)\n"
     base_prefix = (
         header + operator_context(project) + project_section + goals_section + steps_section + findings_section
         + interim_section
     )
-    ledger_section = ""
-    if compact_facts:
-        available_for_ledger = min(
-            _DECISION_TEST_LEDGER_MAX_BYTES,
-            max(0, byte_limit - len((base_prefix + key_facts_heading).encode("utf-8"))),
-        )
-        ledger_section, ledger_fact_ids = _render_negative_test_ledger(
-            normal_facts, max_bytes=available_for_ledger,
-        )
-        for _, fact in non_origin_facts:
-            if fact.id in ledger_fact_ids:
-                continue
-            if getattr(fact, "test_result", None) == "supported":
-                foundational_facts.append(fact)
-                if len(foundational_facts) >= _DECISION_FOUNDATIONAL_FACT_LIMIT:
-                    break
-    prefix = base_prefix + ledger_section + key_facts_heading
+    for _, fact in non_origin_facts:
+        if getattr(fact, "test_result", None) == "supported":
+            foundational_facts.append(fact)
+            if len(foundational_facts) >= _DECISION_FOUNDATIONAL_FACT_LIMIT:
+                break
+    prefix = base_prefix + key_facts_heading
 
     recent_fact_ids = {
         fact.id
@@ -1417,12 +1210,10 @@ def build_decision_context(
         )
     fact_sizes = {fact_id: len(text.encode("utf-8")) for fact_id, text in rendered_facts.items()}
     total_kind_counts = Counter(fact.kind for fact in normal_facts)
-    effective_fact_cap = max(
-        0, DECISION_CONTEXT_FACT_CAP - (len(ledger_fact_ids) if compact_facts else 0)
-    )
+    effective_fact_cap = DECISION_CONTEXT_FACT_CAP
     selected = [
         fact for _, fact in ranked_facts
-        if fact.id in referenced_fact_ids and fact.id not in ledger_fact_ids
+        if fact.id in referenced_fact_ids
     ][:effective_fact_cap]
     selected_ids = {fact.id for fact in selected}
     for fact in foundational_facts:
@@ -1494,7 +1285,7 @@ def build_decision_context(
             prefix_size = len(prefix.encode("utf-8"))
 
     for _, fact in ranked_facts:
-        if fact.id in selected_ids or fact.id in ledger_fact_ids:
+        if fact.id in selected_ids:
             continue
         if len(selected) >= effective_fact_cap:
             break  # Fact count cap reached
@@ -1518,11 +1309,6 @@ def build_decision_context(
             fact.id for fact in selected
             if fact.id in compacted_preview_ids and _full_fact_ref(fact.id) is not None
         )
-        if compact_facts:
-            compacted_fact_ids.update(
-                fact_id for fact_id in ledger_fact_ids
-                if _full_fact_ref(fact_id) is not None
-            )
 
     rendered = (
         prefix

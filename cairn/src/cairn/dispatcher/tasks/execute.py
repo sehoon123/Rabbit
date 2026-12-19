@@ -966,28 +966,12 @@ def run_execute_task(config, client, manager, project, graph, step, worker, canc
                         if known_fact_ids
                         else list(raw_condition_ids)
                     )
-                    if test_result == "not_observed" and not condition_ids:
-                        LOG.warning(
-                            "execute negative result has no resolvable condition facts after snapshot filter; "
-                            "downgraded to inconclusive project=%s step=%s",
-                            project.project.id, step.id,
-                        )
-                        test_result = "inconclusive"
-                        test = None
-                    else:
-                        test = {
-                            "key": test_data.get("key"),
-                            "question": test_data.get("question"),
-                            "method": test_data.get("method"),
-                            "condition_fact_ids": condition_ids,
-                        }
-                elif test_result == "not_observed":
-                    LOG.warning(
-                        "execute negative result missing test metadata after validation; "
-                        "downgraded to inconclusive project=%s step=%s",
-                        project.project.id, step.id,
-                    )
-                    test_result = "inconclusive"
+                    test = {
+                        "key": test_data.get("key"),
+                        "question": test_data.get("question"),
+                        "method": test_data.get("method"),
+                        "condition_fact_ids": condition_ids,
+                    }
 
                 fact_kind = "observation"
                 if test_result == "not_observed":

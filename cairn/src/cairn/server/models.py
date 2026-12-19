@@ -10,6 +10,22 @@ CapabilityType = Literal["credential", "token", "session", "host_access", "key",
 CapabilityStatus = Literal["active", "revoked", "expired"]
 
 
+ATTEMPT_TEST_RESULTS: frozenset[str] = frozenset({"not_observed", "inconclusive", "execution_error"})
+ATTEMPT_FACT_KINDS: frozenset[str] = frozenset({"negative_result", "execution_error"})
+
+
+def is_attempt_outcome(test_result: str | None, kind: str | None = None) -> bool:
+    """Return True for execution attempts that are history, not authoritative evidence."""
+    return test_result in ATTEMPT_TEST_RESULTS or kind in ATTEMPT_FACT_KINDS
+
+
+def is_attempt_fact(fact: object) -> bool:
+    return is_attempt_outcome(
+        getattr(fact, "test_result", None),
+        getattr(fact, "kind", None),
+    )
+
+
 def fact_kind_for_test_result(test_result: TestResult | None) -> FactKind:
     if test_result == "not_observed":
         return "negative_result"
@@ -159,6 +175,7 @@ class ProjectDetail(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project: ProjectMeta
     facts: list[Fact]
+    attempts: list[Fact] = Field(default_factory=list)
     steps: list[Step]
     goals: list[Goal]
     findings: list[Finding] = Field(default_factory=list)

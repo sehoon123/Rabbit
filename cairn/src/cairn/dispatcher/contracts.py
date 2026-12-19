@@ -276,28 +276,6 @@ def _normalize_finding(raw: dict[str, Any]) -> dict[str, Any] | None:
     return validated
 
 
-def _negative_test_missing_fields(raw_test: Any) -> list[str]:
-    """Return missing/invalid structural fields for a negative result's test record."""
-    if not isinstance(raw_test, dict):
-        return ["test"]
-    missing: list[str] = []
-    for field in ("key", "question", "method"):
-        value = raw_test.get(field)
-        if not isinstance(value, str) or not value.strip():
-            missing.append(field)
-    condition = raw_test.get("condition_fact_ids")
-    if isinstance(condition, str):
-        if not condition.strip():
-            missing.append("condition_fact_ids")
-    elif isinstance(condition, list):
-        if not condition or any(
-            not isinstance(item, str) or not item.strip() for item in condition
-        ):
-            missing.append("condition_fact_ids")
-    else:
-        missing.append("condition_fact_ids")
-    return missing
-
 
 def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     accepted, data = _unwrap_wrapped_payload(payload)
@@ -348,15 +326,6 @@ def validate_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, An
             result["test_result"] = normalized_tr
 
     raw_test = data.get("test")
-    if result.get("test_result") == "not_observed":
-        missing_fields = _negative_test_missing_fields(raw_test)
-        if missing_fields:
-            LOG.warning(
-                "execute negative result metadata incomplete; downgraded to inconclusive missing=%s",
-                ",".join(missing_fields),
-            )
-            result["test_result"] = "inconclusive"
-            raw_test = None
     if isinstance(raw_test, dict):
         key = raw_test.get("key")
         question = raw_test.get("question")

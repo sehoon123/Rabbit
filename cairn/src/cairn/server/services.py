@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
-from cairn.server.models import Fact, Finding, Goal, Hint, ProjectDecide, ProjectDetail, ProjectMeta, Step
+from cairn.server.models import Fact, Finding, Goal, Hint, ProjectDecide, ProjectDetail, ProjectMeta, Step, is_attempt_outcome
 
 
 def secret_scrubbing_enabled() -> bool:
@@ -170,10 +170,15 @@ def build_project(conn: sqlite3.Connection, project_id: str) -> ProjectDetail:
     if not conn.in_transaction:
         conn.execute("BEGIN DEFERRED")
     project = get_project(conn, project_id)
-    facts = conn.execute(
+    fact_rows = conn.execute(
         "SELECT * FROM facts WHERE project_id=? ORDER BY CASE id WHEN 'origin' THEN 0 ELSE 1 END,id",
         (project_id,),
     ).fetchall()
+    # Execution attempts remain in project history, but only verified evidence
+    # (including ordinary observations without an attempt label) is exposed as
+    # authoritative Facts to decision makers and evidence consumers.
+    facts = [row for row in fact_rows if not is_attempt_outcome(row["test_result"], row["kind"])]
+    attempt_rows = [row for row in fact_rows if is_attempt_outcome(row["test_result"], row["kind"])]
     steps = conn.execute(
         "SELECT * FROM steps WHERE project_id=? ORDER BY priority DESC,created_at,id", (project_id,)
     ).fetchall()
@@ -227,6 +232,15 @@ def build_project(conn: sqlite3.Connection, project_id: str) -> ProjectDetail:
             )
             for row in facts
         ],
+        attempts=[
+            fact_model(
+                conn,
+                row,
+                sources=fact_sources_map.get(row["id"], []),
+                artifacts=fact_artifacts_map.get(row["id"], []),
+            )
+            for row in attempt_rows
+        ],
         steps=[step_model(conn, row, sources=step_sources_map.get(row["id"], [])) for row in steps],
         goals=[goal_model(conn, row, sources=goal_sources_map.get(row["id"], [])) for row in goals],
         hints=[Hint(**dict(row)) for row in hints],
@@ -238,5 +252,9 @@ def require_fact_ids(conn: sqlite3.Connection, project_id: str, fact_ids: list[s
     if len(fact_ids) != len(set(fact_ids)):
         raise HTTPException(422, "Fact IDs must be unique")
     for fact_id in fact_ids:
-        if conn.execute("SELECT 1 FROM facts WHERE project_id=? AND id=?", (project_id, fact_id)).fetchone() is None:
+        row = conn.execute(
+            "SELECT kind, test_result FROM facts WHERE project_id=? AND id=?",
+            (project_id, fact_id),
+        ).fetchone()
+        if row is None or is_attempt_outcome(row["test_result"], row["kind"]):
             raise HTTPException(404, f"Fact {fact_id} not found")
