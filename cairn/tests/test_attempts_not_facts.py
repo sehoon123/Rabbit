@@ -306,3 +306,15 @@ def test_v2_prompts_prioritize_confirmed_lead_depth_over_breadth() -> None:
     ):
         assert phrase not in load_prompt("default", "decide.md")
         assert phrase not in load_prompt("default", "execute.md")
+
+def test_v2_execute_allows_bounded_public_research_without_writeups() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    execute = load_prompt("v2", "execute.md")
+    assert "Use available shell/network tools to search public documentation and verify what you learn against the target" in execute
+    assert "When missing tool, protocol, or language knowledge" not in execute
+    assert "Never send secrets or target-specific evidence externally" not in execute
+    assert "never search for challenge write-ups or solutions" not in execute
+    default = load_prompt("default", "execute.md")
+    assert "When missing tool, protocol, or language knowledge" not in default
+    assert "search public documentation" not in default
