@@ -311,7 +311,7 @@ def test_v2_execute_allows_bounded_public_research_without_writeups() -> None:
     from cairn.dispatcher.prompting import load_prompt
 
     execute = load_prompt("v2", "execute.md")
-    assert "Use available shell/network tools to search public documentation and verify what you learn against the target" in execute
+    assert "Use available shell/network tools to search public documentation, use relevant open-source tooling when appropriate, and validate findings against the target" in execute
     assert "When missing tool, protocol, or language knowledge" not in execute
     assert "Never send secrets or target-specific evidence externally" not in execute
     assert "never search for challenge write-ups or solutions" not in execute
