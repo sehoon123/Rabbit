@@ -1267,7 +1267,7 @@ def test_b4_decision_context_recent_closed_steps_sorted_chronologically_not_by_p
         Step(
             id="s_newest_high", from_=["origin"], to="f001", description="Newest high priority exploit",
             priority=5, creator="planner", created_at="2026-01-01T00:00:00Z",
-            concluded_at="2026-01-01T00:20:00Z",
+            concluded_at="2026-01-01T00:35:00Z",
         ),
         *[
             Step(
@@ -1275,7 +1275,7 @@ def test_b4_decision_context_recent_closed_steps_sorted_chronologically_not_by_p
                 priority=0, creator="planner", created_at=f"2026-01-01T00:{i:02d}:00Z",
                 concluded_at=f"2026-01-01T00:{i:02d}:30Z",
             )
-            for i in range(1, 13)
+            for i in range(1, 26)
         ],
     ]
     project = ProjectDetail(
@@ -1290,8 +1290,11 @@ def test_b4_decision_context_recent_closed_steps_sorted_chronologically_not_by_p
     )
     ctx = build_decision_context(project)
     assert "s_newest_high" in ctx
+    assert "s_old_07" in ctx
+    assert "s_old_25" in ctx
     assert "s_old_01" not in ctx
-    assert "s_old_02" not in ctx
+    assert "s_old_06" not in ctx
+    assert ctx.index("s_old_07") < ctx.index("s_old_25") < ctx.index("s_newest_high")
 
 
 def test_b5_cancelled_repair_does_not_publish_fact_and_stopped_project_blocks_publish(

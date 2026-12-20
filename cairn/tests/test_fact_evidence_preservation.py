@@ -76,8 +76,9 @@ def test_attempts_are_step_history_not_facts_or_rendered_verdicts() -> None:
     facts = [
         _fact("f001", created_at=_time(1), test_result="supported", description="Verified fact one."),
     ]
+    long_negative = "Scoped negative prose must not surface in full. " + "detail " * 80
     attempts = [
-        _fact("f002", created_at=_time(2), test_result="not_observed", description="Scoped negative prose must not surface."),
+        _fact("f002", created_at=_time(2), test_result="not_observed", description=long_negative),
         _fact("f003", created_at=_time(3), test_result="inconclusive", description="Inconclusive prose must not surface."),
     ]
     step = Step(
@@ -96,8 +97,15 @@ def test_attempts_are_step_history_not_facts_or_rendered_verdicts() -> None:
         project, byte_limit=100_000, prompt_group="v2", compacted_fact_ids=collected,
     )
 
-    assert "s001 (-> attempt): Attempted marker path" in ctx
-    assert "Scoped negative prose must not surface." not in ctx
+    summary_line = next(
+        line for line in ctx.splitlines()
+        if line.startswith("- s001 (-> attempt; non-citable routing summary): ")
+    )
+    summary = summary_line.split("): ", 1)[1]
+    assert summary.startswith("Attempted marker path -> not_observed: Scoped negative prose")
+    assert summary.endswith("...")
+    assert len(summary) <= 160
+    assert long_negative not in ctx
     assert "Inconclusive prose must not surface." not in ctx
     assert "f002" not in ctx
     assert "f003" not in ctx
@@ -354,3 +362,149 @@ def test_confirmed_attempt_linked_findings_are_visible_with_provenance_only() ->
     ):
         assert hidden not in execute_ctx
     assert "[session] source: f002" in execute_ctx
+
+def test_attempt_routing_summary_is_capped_scrubbed_and_single_line() -> None:
+    attempt = _fact(
+        "f002", created_at=_time(2), test_result="not_observed",
+        description=(
+            "VERIFIED NEGATIVE (valid control): UNCLAIMED f174 does NOT authenticate. "
+            + "detail " * 80 + " ZZZ_TAIL_MARKER"
+        ),
+    )
+    step = Step(
+        id="s001", from_=["origin"], to="f002",
+        description="Hypothesis: line one\nline two " + "long " * 80,
+        creator="planner", created_at=_time(4), concluded_at=_time(5),
+    )
+    project = _project([], attempts=[attempt], steps=[step])
+    ctx = build_decision_context(project, byte_limit=100_000, prompt_group="v2")
+    line = next(
+        line for line in ctx.splitlines()
+        if line.startswith("- s001 (-> attempt; non-citable routing summary): ")
+    )
+    summary = line.split("): ", 1)[1]
+    assert "\n" not in summary
+    assert len(summary) == 160
+    assert summary.endswith("...")
+    assert summary.startswith("line one line two long ")
+    assert " -> not_observed: UNCLAIMED [ref] does NOT authenticate." in summary
+    assert "Hypothesis:" not in summary
+    assert "f174" not in summary
+    assert "f002" not in ctx
+    assert "ZZZ_TAIL_MARKER" not in summary
+    assert "non-citable routing summary" not in build_execute_context(
+        project, Step(
+            id="s002", from_=["origin"], description="Open step",
+            creator="planner", created_at=_time(6),
+        ),
+    )
+
+
+def test_attempt_routing_summary_uses_unknown_for_missing_data() -> None:
+    from types import SimpleNamespace
+
+    from cairn.dispatcher.prompting import _attempt_step_summary
+
+    assert _attempt_step_summary(SimpleNamespace(description=""), None) == "unknown -> unknown: unknown"
+    empty = SimpleNamespace(test_result="", kind="", description="")
+    assert _attempt_step_summary(SimpleNamespace(description="Hypothesis: probe"), empty) == "probe -> unknown: unknown"
+
+
+def test_non_attempt_closed_lines_unchanged_and_execute_has_no_summary() -> None:
+    project = _project(
+        [_fact("f001", created_at=_time(1), test_result="supported", description="Verified fact.")],
+        attempts=[_fact("f002", created_at=_time(2), test_result="not_observed", description="Refuted path.")],
+        steps=[
+            Step(
+                id="s_ok", from_=["origin"], to="f001", description="Successful path",
+                creator="planner", created_at=_time(3), concluded_at=_time(4),
+            ),
+            Step(
+                id="s_abandoned", from_=["origin"], description="Abandoned path",
+                creator="planner", created_at=_time(4), concluded_at=_time(5), abandoned=True,
+            ),
+            Step(
+                id="s_attempt", from_=["origin"], to="f002", description="Hypothesis: refuted path",
+                creator="planner", created_at=_time(5), concluded_at=_time(6),
+            ),
+        ],
+    )
+    ctx = build_decision_context(project, byte_limit=100_000, prompt_group="v2")
+    assert "- s_ok (-> f001): Successful path" in ctx
+    assert "- s_abandoned (abandoned): Abandoned path" in ctx
+    assert "- s_attempt (-> attempt; non-citable routing summary): refuted path -> not_observed: Refuted path." in ctx
+    exec_ctx = build_execute_context(project, Step(
+        id="s_open", from_=["origin"], description="Open step",
+        creator="planner", created_at=_time(7),
+    ))
+    assert "non-citable routing summary" not in exec_ctx
+
+def test_attempt_summary_truncation_cannot_create_fact_id_fragment() -> None:
+    hyp_fragment = _fact(
+        "f002", created_at=_time(2), test_result="not_observed",
+        description="VERIFIED NEGATIVE: clean reason",
+    )
+    hyp_step = Step(
+        id="s001", from_=["origin"], to="f002",
+        description="Hypothesis: " + "x" * 48 + " f123abc" + " tail",
+        creator="planner", created_at=_time(4), concluded_at=_time(5),
+    )
+    ctx = build_decision_context(
+        _project([], attempts=[hyp_fragment], steps=[hyp_step]),
+        byte_limit=100_000, prompt_group="v2",
+    )
+    summary = next(
+        line.split("): ", 1)[1] for line in ctx.splitlines()
+        if line.startswith("- s001 (-> attempt; non-citable routing summary): ")
+    )
+    assert not re.search(r"\bf\d+\b", summary, re.I)
+    assert len(summary) <= 160
+
+    reason_fragment = _fact(
+        "f003", created_at=_time(2), test_result="not_observed",
+        description="VERIFIED NEGATIVE: " + "y" * 129 + " f456abc" + " tail",
+    )
+    reason_step = Step(
+        id="s002", from_=["origin"], to="f003",
+        description="Hypothesis: probe",
+        creator="planner", created_at=_time(4), concluded_at=_time(5),
+    )
+    ctx = build_decision_context(
+        _project([], attempts=[reason_fragment], steps=[reason_step]),
+        byte_limit=100_000, prompt_group="v2",
+    )
+    summary = next(
+        line.split("): ", 1)[1] for line in ctx.splitlines()
+        if line.startswith("- s002 (-> attempt; non-citable routing summary): ")
+    )
+    assert not re.search(r"\bf\d+\b", summary, re.I)
+    assert len(summary) <= 160
+
+
+def test_attempt_summary_handles_all_schema_outcomes_without_overflow() -> None:
+    from types import SimpleNamespace
+
+    from cairn.dispatcher.prompting import _attempt_step_summary
+
+    for outcome in ("not_observed", "inconclusive", "execution_error", "observation", "inference", ""):
+        attempt = SimpleNamespace(
+            test_result=outcome or None,
+            kind="observation",
+            description="VERIFIED NEGATIVE (valid control): " + "reason " * 50,
+        )
+        summary = _attempt_step_summary(
+            SimpleNamespace(description="Hypothesis: " + "hypothesis " * 20),
+            attempt,
+        )
+        assert len(summary) <= 160
+        expected = outcome or "observation"
+        assert summary.split(" -> ", 1)[1].split(": ", 1)[0] == expected
+
+    oversized = SimpleNamespace(
+        test_result="z" * 200,
+        kind="observation",
+        description="reason",
+    )
+    summary = _attempt_step_summary(SimpleNamespace(description="probe"), oversized)
+    assert len(summary) <= 160
+    assert "z" * 30 not in summary

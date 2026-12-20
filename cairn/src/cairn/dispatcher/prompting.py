@@ -45,6 +45,8 @@ _DECISION_FOUNDATIONAL_FACT_LIMIT = 8
 EXECUTE_UNREF_CAP_FACT_MAX_BYTES = 20 * 1024
 EXECUTE_UNREF_CAP_FACT_MAX_COUNT = 8
 _RECENT_DECISION_FACT_WINDOW = 8
+_RECENT_CLOSED_STEP_WINDOW = 20
+_ATTEMPT_SUMMARY_MAX_CHARS = 160
 _RECENT_ERROR_FACT_WINDOW = 3
 _STABILITY_RECENT_FACT_WINDOW = 6
 _PROGRESS_PLATEAU_FACT_THRESHOLD = 6
@@ -267,6 +269,59 @@ def _attempt_finding_provenance(finding, attempt_ids: set[str]) -> str:
     if isinstance(fact_id, str) and fact_id in attempt_ids:
         return f" (provenance: attempt {fact_id}, uncitable)"
     return ""
+
+
+_ATTEMPT_STATUS_TAG_RE = re.compile(r"^[A-Z][A-Z0-9 _/-]*(?:\s*\([^()]*\))?\s*:\s*")
+_FACT_REF_TOKEN_RE = re.compile(r"\bf\d+\b", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
+_HYPOTHESIS_PREFIX_RE = re.compile(r"^\s*hypothesis\s*:\s*", re.IGNORECASE)
+
+
+def _normalize_attempt_summary_text(value: object, *, strip_hypothesis: bool = False) -> str:
+    text = _WHITESPACE_RE.sub(" ", str(value or "")).strip()
+    if strip_hypothesis:
+        text = _HYPOTHESIS_PREFIX_RE.sub("", text, count=1).strip()
+    text = _FACT_REF_TOKEN_RE.sub("[ref]", text)
+    return text
+
+
+def _clip_attempt_summary_text(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    clipped = text[: limit - 3].rstrip()
+    clipped = re.sub(r"\bf\d+$", "", clipped, flags=re.IGNORECASE).rstrip()
+    return clipped + "..."
+
+
+def _attempt_step_summary(step, attempt_fact) -> str:
+    hypothesis = _normalize_attempt_summary_text(
+        getattr(step, "description", None), strip_hypothesis=True,
+    ) or "unknown"
+    if attempt_fact is None:
+        outcome = "unknown"
+        reason = "unknown"
+    else:
+        raw_outcome = getattr(attempt_fact, "test_result", None) or getattr(attempt_fact, "kind", None)
+        outcome = _WHITESPACE_RE.sub(" ", str(raw_outcome or "unknown")).strip() or "unknown"
+        outcome = _FACT_REF_TOKEN_RE.sub("[ref]", outcome)
+        if len(outcome) > 24:
+            outcome = _clip_attempt_summary_text(outcome, 24)
+        reason = _normalize_attempt_summary_text(getattr(attempt_fact, "description", None))
+        reason = _ATTEMPT_STATUS_TAG_RE.sub("", reason, count=1).strip() or "unknown"
+    max_hyp = min(55, _ATTEMPT_SUMMARY_MAX_CHARS - len(outcome) - len(" -> ") - len(": "))
+    if max_hyp < 0:
+        max_hyp = 0
+    hyp_clip = _clip_attempt_summary_text(hypothesis, max_hyp)
+    reason_budget = (
+        _ATTEMPT_SUMMARY_MAX_CHARS
+        - len(hyp_clip) - len(outcome) - len(" -> ") - len(": ")
+    )
+    reason_clip = _clip_attempt_summary_text(reason, reason_budget)
+    return f"{hyp_clip} -> {outcome}: {reason_clip}"
 
 
 def _finding_sort_key(item: tuple[int, Any]) -> tuple[int, int, int]:
@@ -1110,11 +1165,17 @@ def build_decision_context(
         recent_closed = sorted(
             closed_steps,
             key=lambda s: (s.concluded_at or s.created_at or "", s.id),
-        )[-10:]
+        )[-_RECENT_CLOSED_STEP_WINDOW:]
         closed_lines = ["# Recent Completed / Abandoned Steps"]
         for s in recent_closed:
+            if s.to and s.to in attempt_ids:
+                summary = _attempt_step_summary(s, attempt_by_id.get(s.to))
+                closed_lines.append(
+                    f"- {s.id} (-> attempt; non-citable routing summary): {summary}"
+                )
+                continue
             if s.to:
-                status_tag = "-> attempt" if s.to in attempt_ids else f"-> {s.to}"
+                status_tag = f"-> {s.to}"
             else:
                 status_tag = "abandoned"
             closed_lines.append(f"- {s.id} ({status_tag}): {s.description[:160]}")
