@@ -157,8 +157,10 @@ def _loop(project, *, task_type: str) -> DispatcherLoop:
     loop._pending_decide_breakthrough = {}
     loop._pending_decide_requested = {}
     loop._pending_decide_stats = {}
+    loop._pending_decide_routine_topup = {}
     loop._decide_cooldown_until = {}
     loop._decide_low_yield_streak = {}
+    loop._decide_active_topup_until = {}
     loop._pending_decide_rev = {}
     loop._last_decide_end = {}
     loop._seen_fact_ids = {}
@@ -579,6 +581,149 @@ def test_decide_self_trigger_blocked_by_cooldown(monkeypatch) -> None:
     loop._decide_cooldown_until.clear()
     loop._dispatch()
     assert loop.client.decide_claims == 2
+
+
+def test_zero_yield_while_step_in_flight_does_not_block_drain_after_completion(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = SimpleNamespace(
+        project=SimpleNamespace(id="project-1"),
+        facts=[SimpleNamespace(id="origin", description="initial fact")],
+        steps=[],
+        goals=[SimpleNamespace(id="g001", status="active")],
+        hints=[],
+        findings=[],
+    )
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    project.steps.append(SimpleNamespace(
+        id="s001", to=None, abandoned=False, worker="execute-worker", priority=1,
+        created_at="2026-01-01T00:00:00Z", failure_count=None, failure_reason=None,
+    ))
+
+    loop._dispatch()  # top-up while an existing Step is in flight
+    assert loop.client.decide_claims == 1
+    loop._pending_decide_stats["project-1"]["created_steps"] = 0
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+
+    assert loop._decide_low_yield_streak.get("project-1", 0) == 0
+    assert loop._decide_active_topup_until["project-1"] == 60.0
+    assert "project-1" not in loop._decide_cooldown_until
+
+    now[0] = 30.0
+    loop._dispatch()  # active Step still in flight: top-up remains throttled
+    assert loop.client.decide_claims == 1
+    assert loop._decide_waiting["project-1"]["reason"] == "cooldown"
+
+    project.steps[0].to = "f001"
+    loop._dispatch()  # drain must bypass the active-Step throttle
+    assert loop.client.decide_claims == 2
+    loop._pending_decide_stats["project-1"]["created_steps"] = 0
+    next(iter(loop.futures)).set_result("success")
+    loop._reap()
+
+    assert loop._decide_low_yield_streak["project-1"] == 1
+    assert "project-1" not in loop._decide_active_topup_until
+    assert loop._decide_cooldown_until["project-1"] == 150.0  # 30 + 120
+
+    now[0] = 31.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 2
+    assert loop._decide_waiting["project-1"]["reason"] == "cooldown"
+
+
+def test_routine_topup_does_not_overwrite_existing_normal_cooldown(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(loop_module, "build_decision_context", lambda *args, **kwargs: "graph")
+    project = _project()
+    project.steps[0].worker = "execute-worker"
+    loop = _loop(project, task_type="decide")
+    _prime_seen_facts(loop, project)
+    pid = "project-1"
+
+    loop._decide_low_yield_streak[pid] = 2
+    loop._decide_cooldown_until[pid] = 240.0
+
+    now[0] = 10.0
+    loop._record_decide_completion(
+        pid, 5, {"created_steps": 0}, routine_topup_while_active=True,
+    )
+    assert loop._decide_low_yield_streak[pid] == 2
+    assert loop._decide_cooldown_until[pid] == 240.0
+    assert loop._decide_active_topup_until[pid] == 70.0  # 10 + 60
+
+    now[0] = 20.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+
+    project.steps[0].to = "f001"  # drain bypasses only the active-topup throttle
+    loop._dispatch()
+    assert loop.client.decide_claims == 0
+    assert loop._decide_waiting[pid]["reason"] == "cooldown"
+
+    now[0] = 241.0
+    loop._dispatch()
+    assert loop.client.decide_claims == 1
+
+
+def test_unmeasured_decide_completion_leaves_cooldowns_and_streak_untouched() -> None:
+    loop = _loop(_project(), task_type="decide")
+    pid = "project-1"
+    loop._decide_low_yield_streak[pid] = 2
+    loop._decide_cooldown_until[pid] = 240.0
+    loop._decide_active_topup_until[pid] = 70.0
+
+    loop._record_decide_completion(pid, requested=0, stats={"created_steps": 0})
+    loop._record_decide_completion(
+        pid, requested=5, stats=None, routine_topup_while_active=True,
+    )
+    loop._record_decide_completion(
+        pid, requested=5, stats={"created_steps": "bad"},
+        routine_topup_while_active=True,
+    )
+    loop._record_decide_completion(
+        pid, requested=5, stats={"created_steps": True},
+        routine_topup_while_active=True,
+    )
+
+    assert loop._decide_low_yield_streak[pid] == 2
+    assert loop._decide_cooldown_until[pid] == 240.0
+    assert loop._decide_active_topup_until[pid] == 70.0
+
+
+def test_routine_topup_with_created_steps_clears_throttle_and_resets_streak(monkeypatch) -> None:
+    now = [0.0]
+    monkeypatch.setattr(loop_module.time, "monotonic", lambda: now[0])
+    loop = _loop(_project(), task_type="decide")
+    pid = "project-1"
+    loop._decide_low_yield_streak[pid] = 3
+    loop._decide_active_topup_until[pid] = 70.0
+    loop._decide_cooldown_until[pid] = 999.0
+
+    loop._record_decide_completion(
+        pid, 5, {"created_steps": 1}, routine_topup_while_active=True,
+    )
+
+    assert loop._decide_low_yield_streak[pid] == 0
+    assert pid not in loop._decide_active_topup_until
+    assert loop._decide_cooldown_until[pid] == 60.0
+
+
+def test_clear_project_state_clears_routine_topup_and_active_throttle() -> None:
+    loop = _loop(_project(), task_type="decide")
+    pid = "project-1"
+    loop._pending_decide_routine_topup = {pid: True}
+    loop._decide_active_topup_until = {pid: 60.0}
+    loop._decide_cooldown_until[pid] = 100.0
+
+    loop._clear_project_state(pid)
+
+    assert pid not in loop._pending_decide_routine_topup
+    assert pid not in loop._decide_active_topup_until
+    assert pid not in loop._decide_cooldown_until
 
 
 def test_abandoned_step_cancels_running_execute_task() -> None:
@@ -1452,6 +1597,7 @@ def test_zero_yield_blocks_empty_queue_evidence_until_cooldown_expires(monkeypat
     loop._pending_decide_stats["project-1"]["created_steps"] = 0
     next(iter(loop.futures)).set_result("success")
     loop._reap()  # streak=1, cooldown = 100 + 120 = 220
+    assert "project-1" not in loop._decide_active_topup_until
 
     project.facts.append(SimpleNamespace(id="f003", description="obs2", kind="observation"))
     now[0] = 140.0  # floor ok (40s), but the zero-yield breaker defers to cooldown

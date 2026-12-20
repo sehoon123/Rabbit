@@ -137,8 +137,10 @@ class DispatcherLoop:
         self._pending_decide_requested: dict[str, int] = {}
         self._pending_decide_stats: dict[str, dict] = {}
         self._pending_decide_rev: dict[str, int] = {}
+        self._pending_decide_routine_topup: dict[str, bool] = {}
         self._decide_cooldown_until: dict[str, float] = {}
         self._decide_low_yield_streak: dict[str, int] = {}
+        self._decide_active_topup_until: dict[str, float] = {}
         self._last_decide_end: dict[str, float] = {}
         self._seen_fact_ids: dict[str, set] = {}
         self._evidence_rev: dict[str, int] = {}
@@ -268,6 +270,7 @@ class DispatcherLoop:
                 requested = getattr(self, "_pending_decide_requested", {}).pop(pid, None)
                 stats = getattr(self, "_pending_decide_stats", {}).pop(pid, None)
                 pending_rev = getattr(self, "_pending_decide_rev", {}).pop(pid, None)
+                routine_topup = getattr(self, "_pending_decide_routine_topup", {}).pop(pid, False)
                 pending_starvation = getattr(self, "_pending_starvation_prev", {})
                 had_starvation = pid in pending_starvation
                 prev_starvation = pending_starvation.pop(pid, None)
@@ -288,7 +291,9 @@ class DispatcherLoop:
                         reviewed_map[pid] = pending_rev
                     self._decide_retry_count.pop(pid, None)
                     self._decide_retry_at.pop(pid, None)
-                    self._record_decide_completion(pid, requested, stats)
+                    self._record_decide_completion(
+                        pid, requested, stats, routine_topup_while_active=routine_topup,
+                    )
                     created_steps = stats.get("created_steps") if isinstance(stats, dict) else None
                     LOG.info(
                         "decide completed project=%s requested=%s created=%s",
@@ -339,15 +344,21 @@ class DispatcherLoop:
 
     def _record_decide_completion(
         self, pid: str, requested: int | None, stats: dict | None,
+        *, routine_topup_while_active: bool = False,
     ) -> None:
         """Update the low-yield streak and post-completion cooldown for a successful decide.
 
         ``requested`` is the proposal ceiling at dispatch (min(proposal_headroom,
         max_steps)); ``created`` is the post-dedup accepted step count reported by
         the commit. Any positive creation resets the streak; only a zero-yield
-        completion escalates it. A zero-request completion (maintenance/review-only
-        decide) is not measured: it leaves both the streak and any existing
-        cooldown untouched.
+        completion escalates it. A zero-yield routine top-up while an existing Step
+        is in flight is a legitimate "active Steps are sufficient" response: it only
+        sets a separate top-up throttle and must not increment the streak, overwrite
+        the normal cooldown, or block the drain dispatch after that Step closes.
+        Evidence/breakthrough reviews and drain decisions keep normal low-yield
+        accounting. A zero-request completion (maintenance/review-only decide) leaves
+        the streak and both cooldowns untouched. A routine top-up without a valid
+        created count also leaves both cooldowns and the streak untouched.
         """
         if not (isinstance(requested, int) and requested > 0):
             return
@@ -357,8 +368,22 @@ class DispatcherLoop:
         cooldown_map = getattr(self, "_decide_cooldown_until", None)
         if cooldown_map is None:
             cooldown_map = self._decide_cooldown_until = {}
+        active_topup_map = getattr(self, "_decide_active_topup_until", None)
+        if active_topup_map is None:
+            active_topup_map = self._decide_active_topup_until = {}
         created = stats.get("created_steps") if isinstance(stats, dict) else None
-        if isinstance(created, int):
+        valid_created = (
+            isinstance(created, int)
+            and not isinstance(created, bool)
+            and created >= 0
+        )
+        if routine_topup_while_active and not valid_created:
+            return
+        if routine_topup_while_active and created == 0:
+            active_topup_map[pid] = time.monotonic() + DECIDE_COOLDOWN_BASE_SECS
+            return
+        active_topup_map.pop(pid, None)
+        if valid_created:
             if created > 0:
                 streak_map[pid] = 0
             else:
@@ -522,8 +547,9 @@ class DispatcherLoop:
             "_decide_retry_at", "_decide_retry_count",
             "_last_decided_breakthrough", "_pending_decide_breakthrough",
             "_pending_decide_requested", "_pending_decide_stats",
-            "_pending_decide_rev",
+            "_pending_decide_rev", "_pending_decide_routine_topup",
             "_decide_cooldown_until", "_decide_low_yield_streak",
+            "_decide_active_topup_until",
             "_last_decide_end",
             "_seen_fact_ids", "_evidence_rev", "_evidence_reviewed_rev",
             "_decide_waiting", "_last_signature",
@@ -879,7 +905,11 @@ class DispatcherLoop:
             and (bool(dispatchable) or empty_queue_refill)
         )
         bypass_cooldown = breakthrough_pending or starving or evidence_review
-        cooldown_ok = bypass_cooldown or now >= cooldown_until.get(summary.id, 0.0)
+        active_topup_until = getattr(self, "_decide_active_topup_until", {}).get(summary.id, 0.0)
+        cooldown_ok = bypass_cooldown or (
+            now >= cooldown_until.get(summary.id, 0.0)
+            and (drain or now >= active_topup_until)
+        )
         demand = drain or top_up or bypass_cooldown
         reasons: list[str] = []
         if drain:
@@ -991,6 +1021,18 @@ class DispatcherLoop:
                         if not hasattr(self, "_pending_decide_rev"):
                             self._pending_decide_rev = {}
                         self._pending_decide_rev[summary.id] = snapshot_rev
+                        if not hasattr(self, "_pending_decide_routine_topup"):
+                            self._pending_decide_routine_topup = {}
+                        inflight_open = any(
+                            getattr(step, "worker", None) is not None for step in open_steps
+                        )
+                        self._pending_decide_routine_topup[summary.id] = (
+                            inflight_open
+                            and not drain
+                            and top_up
+                            and not evidence_review
+                            and not breakthrough_pending
+                        )
                         if not hasattr(self, "_decide_dispatched_state"):
                             self._decide_dispatched_state = {}
                         if not hasattr(self, "_decide_dispatched_at"):
