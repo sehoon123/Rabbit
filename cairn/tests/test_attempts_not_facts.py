@@ -284,3 +284,25 @@ def test_v2_prompts_trim_incident_examples_and_duplicate_negative_wording() -> N
     assert "any goal-completion claim citing an interim Fact must also cite a non-interim Step outcome Fact supporting that claim" in decide
     assert "Before reporting absence, re-check the current authoritative evidence source and allow for delayed effects" in execute
     assert "never mask or redact" in execute
+
+def test_v2_prompts_prioritize_confirmed_lead_depth_over_breadth() -> None:
+    from cairn.dispatcher.prompting import load_prompt
+
+    decide = load_prompt("v2", "decide.md")
+    execute = load_prompt("v2", "execute.md")
+    assert "Depth before breadth" in decide
+    assert "prioritize confirmed or verified weaknesses over unprobed surfaces" in decide
+    assert "keep the next Step on the strongest lead until its impact is verified or a concrete blocker forces a switch" in decide
+    assert "Pursue independent claims only when they do not displace a stronger lead" in decide
+    assert "use negative checks only when they retire a hypothesis or change the next action" in decide
+    assert "breadth across independent claims is part of the deliverable" not in decide
+    assert "deepen the strongest confirmed lead toward its furthest Goal-relevant consequence before switching" in execute
+    assert "no confirmed lead has untested Goal-relevant consequences" in execute
+    assert "angles are exhausted" not in execute
+    for phrase in (
+        "Depth before breadth",
+        "deepen the strongest confirmed lead",
+        "no confirmed lead has untested Goal-relevant consequences",
+    ):
+        assert phrase not in load_prompt("default", "decide.md")
+        assert phrase not in load_prompt("default", "execute.md")
